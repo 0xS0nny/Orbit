@@ -1,0 +1,63 @@
+#!/bin/bash
+# orbit-app keeper: the one thing of the Orbit app that stays on, on the device that runs the rack.
+# Once a minute it writes one line to ~/.orbit-app/history: the time, whether a model is ready,
+# its name, the tokens written and read since the engine started (from Vade's own /metrics),
+# and the watts of the Sparks' graphics cards. And it brings the model back after a power cut:
+# if the app left a start in ~/.orbit-app/wanted, nothing runs, and this device started less
+# than half an hour ago, it runs that start again (at most three times a day).
+#
+#   keeper.sh          keep going, once a minute (what the service runs)
+#   keeper.sh once     one line, then stop
+D=${ORBIT_APP_KEEP:-$HOME/.orbit-app}
+mkdir -p "$D"
+export PATH="$HOME/.local/bin:$HOME/.vade/bin:$PATH"
+
+# Runs a command on a Spark; "localhost" is this device itself (a Spark that runs the rack).
+on() {
+  local s=$1; shift
+  if [ "$s" = localhost ]; then bash -c "$*"; else ssh -o BatchMode=yes -o ConnectTimeout=4 "$s" "$@"; fi
+}
+
+once() {
+  local now status ready model endpoint out=0 in=0 watts=0 m s w
+  now=$(date +%s)
+  status=$(vade status --json 2>/dev/null)
+  ready=0; echo "$status" | grep -q '"ready":true' && ready=1
+  model=$(echo "$status" | sed -n 's/.*"model":"\([^"]*\)".*/\1/p' | head -1)
+  endpoint=$(echo "$status" | sed -n 's/.*"endpoint":"\([^"]*\)".*/\1/p' | head -1)
+  if [ "$ready" = 1 ] && [ -n "$endpoint" ]; then
+    m=$(curl -fsS --max-time 5 "${endpoint%/v1}/metrics" 2>/dev/null)
+    out=$(echo "$m" | awk '/^vade_tokens_completion_total/{s+=$NF}END{printf "%.0f", s}')
+    in=$(echo "$m" | awk '/^vade_tokens_prompt_total/{s+=$NF}END{printf "%.0f", s}')
+  fi
+  # The Sparks as this device types them after ssh, one per line, written by the app.
+  for s in $(cat "$D/sparks" 2>/dev/null); do
+    w=$(on "$s" 'timeout 8 nvidia-smi --query-gpu=power.draw --format=csv,noheader,nounits' 2>/dev/null | head -1)
+    watts=$(awk -v a="$watts" -v b="${w:-0}" 'BEGIN{printf "%.1f", a+b}')
+  done
+  echo "$now $ready ${model:--} ${out:-0} ${in:-0} $watts" >> "$D/history"
+
+  # Coming back after a power cut.
+  [ -s "$D/wanted" ] && [ "$ready" = 0 ] || return 0
+  echo "$status" | grep -q '"phase":"\(starting\|loading\|running\|ready\)"' && return 0
+  # Half an hour from when the system started, not from power-on: a wait at the disk's password
+  # prompt (before the system starts) does not count.
+  local up boot; up=$(awk '{print int($1)}' /proc/uptime)
+  boot=$(systemctl show -p UserspaceTimestampMonotonic --value 2>/dev/null)
+  case "$boot" in '' | *[!0-9]*) boot=0 ;; esac
+  [ $((up - boot / 1000000)) -lt 1800 ] || return 0
+  local today; today=$(date +%F)
+  local tries; tries=$(grep -c "^$today" "$D/comebacks" 2>/dev/null)
+  [ "${tries:-0}" -lt 3 ] || return 0
+  for s in $(cat "$D/sparks" 2>/dev/null); do
+    on "$s" true 2>/dev/null || return 0
+  done
+  echo "$today $(date +%T) $(cat "$D/wanted")" >> "$D/comebacks"
+  # The words are the app's own start, as it ran it.
+  vade $(cat "$D/wanted") >> "$D/comeback.log" 2>&1
+}
+
+case "${1:-}" in
+  once) once ;;
+  *) while :; do once; sleep 60; done ;;
+esac

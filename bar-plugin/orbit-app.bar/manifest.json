@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "id": "orbit-app.bar",
+  "name": "Orbit",
+  "version": "1.0.0",
+  "author": "Orbit",
+  "license": "Apache-2.0",
+  "description": "The rack at a glance in the Omarchy bar: the running model, every Spark, and the power draw.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Orbit",
+    "description": "The Orbit symbol: its body circles while a model serves, faster while it answers. Click for the model, the Sparks and the power.",
+    "category": "Status",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshIntervalSec": 3
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Refresh interval (seconds)",
+        "min": 2,
+        "max": 600,
+        "step": 1,
+        "defaultValue": 3
+      }
+    ]
+  }
+}

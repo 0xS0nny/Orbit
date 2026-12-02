@@ -1,0 +1,9 @@
+Orbit (orbit-app)
+
+src/field.rs is a port, to Rust and to drawing on the CPU, of the animated glyph field and the wordmark
+letterforms of the vade.lol front page (https://github.com/wappy-x/vade-site-design, index.html),
+copyright the Vade contributors, licensed under the Apache License, Version 2.0. The palette "nebula"
+comes from the same page.
+
+Bundled fonts: JetBrains Mono and Inter, each under the SIL Open Font License 1.1
+(fonts/LICENSE-JetBrainsMono.txt, fonts/LICENSE-Inter.txt).

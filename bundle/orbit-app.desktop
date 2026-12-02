@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Orbit
+Comment=Your rack of DGX Sparks
+Exec=orbit-app
+Icon=orbit-app
+Terminal=false
+Categories=Utility;System;
+StartupWMClass=orbit-app
