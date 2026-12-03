@@ -31,6 +31,7 @@ mod disk;
 mod term;
 mod uninstall;
 mod unlock;
+mod here;
 mod updates;
 
 use devices::{Cables, Icon, Ring, Shape};
@@ -466,6 +467,16 @@ struct Stage {
     /// The head's unlock door, while its disk waits for the password (see `unlock`).
     locked: Option<Arc<Mutex<Option<String>>>>,
     locked_door: Option<String>,
+    /// When Unlock was pressed (a terminal waits for the password), and when the door stopped
+    /// waiting: the head is starting from then until it answers and the rack has been asked again.
+    unlocking: Option<Instant>,
+    unlocked: Option<Instant>,
+    /// Which devices are there right now (see `here`), and since when one is back after being away.
+    present: Option<here::Shared>,
+    there: BTreeMap<String, bool>,
+    came_back: BTreeMap<String, Instant>,
+    /// When Vade on the rack was last asked again by itself (a device that did not answer came back).
+    rechecked: Instant,
     /// What is being done to a device right now, said on the device itself: the words and until when.
     marks: BTreeMap<String, (String, Instant)>,
     /// System updates installing (or just installed) on Sparks, by address.
@@ -659,6 +670,12 @@ impl Stage {
             shown_tps: 0.0,
             locked: None,
             locked_door: None,
+            unlocking: None,
+            unlocked: None,
+            present: None,
+            there: BTreeMap::new(),
+            came_back: BTreeMap::new(),
+            rechecked: Instant::now(),
             marks: BTreeMap::new(),
             installs: BTreeMap::new(),
             models_looked: Instant::now(),
@@ -1298,6 +1315,7 @@ impl Stage {
                     shape: Shape::of(match d.kind.as_str() { "spark" => Kind::Spark, "storage" => Kind::Storage, _ => Kind::Computer }, &d.name, d.this, &d.drawing),
                     state,
                     lit,
+                    off: self.not_answering(d),
                     lines: [r.map(|r| format!("{:.0}/{:.0} GB · {:.0} °C · {:.0} W", r.used, r.total, r.heat, r.watts)).unwrap_or_default(), String::new()],
                     news: news.get(&d.address).map_or(0, Vec::len),
                     busy: self.busy_word(d).is_some(),
@@ -1337,6 +1355,7 @@ impl Stage {
             click: Msg::Device,
             switch_address: switch.map(|d| d.address.clone()),
             switch_news: switch.and_then(|d| news.get(&d.address)).map_or(0, Vec::len),
+            switch_off: switch.is_some_and(|d| self.not_answering(d)),
         })
         .width(width)
         .height(self.map_height())
@@ -1357,19 +1376,7 @@ impl Stage {
         if self.prep.is_none() && self.rack.as_ref().is_some_and(|r| r.device.iter().any(|d| d.kind == "computer" && !d.this && d.drawing.is_empty() && (!d.user.is_empty() || !d.own.is_empty()))) {
             self.prep = self.rack.as_ref().map(|r| prep::check(&r.device, &self.user));
         }
-        // The switch's jacks for the map, asked once a minute at most (it reads only).
-        if self.plan_at.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
-            let switch = self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.kind == "switch" && (!d.own.is_empty() || !d.user.is_empty() || !d.ssh.is_empty())).cloned());
-            if let (Some(sw), Some(head)) = (switch, self.head()) {
-                self.plan_at = Some(Instant::now());
-                let out = self.plan.clone();
-                std::thread::spawn(move || {
-                    if let Ok(read) = switch::read(&head, &sw) {
-                        *out.lock().unwrap() = Some(read);
-                    }
-                });
-            }
-        }
+        self.read_switch();
         // The readings follow the Sparks the app can log in to: a Spark prepared since gets its own.
         let sparks: Vec<rack::Device> = self.rack.as_ref().map(|r| r.device.iter().filter(|d| d.kind == "spark").cloned().collect()).unwrap_or_default();
         let who: Vec<String> = sparks.iter().filter(|d| !d.user.is_empty() || d.this).map(|d| d.address.clone()).collect();
@@ -1389,6 +1396,8 @@ impl Stage {
             self.waiting_alive.store(false, std::sync::atomic::Ordering::Relaxed);
             self.waiting_alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
             self.waiting = self.rack.as_ref().map(|r| updates::watch(r.device.clone(), self.head(), self.waiting_alive.clone()));
+            // Which devices are there, every few seconds: what is off shows as off, what comes back is asked again.
+            self.present = self.rack.as_ref().map(|r| here::watch(r.device.clone(), self.head(), self.waiting_alive.clone()));
             self.waiting_for = ways;
         }
         // The cables drawn over the Sparks are the app's own finding.
@@ -1892,6 +1901,131 @@ impl Stage {
         }
     }
 
+    /// Which devices are there, as the presence look found it. A device that comes back after
+    /// being away (switched on, restarted, the head unlocked) gets the rack asked again: Vade on it,
+    /// the head's reach, the cables and the switch, what runs and what waits to be updated. While a
+    /// device that did not answer when the rack was asked is there again, it is asked once more:
+    /// soon after it came back (its SSH starts a little after its network), else every 20 seconds.
+    fn follow_presence(&mut self) {
+        let Some(p) = &self.present else { return };
+        let fresh = p.lock().unwrap().clone();
+        let now = Instant::now();
+        for (ip, yes) in &fresh {
+            if *yes && self.there.get(ip) == Some(&false) {
+                self.came_back.insert(ip.clone(), now);
+            } else if !*yes {
+                self.came_back.remove(ip);
+            }
+        }
+        self.there = fresh;
+        // Coming back ends once it has answered again, three minutes at most.
+        let answered: Vec<String> = self.came_back.keys().filter(|ip| self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.address == **ip)).is_some_and(|d| self.answered(d))).cloned().collect();
+        for ip in answered {
+            self.came_back.remove(&ip);
+        }
+        self.came_back.retain(|_, t| t.elapsed() < Duration::from_secs(180));
+        let head_answered = self.head().is_some_and(|h| self.answered(&h));
+        if self.unlocked.is_some_and(|t| t.elapsed() > Duration::from_secs(300) || head_answered) {
+            self.unlocked = None;
+        }
+        if self.scene == Scene::Engine || !self.engine_settled() {
+            return;
+        }
+        // Asked again: only what failed for not answering, never an install that failed (its words stay).
+        let stale: Vec<String> = self.unanswered().into_iter().filter(|ip| self.there.get(ip) == Some(&true)).collect();
+        if stale.is_empty() {
+            return;
+        }
+        let soon = stale.iter().any(|ip| self.came_back.contains_key(ip)) || self.unlocked.is_some();
+        // Reach that failed counts only soon after a device came back: a head that has no key there
+        // yet is a step of the setup, not something to ask again and again.
+        let failed = stale.iter().any(|ip| self.failed_for_silence(ip));
+        // Ten seconds apart at least: a head whose firewall counts new SSH connections must not refuse the app.
+        if (soon || failed) && self.rechecked.elapsed() > Duration::from_secs(if soon { 10 } else { 20 }) {
+            self.rechecked = now;
+            self.ask_rack_again();
+        }
+    }
+
+    /// The devices whose look failed because they did not answer, or that the head did not reach.
+    fn unanswered(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.vade.nodes.iter().filter(|n| silent(&n.state) || matches!(n.access, engine::Access::No(_))).map(|n| n.device.address.clone()).collect();
+        if let (Some(h), Some(s)) = (&self.vade.head, &self.vade.head_state)
+            && silent(s)
+        {
+            out.push(h.address.clone());
+        }
+        out
+    }
+
+    fn failed_for_silence(&self, ip: &str) -> bool {
+        self.vade.nodes.iter().any(|n| n.device.address == ip && silent(&n.state)) || (self.vade.head.as_ref().is_some_and(|h| h.address == ip) && self.vade.head_state.as_ref().is_some_and(silent))
+    }
+
+    /// Whether the device has answered the last look at the rack (nothing is still asked, nothing failed for silence).
+    fn answered(&self, d: &rack::Device) -> bool {
+        use engine::{Access, State as Vade};
+        if let Some(n) = self.vade.nodes.iter().find(|n| n.device.address == d.address) {
+            return !matches!(n.state, Vade::Checking) && !silent(&n.state) && !matches!(n.access, Access::Checking | Access::No(_));
+        }
+        if self.vade.head.as_ref().is_some_and(|h| h.address == d.address) {
+            return self.vade.head_state.as_ref().is_some_and(|s| !matches!(s, Vade::Checking) && !silent(s));
+        }
+        // Nothing of Vade's to ask there (storage, the switch): being there is enough.
+        self.there.get(&d.address) != Some(&false)
+    }
+
+    /// The device does not answer on the network (and is not the head waiting for its password).
+    fn not_answering(&self, d: &rack::Device) -> bool {
+        let head = self.rack.as_ref().is_some_and(|r| r.head == d.address);
+        !d.this && self.there.get(&d.address) == Some(&false) && !(head && self.locked_door.is_some())
+    }
+
+    /// The devices that are back on the network but have not answered the rack's look again yet.
+    fn coming_back(&self) -> Vec<String> {
+        let head = self.rack.as_ref().map(|r| r.head.clone()).unwrap_or_default();
+        self.rack
+            .as_ref()
+            .map(|r| r.device.iter().filter(|d| (self.came_back.contains_key(&d.address) || (d.address == head && self.unlocked.is_some())) && !self.answered(d)).map(|d| if d.name.is_empty() { d.address.clone() } else { d.name.clone() }).collect())
+            .unwrap_or_default()
+    }
+
+    /// Everything the app knows about the rack's devices is asked anew, the way the first look
+    /// asked it, without leaving the view: Vade, the head's reach, the cables, the switch's jacks
+    /// and what waits to be updated. What runs is asked again once Vade has answered.
+    fn ask_rack_again(&mut self) {
+        let Some(rack) = &self.rack else { return };
+        let shared = engine::check(rack);
+        self.vade = shared.lock().unwrap().clone();
+        self.engine = Some(shared);
+        if !self.ran.busy() {
+            self.run = None;
+        }
+        if self.wired.doing.is_none() {
+            self.wires = Some(cables::look(self.sparks()));
+        }
+        self.plan_at = None;
+        self.read_switch();
+        updates::look_devices_now();
+    }
+
+    /// The switch's jacks for the map, asked once a minute at most (it reads only).
+    fn read_switch(&mut self) {
+        if self.plan_at.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            return;
+        }
+        let switch = self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.kind == "switch" && (!d.own.is_empty() || !d.user.is_empty() || !d.ssh.is_empty())).cloned());
+        if let (Some(sw), Some(head)) = (switch, self.head()) {
+            self.plan_at = Some(Instant::now());
+            let out = self.plan.clone();
+            std::thread::spawn(move || {
+                if let Ok(read) = switch::read(&head, &sw) {
+                    *out.lock().unwrap() = Some(read);
+                }
+            });
+        }
+    }
+
     fn is_spark(&self, ip: &str) -> bool {
         self.rack.as_ref().is_some_and(|r| r.device.iter().any(|d| d.address == ip && d.kind == "spark"))
     }
@@ -2375,8 +2509,17 @@ impl Stage {
                     self.follow_restarts();
                 }
                 if let Some(l) = &self.locked {
-                    self.locked_door = l.lock().unwrap().clone();
+                    let door = l.lock().unwrap().clone();
+                    // The door stopped waiting: the password was taken, the head is starting.
+                    if self.locked_door.is_some() && door.is_none() {
+                        self.unlocked = Some(Instant::now());
+                    }
+                    if door.is_none() {
+                        self.unlocking = None;
+                    }
+                    self.locked_door = door;
                 }
+                self.follow_presence();
                 if let Some(s) = self.ran.status.as_ref().filter(|s| s.ready) {
                     let s = s.clone();
                     self.meter.feed(&s);
@@ -2840,6 +2983,9 @@ impl Stage {
             Msg::Unlock => {
                 if let Some(door) = &self.locked_door {
                     self.note = unlock::open(door).err();
+                    if self.note.is_none() {
+                        self.unlocking = Some(Instant::now());
+                    }
                 }
             }
             Msg::Background(style) => {
@@ -4104,6 +4250,15 @@ impl Stage {
                 return Some(word.clone());
             }
         }
+        // The head took its disk password: starting until it answers on the network, then coming
+        // back until the rack has been asked again. Any device back on the network likewise.
+        let head = self.rack.as_ref().is_some_and(|r| r.head == d.address);
+        if head && self.unlocked.is_some() && self.there.get(&d.address) != Some(&true) {
+            return Some("starting…".into());
+        }
+        if (self.came_back.contains_key(&d.address) || (head && self.unlocked.is_some())) && !self.answered(d) {
+            return Some("coming back…".into());
+        }
         if self.vade.nodes.iter().any(|n| n.device.address == d.address && matches!(n.state, engine::State::Working(_))) {
             return Some("installing Vade…".into());
         }
@@ -4142,10 +4297,13 @@ impl Stage {
     fn device_state(&self, d: &rack::Device) -> (String, bool) {
         use engine::{Access, State as Vade};
         if self.locked_door.is_some() && self.rack.as_ref().is_some_and(|r| r.head == d.address) {
-            return ("is waiting for its disk password".into(), false);
+            return (if self.unlocking.is_some() { "password in the terminal…" } else { "is waiting for its disk password" }.into(), false);
         }
         if let Some(word) = self.busy_word(d) {
             return (word, false);
+        }
+        if self.not_answering(d) {
+            return ("not answering".into(), false);
         }
         let v = &self.vade;
         let head = self.rack.as_ref().is_some_and(|r| r.head == d.address);
@@ -4218,7 +4376,8 @@ impl Stage {
             };
             let mut col = column![canvas(Icon { kind: Shape::of(kind, &d.name, d.this, &d.drawing), pal, shown: o, lit, outline: !large }).width(w).height(h), text(name).font(MONO).size(if large { WORD } else { SMALL }).color(rgb(if on { pal.ink3 } else { pal.text }, o))].spacing(3).align_x(Alignment::Center).width(slot);
             if large {
-                col = col.push(text(state).font(MONO).size(SMALL).color(rgb(if lit { pal.ink3 } else { pal.muted }, o)));
+                let off = self.not_answering(d);
+                col = col.push(text(state).font(MONO).size(SMALL).color(rgb(if off { look::ALERT } else if lit { pal.ink3 } else { pal.muted }, o)));
                 // What it is doing right now, where the app can read it.
                 let (memory, card) = self.lived.get(&d.address).map(|r| (format!("{:.0} of {:.0} GB", r.used, r.total), format!("{:.0} % · {:.0} °C · {:.0} W", r.load, r.heat, r.watts))).unwrap_or_default();
                 col = col.push(text(memory).font(MONO).size(11.5).color(rgb(pal.muted, o)));
@@ -4275,7 +4434,8 @@ impl Stage {
         }
         for d in &rack.device {
             if d.kind != "spark" {
-                f.others.push((named(d), d.kind.clone(), d.address.clone(), self.powered.contains(&d.address) && !d.this));
+                let state = if self.not_answering(d) { "away" } else if self.there.get(&d.address) == Some(&true) || d.this { "here" } else { "" };
+                f.others.push((named(d), d.kind.clone(), d.address.clone(), self.powered.contains(&d.address) && !d.this, state));
                 continue;
             }
             let reading = self.lived.get(&d.address).cloned();
@@ -4560,9 +4720,29 @@ impl Stage {
         let pal = self.field.palette().content();
         let starting = self.ran.running_jobs().any(|j| j.kind == "start");
         let head_name = self.head().map(|h| if h.name.is_empty() { h.address } else { h.name }).unwrap_or_default();
+        let head_off = self.head().is_some_and(|h| self.not_answering(&h));
+        // The rack's devices that do not answer, and those coming back: said by name, a few at most.
+        let named = |list: Vec<String>| match list.len() {
+            0 => String::new(),
+            1 => list[0].clone(),
+            2 => format!("{} and {}", list[0], list[1]),
+            n => format!("{}, {} and {} more", list[0], list[1], n - 2),
+        };
+        let silent: Vec<String> = self.rack.as_ref().map(|r| r.device.iter().filter(|d| self.not_answering(d)).map(|d| if d.name.is_empty() { d.address.clone() } else { d.name.clone() }).collect()).unwrap_or_default();
+        let all_off = self.rack.as_ref().is_some_and(|r| r.device.iter().filter(|d| !d.this).count() > 0 && r.device.iter().filter(|d| !d.this).all(|d| self.not_answering(d)));
+        let sparks_off = self.rack.as_ref().is_some_and(|r| r.device.iter().any(|d| d.kind == "spark" && !d.this) && r.device.iter().filter(|d| d.kind == "spark" && !d.this).all(|d| self.not_answering(d)));
+        let back = self.coming_back();
+        let serving_now = self.ran.status.as_ref().is_some_and(|s| s.ready);
         let what = match &self.ran.status {
             // The head restarted and its disk waits for the password: nothing else can happen first.
+            _ if self.locked_door.is_some() && self.unlocking.is_some() => format!("Type {head_name}'s disk password in the terminal{}", dots(self.field.time())),
             _ if self.locked_door.is_some() => format!("{head_name} is waiting for its disk password"),
+            // After the password: the head starts, then the rack is asked again.
+            _ if self.unlocked.is_some() && !back.is_empty() && self.there.get(&self.head().map(|h| h.address).unwrap_or_default()) != Some(&true) => format!("{head_name} is starting{}", dots(self.field.time())),
+            _ if all_off => "The rack is off.".to_string(),
+            _ if head_off => format!("{head_name} does not answer"),
+            _ if sparks_off => "The Sparks are off.".to_string(),
+            _ if !back.is_empty() && !serving_now => format!("{} {} coming back{}", named(back.clone()), if back.len() == 1 { "is" } else { "are" }, dots(self.field.time())),
             Some(s) if s.ready && s.active > 0 => format!("{} is answering", bar::title(&s.model)),
             Some(s) if s.ready => format!("{} is running", bar::title(&s.model)),
             // A start from here: loading until the engine itself answers as ready.
@@ -4571,6 +4751,7 @@ impl Stage {
             Some(s) if self.ran.running() => format!("{} is getting ready{}", bar::title(&s.model), dots(self.field.time())),
             Some(s) if !s.model.is_empty() && !matches!(s.phase.as_str(), "" | "stopped") => format!("{} is loading{}", bar::title(&s.model), dots(self.field.time())),
             Some(_) => "Nothing is running.".to_string(),
+            None if !silent.is_empty() => format!("{} {} not answering", named(silent.clone()), if silent.len() == 1 { "is" } else { "are" }),
             None if self.vade.nodes.iter().any(|n| matches!(n.state, Vade::Failed(_))) => "The rack is not prepared yet.".to_string(),
             None => format!("Asking the rack{}", dots(self.field.time())),
         };
@@ -4580,7 +4761,9 @@ impl Stage {
         let sum = if self.lived.is_empty() { String::new() } else { format!("{watts:.0} W on the graphics cards · {used:.0} of {total:.0} GB memory in use") };
         let under = [endpoint, sum].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
         // One thing to do next, said as a button: finish the setup, start a model, or talk to the one that runs.
-        let unprepared = self.vade.nodes.iter().any(|n| matches!(n.state, Vade::Failed(_) | Vade::Missing) || matches!(n.access, engine::Access::No(_)));
+        // A device that is off or coming back is not a step of the setup: it is asked again by itself.
+        let waited = |d: &rack::Device| self.not_answering(d) || self.came_back.contains_key(&d.address) || self.unlocked.is_some() || (self.failed_for_silence(&d.address) && self.there.get(&d.address) != Some(&true));
+        let unprepared = self.vade.nodes.iter().any(|n| !waited(&n.device) && (matches!(n.state, Vade::Failed(_) | Vade::Missing) || matches!(n.access, engine::Access::No(_))));
         let serving = self.ran.status.as_ref().is_some_and(|s| s.ready);
         let next: Element<'_, Msg> = if self.locked_door.is_some() {
             column![
@@ -5871,6 +6054,12 @@ const HELP: &str = "Orbit: your Sparks, run with Vade. (`orbit` and `orbit-app` 
                                 (--here: this computer only); the app has the same under Setup → Uninstall
   orbit help                    this list
 ";
+
+/// A look at a device that failed because it did not answer (off, starting, or not on the network),
+/// as against one that found something wrong there.
+fn silent(s: &engine::State) -> bool {
+    matches!(s, engine::State::Failed(why) if why.starts_with("The app cannot"))
+}
 
 fn main() -> iced::Result {
     let mut args: Vec<String> = std::env::args().skip(1).collect();

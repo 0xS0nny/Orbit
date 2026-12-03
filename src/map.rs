@@ -4,7 +4,7 @@
 
 use crate::devices::{draw_in, frame, key, rule, soft, write, Shape, Shelf};
 use crate::field::Palette;
-use crate::look::{rgb, MONO};
+use crate::look::{rgb, ALERT, MONO};
 use crate::scan::Kind;
 use iced::alignment::Horizontal;
 use iced::mouse;
@@ -22,6 +22,8 @@ pub struct Unit {
     /// Its state in a word, and whether that is a good one.
     pub state: String,
     pub lit: bool,
+    /// It does not answer on the network (off, or away): its state is said in red.
+    pub off: bool,
     /// What it is doing right now, in two short lines (may be empty).
     pub lines: [String; 2],
     /// How many things wait to be updated on it.
@@ -65,6 +67,8 @@ pub struct Map<M> {
     pub switch_address: Option<String>,
     /// How many things wait to be updated on the switch.
     pub switch_news: usize,
+    /// The switch does not answer on the network.
+    pub switch_off: bool,
 }
 
 const UNIT_W: f32 = 132.0;
@@ -180,13 +184,14 @@ impl<M> canvas::Program<M> for Map<M> {
                 badge(&mut f, Point::new(r.x + r.width - 4.0, r.y + 2.0), self.switch_news, p, a, self.time);
             }
             let known_front = jacks.iter().any(|j| j.at.is_some());
+            let (said, said_color) = if self.switch_off { ("switch · not answering", ALERT) } else { ("switch", p.muted) };
             if known_front {
                 // Its name on the free right end of the front, where the maker's mark is.
                 write(&mut f, sw, Text { content: name.clone(), position: Point::new(r.x + r.width * 0.83, r.y + 7.0), color: rgb(p.text, a), size: 12.0.into(), font: MONO, ..Text::default() });
-                write(&mut f, sw, Text { content: "switch".into(), position: Point::new(r.x + r.width * 0.83, r.y + 22.0), color: rgb(p.muted, a), size: 10.5.into(), font: MONO, ..Text::default() });
+                write(&mut f, sw, Text { content: said.into(), position: Point::new(r.x + r.width * 0.83, r.y + 22.0), color: rgb(said_color, a), size: 10.5.into(), font: MONO, ..Text::default() });
             } else {
                 write(&mut f, sw, Text { content: name.clone(), position: Point::new(r.x + 14.0, r.y + 7.0), color: rgb(p.text, a), size: 12.5.into(), font: MONO, ..Text::default() });
-                write(&mut f, sw, Text { content: "switch".into(), position: Point::new(r.x + 14.0, r.y + 22.0), color: rgb(p.muted, a), size: 11.0.into(), font: MONO, ..Text::default() });
+                write(&mut f, sw, Text { content: said.into(), position: Point::new(r.x + 14.0, r.y + 22.0), color: rgb(said_color, a), size: 11.0.into(), font: MONO, ..Text::default() });
             }
             for (k, (jack, at)) in jacks.iter().zip(&l.jacks).enumerate() {
                 let used = self.units.iter().any(|u| u.jack == Some(k));
@@ -267,7 +272,7 @@ impl<M> canvas::Program<M> for Map<M> {
             }
             let x = r.center_x();
             words(&mut f, &u.name, Point::new(x, r.y + r.height + 9.0), 13.0, rgb(if hot { p.sel } else { p.text }, a));
-            words(&mut f, &u.state, Point::new(x, r.y + r.height + 26.0), 11.5, rgb(if u.busy { p.sel } else if u.lit { p.ink3 } else { p.muted }, a));
+            words(&mut f, &u.state, Point::new(x, r.y + r.height + 26.0), 11.5, rgb(if u.busy { p.sel } else if u.off { ALERT } else if u.lit { p.ink3 } else { p.muted }, a));
             // Its readings in the room it has: many devices side by side leave less, then they take
             // two short lines instead of running into the neighbour's.
             let room = l.units.iter().map(|o| (o.center_x() - x).abs()).filter(|d| *d > 1.0).fold(f32::MAX, f32::min).min(r.width + 60.0) - 8.0;

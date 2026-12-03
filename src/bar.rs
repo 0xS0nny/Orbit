@@ -44,8 +44,9 @@ pub struct Facts {
     /// False while the first look at the rack is still out.
     pub known: bool,
     pub sparks: Vec<Spark>,
-    /// The other devices: name, kind, address, and whether it can be restarted and powered off.
-    pub others: Vec<(String, String, String, bool)>,
+    /// The other devices: name, kind, address, whether it can be restarted and powered off, and
+    /// whether it is there ("here", "away", or "" while not known).
+    pub others: Vec<(String, String, String, bool, &'static str)>,
     /// Tokens a second, while the app's own chat is being answered.
     pub writing: f32,
     /// Requests the engine is answering right now.
@@ -122,7 +123,7 @@ pub fn status(f: &Facts) -> Value {
             let fact = s.reading.as_ref().map(|r| format!("{:.0} of {:.0} GB  ·  {:.0} %  ·  {:.0} °C  ·  {:.0} W", r.used, r.total, r.load, r.heat, r.watts)).unwrap_or_default();
             json!({ "name": s.name, "address": s.address, "state": s.state, "fact": fact, "can_power": s.power })
         }).collect::<Vec<_>>(),
-        "others": f.others.iter().map(|(n, k, a, p)| json!({ "name": n, "kind": k, "address": a, "can_power": p })).collect::<Vec<_>>(),
+        "others": f.others.iter().map(|(n, k, a, p, st)| json!({ "name": n, "kind": k, "address": a, "can_power": p, "state": st })).collect::<Vec<_>>(),
         "watts": watts, "memory_used": used, "memory_total": total,
         "locked": f.locked.clone().unwrap_or_default(),
     })
@@ -240,15 +241,21 @@ pub fn status_cmd() {
         f.phase = v["phase"].as_str().unwrap_or("").to_string();
         f.ready = v["ready"].as_bool().unwrap_or(false);
     }
-    // What can be powered from here, as the app found it last.
+    // What can be powered from here, as the app found it last, and what is there right now.
     let ways = crate::power::known();
+    let there = crate::here::once(&rack.device, &rack.head);
     for d in &rack.device {
         let name = if d.name.is_empty() { d.address.clone() } else { d.name.clone() };
         let power = ways.contains_key(&d.address) && !d.this;
+        let state = match there.get(&d.address) {
+            Some(false) => "away",
+            Some(true) if d.kind != "spark" => "here",
+            _ => "",
+        };
         if d.kind == "spark" {
-            f.sparks.push(Spark { name, address: d.address.clone(), power, state: "", reading: None });
+            f.sparks.push(Spark { name, address: d.address.clone(), power, state, reading: None });
         } else {
-            f.others.push((name, d.kind.clone(), d.address.clone(), power));
+            f.others.push((name, d.kind.clone(), d.address.clone(), power, state));
         }
     }
     // The head does not answer: perhaps it restarted and its disk waits for the password.
@@ -384,7 +391,7 @@ mod tests {
 
     fn rack(model: &str, phase: &str, ready: bool) -> Facts {
         let spark = |name: &str, state| Spark { name: name.into(), address: String::new(), power: false, state, reading: Some(Reading { used: 30.0, total: 120.0, load: 50.0, heat: 40.0, watts: 20.0 }) };
-        Facts { locked: None, model: model.into(), phase: phase.into(), ready, known: true, sparks: vec![spark("a", "serving"), spark("b", "serving")], others: vec![("box".into(), "storage".into(), "10.0.0.3".into(), false)], writing: 0.0, answering: 0 }
+        Facts { locked: None, model: model.into(), phase: phase.into(), ready, known: true, sparks: vec![spark("a", "serving"), spark("b", "serving")], others: vec![("box".into(), "storage".into(), "10.0.0.3".into(), false, "here")], writing: 0.0, answering: 0 }
     }
 
     #[test]

@@ -438,7 +438,8 @@ Panel {
                 key: "dev:" + modelData.name
                 glyph: modelData.kind === "storage" ? "󰋊" : (modelData.kind === "switch" ? "󰈀" : "󰒋")
                 name: modelData.name
-                detail: modelData.kind
+                detail: [String(modelData.kind || ""), modelData.state === "away" ? "away" : ""].filter(function(x) { return x !== "" }).join("  ·  ")
+                faded: modelData.state === "away"
                 device: String(modelData.address || "")
                 canShell: device !== ""
                 canPower: modelData.can_power === true
