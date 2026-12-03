@@ -141,8 +141,10 @@ enum Scene {
 
 #[derive(Debug, Clone)]
 enum Msg {
-    /// Setup › Network: how this computer reaches the rack ("auto", "local", "tailscale").
+    /// Setup › Network: how this computer reaches the rack ("auto", "local", "tailscale"), and
+    /// the choice the pointer is on (its words are shown).
     Way(&'static str),
+    WayHover(Option<&'static str>),
     Tick,
     /// The pointer came onto something that opens a card (where it stands), or left it.
     Hover(Option<(hover::Target, Rectangle)>),
@@ -390,6 +392,7 @@ struct Stage {
     route_at: Instant,
     /// `--network`: Setup › Network was opened by itself once (for pictures).
     network_opened: bool,
+    way_hover: Option<&'static str>,
     wires: Option<cables::Shared>,
     wired: cables::View,
     /// Vade's own cable check, asked when the Cables view opens.
@@ -629,6 +632,7 @@ impl Stage {
             route: net::Shared::default(),
             route_at: Instant::now(),
             network_opened: false,
+            way_hover: None,
             wires: None,
             wired: cables::View::default(),
             vade_cable: None,
@@ -3476,6 +3480,7 @@ impl Stage {
                 self.stir();
             }
             Msg::Way(mode) => self.choose_way(mode),
+            Msg::WayHover(h) => self.way_hover = h,
             Msg::Go(Scene::Theme) => {
                 self.field.wordmark(false);
                 self.scene = Scene::Theme;
@@ -4905,115 +4910,121 @@ impl Stage {
         }
     }
 
-    /// Setup › Network: how this computer reaches the rack, what it sees of Local and of
-    /// Tailscale, and the choice between them.
+    /// Setup › Network, on one page: how this computer reaches the rack now; the choice in one
+    /// line (what each does is said under it, for the one the pointer is on, else the chosen one);
+    /// then Local and Tailscale side by side, each with this computer first.
     fn network_view(&self) -> Element<'_, Msg> {
         let pal = self.field.palette().content();
         let rect = self.search_rect();
+        // The frame's width, not the narrower one of a search: two columns stand side by side.
+        let width = (self.size.width - 120.0).clamp(rect.w.min(520.0), 820.0);
         let label = |t: &'static str| text(t).font(MONO).size(SMALL).color(rgb(pal.ink3, 1.0));
         let small = |t: String| text(t).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0));
-        let line = |t: String| text(t).font(MONO).size(WORD).color(rgb(pal.text, 1.0));
+        let mono = |t: String, c: [u8; 3]| text(t).font(MONO).size(WORD).color(rgb(c, 1.0));
         let Some(rack) = &self.rack else { return Space::new(0, 0).into() };
         let l = self.route.lock().unwrap().clone();
         let head = self.head().map(|h| if h.name.is_empty() { h.address } else { h.name }).unwrap_or_default();
         let mode = rack.mode();
-        let ms = |m: Option<f32>| m.map_or("no answer".to_string(), |m| format!("{m:.1} ms"));
         let asked = l.now.is_some();
-        let mut body = column![].spacing(8).width(rect.w.min(720.0));
+        let ms = |m: Option<f32>| m.map_or("no answer".to_string(), |m| format!("{m:.1} ms"));
 
-        // Right now.
-        body = body.push(label("RIGHT NOW"));
+        // Right now, in one line.
         let by = l.card.as_ref().map(|c| if c.wifi { " by Wi-Fi" } else { " by cable" }).unwrap_or("");
-        body = body.push(line(match &l.now {
+        let now = match &l.now {
             None => "asking…".to_string(),
             Some(rack::Way::Direct) if rack.device.iter().any(|d| d.this && d.address == rack.head) => format!("This computer is {head}: it reaches the other devices over Local."),
-            Some(rack::Way::Direct) => format!("This computer reaches {head} and the other devices over Local{by}."),
-            Some(_) => format!("This computer reaches {head} over Tailscale, and the other devices through {head}."),
-        }));
-        if mode == "auto" && asked {
-            body = body.push(small(match l.in_local {
-                Some(true) => "Automatic: this computer is in the rack's local network, so it takes Local.".to_string(),
-                Some(false) => "Automatic: this computer is not in the rack's local network, so it takes Tailscale.".to_string(),
-                None => String::new(),
-            }));
-        }
+            Some(rack::Way::Direct) => format!("This computer reaches the rack over Local{by}."),
+            Some(_) => format!("This computer reaches {head} over Tailscale, the other devices through {head}."),
+        };
 
-        // The choice.
+        // The choice, in one line; what each does under it.
         let tail_ok = l.tail.running && l.tail.head_found && l.tail.head_online;
         let local_ok = l.in_local == Some(true) || l.devices.iter().any(|d| d.address == rack.head && d.ms.is_some());
         let tail_why = if !l.tail.installed {
-            "Tailscale is not installed on this computer.".to_string()
+            "Tailscale is not installed on this computer".to_string()
         } else if !l.tail.running {
-            "Tailscale is not connected on this computer.".to_string()
+            "Tailscale is not connected on this computer".to_string()
         } else if rack.head_tailscale.is_empty() || !l.tail.head_found {
-            format!("{head} is not in this computer's tailnet.")
+            format!("{head} is not in this computer's tailnet")
         } else {
-            format!("{head} is offline in the tailnet.")
+            format!("{head} is offline in the tailnet")
+        };
+        let says = |key: &str| -> String {
+            let (what, ok, why) = match key {
+                "auto" => ("Local while this computer is in the rack's local network, Tailscale when it is not.".to_string(), tail_ok, tail_why.clone()),
+                "local" => ("Only in the rack's local network: elsewhere this app cannot reach the rack.".to_string(), local_ok, "this computer is not in the rack's local network".to_string()),
+                _ => (format!("Always Tailscale, also in the local network: {head} directly, the other devices through it."), tail_ok, tail_why.clone()),
+            };
+            if asked && !ok && mode != key { format!("{what} Not now: {why}.") } else { what }
         };
         let pick = |key: &'static str, name: &'static str, ok: bool| -> Element<'_, Msg> {
             let on = mode == key;
-            let mark = if on { "(•)" } else { "( )" };
-            if on || (ok && asked) {
-                word(format!("{mark} {name}"), on, 1.0, pal, Msg::Way(key))
-            } else {
-                text(format!("{mark} {name}")).font(MONO).size(WORD).color(rgb(pal.faint, 1.0)).into()
-            }
+            let shown = format!("{} {name}", if on { "(•)" } else { "( )" });
+            let inner: Element<'_, Msg> = if on || (ok && asked) { word(shown, on, 1.0, pal, Msg::Way(key)) } else { text(shown).font(MONO).size(WORD).color(rgb(pal.faint, 1.0)).into() };
+            mouse_area(inner).on_enter(Msg::WayHover(Some(key))).on_exit(Msg::WayHover(None)).into()
         };
-        body = body.push(Space::with_height(10)).push(label("HOW THIS COMPUTER REACHES THE RACK"));
-        body = body.push(pick("auto", "Automatic", tail_ok));
-        body = body.push(small(format!("Local while this computer is in the rack's local network, Tailscale when it is not.{}", if asked && !tail_ok && mode != "auto" { format!(" Not now: {tail_why}") } else { String::new() })));
-        body = body.push(pick("local", "Local", local_ok));
-        body = body.push(small(format!("Only in the rack's local network: elsewhere this app cannot reach the rack.{}", if asked && !local_ok && mode != "local" { " Not now: this computer is not in the rack's local network." } else { "" })));
-        body = body.push(pick("tailscale", "Tailscale", tail_ok));
-        body = body.push(small(format!("Always over Tailscale, also in the local network: {head} directly, the other devices through {head}.{}", if asked && !tail_ok && mode != "tailscale" { format!(" Not now: {tail_why}") } else { String::new() })));
-        body = body.push(small(format!("This choice is kept on this computer only. Nothing changes on {head} or the other devices, and the devices reach each other as before. Another computer with Orbit makes its own choice.")));
+        let choice = row![pick("auto", "Automatic", tail_ok), pick("local", "Local", local_ok), pick("tailscale", "Tailscale", tail_ok)].spacing(28).align_y(Alignment::Center);
+        let explained = says(self.way_hover.unwrap_or(match mode { "auto" => "auto", "local" => "local", _ => "tailscale" }));
 
-        // Local.
-        body = body.push(Space::with_height(10)).push(label("LOCAL"));
-        body = body.push(line(match &l.card {
+        // Local: this computer, then each device.
+        let card = match &l.card {
             Some(c) => {
-                let mut parts = vec![if c.wifi { if c.ssid.is_empty() { "Wi-Fi".to_string() } else { format!("Wi-Fi \u{201c}{}\u{201d}", c.ssid) } } else { "cable".to_string() }, c.address.clone()];
-                if !c.speed.is_empty() {
-                    parts.push(c.speed.clone());
-                }
-                format!("This computer: {}", parts.join(" · "))
+                let what = if c.wifi { if c.ssid.is_empty() { "Wi-Fi".to_string() } else { format!("Wi-Fi \u{201c}{}\u{201d}", c.ssid) } } else { "cable".to_string() };
+                column![mono("This computer".to_string(), pal.text), mono(what, pal.muted), mono([c.address.clone(), c.speed.clone()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · "), pal.muted)].spacing(2)
             }
-            None if asked => "This computer is not in the rack's local network now.".to_string(),
-            None => "asking…".to_string(),
-        }));
-        let mut table = column![].spacing(3);
+            None => column![mono(if asked { "This computer is not in the rack's local network now.".to_string() } else { "asking…".to_string() }, pal.text)],
+        };
+        let mut devices = column![].spacing(2);
         for d in &l.devices {
-            table = table.push(row![
-                text(d.name.clone()).font(MONO).size(WORD).color(rgb(pal.text, 1.0)).width(200),
-                text(d.address.clone()).font(MONO).size(WORD).color(rgb(pal.muted, 1.0)).width(160),
-                text(ms(d.ms)).font(MONO).size(WORD).color(rgb(if d.ms.is_some() { pal.ink3 } else { pal.faint }, 1.0)),
-            ].spacing(12));
+            devices = devices.push(row![
+                text(d.name.clone()).font(MONO).size(SMALL).color(rgb(pal.text, 1.0)).width(Length::Fill),
+                text(d.address.clone()).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0)).width(120),
+                text(ms(d.ms)).font(MONO).size(SMALL).color(rgb(if d.ms.is_some() { pal.ink3 } else { pal.faint }, 1.0)).width(72),
+            ].spacing(8));
         }
-        body = body.push(table);
-        body = body.push(small("Each device's local address and how fast it answers a ping. Wi-Fi or a cable makes no difference to Orbit: it sends little (states, readings, the chat). Devices that do not answer a ping may still answer Orbit.".to_string()));
+        let local = column![label("LOCAL"), card, Space::with_height(4), devices].spacing(6).width(Length::FillPortion(6));
 
-        // Tailscale.
-        body = body.push(Space::with_height(10)).push(label("TAILSCALE"));
+        // Tailscale: this computer, then the head.
+        let mut tail = column![label("TAILSCALE")].spacing(6).width(Length::FillPortion(5));
         if !l.tail.installed || !l.tail.running {
-            body = body.push(line(if !asked { "asking…".to_string() } else if !l.tail.installed { "Tailscale is not installed on this computer.".to_string() } else { "Tailscale is installed on this computer, but not connected.".to_string() }));
+            tail = tail.push(mono(if !asked { "asking…".to_string() } else if !l.tail.installed { "Not installed on this computer.".to_string() } else { "Installed, not connected on this computer.".to_string() }, pal.text));
         } else {
-            body = body.push(line(format!("This computer: {} · {}", if l.tail.name.is_empty() { "in the tailnet" } else { &l.tail.name }, l.tail.address)));
-            body = body.push(line(if rack.head_tailscale.is_empty() {
-                format!("{head}: its Tailscale address is not known (no Tailscale there, or not asked yet).")
+            let mut me = column![mono("This computer".to_string(), pal.text)].spacing(2);
+            for x in [&l.tail.name, &l.tail.address].into_iter().filter(|x| !x.is_empty()) {
+                me = me.push(mono(x.clone(), pal.muted));
+            }
+            tail = tail.push(me);
+            let (state, colour) = if rack.head_tailscale.is_empty() {
+                ("its Tailscale address is not known".to_string(), pal.faint)
             } else if !l.tail.head_found {
-                format!("{head}: {} is not in this computer's tailnet.", rack.head_tailscale)
+                ("not in this computer's tailnet".to_string(), pal.faint)
+            } else if !l.tail.head_online {
+                ("offline".to_string(), pal.faint)
             } else {
-                let mut parts = vec![if l.tail.head_name.is_empty() { rack.head_tailscale.clone() } else { format!("{} · {}", l.tail.head_name, rack.head_tailscale) }, if l.tail.head_online { "online".into() } else { "offline".into() }];
-                if !l.tail.head_path.is_empty() {
-                    parts.push(l.tail.head_path.clone());
-                }
-                if l.tail.head_online {
-                    parts.push(ms(l.tail.head_ms));
-                }
-                format!("{head}: {}", parts.join(" · "))
-            }));
-            body = body.push(small(format!("Over Tailscale only {head} is reached; it reaches the other devices in its local network. A direct path is about as fast as Local; a relay is slower.")));
+                let path = if l.tail.head_path.starts_with("direct") { "direct" } else if l.tail.head_path.is_empty() { "" } else { "through a relay" };
+                ([Some("online"), (!path.is_empty()).then_some(path)].into_iter().flatten().map(str::to_string).chain([ms(l.tail.head_ms)]).collect::<Vec<_>>().join(" · "), pal.ink3)
+            };
+            let mut it = column![mono(head.clone(), pal.text)].spacing(2);
+            for x in [&l.tail.head_name, &rack.head_tailscale].into_iter().filter(|x| !x.is_empty()) {
+                it = it.push(mono(x.clone(), pal.muted));
+            }
+            tail = tail.push(Space::with_height(4)).push(it.push(mono(state, colour)));
+            tail = tail.push(small(format!("Only {head} is reached over Tailscale; it reaches the other devices itself. Direct is about as fast as Local; a relay is slower.")));
         }
+
+        let mut body = column![
+            label("RIGHT NOW"),
+            mono(now, pal.text),
+            Space::with_height(12),
+            label("HOW THIS COMPUTER REACHES THE RACK"),
+            choice,
+            small(explained),
+            small(format!("Kept on this computer only: nothing changes on {head} or the other devices.")),
+            Space::with_height(12),
+            row![local, tail].spacing(32),
+        ]
+        .spacing(8)
+        .width(width);
         if let Some(n) = &self.note {
             body = body.push(small(n.clone()));
         }
