@@ -1148,6 +1148,20 @@ impl Stage {
         }
         // Picked Sparks are always named to Vade; else Vade may take the first ones of its setup.
         let named = self.picked.len() == self.count && self.count > 0;
+        // One picked Spark that is a machine of Vade's setup for this same model (copies leave such
+        // a setup): named with --hosts, a machine of the setup as it stands. With one name and a
+        // setup of several machines, --sparks starts on the setup's first machine instead.
+        let setup_model = self.ran.status.as_ref().map_or("", |s| s.model.as_str());
+        if let (true, 1, Some(r)) = (named, self.count, self.runners().first())
+            && self.ran.setup.len() > 1
+            && self.ran.setup.contains(&r.name)
+            && setup_model == k.name()
+        {
+            let mut words = vec!["up".to_string()];
+            words.extend(k.up.iter().map(|w| w.to_string()));
+            words.extend(["--hosts".to_string(), r.name.clone()]);
+            return engine::safe(&r.name).then_some(words);
+        }
         run::up_words(&run::KNOWN[self.model], self.count, &self.runners(), if named { &[] } else { &self.ran.setup }, self.ran.status.as_ref().map_or("", |s| s.model.as_str()))
     }
 
