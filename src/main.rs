@@ -414,6 +414,8 @@ struct Stage {
     /// The background stands still; and how large everything is drawn (1 = as designed).
     still: bool,
     zoom: f32,
+    /// When the size last changed: it is said in the middle of the window for a moment.
+    zoom_said: Option<Instant>,
     drawn: Option<(Size, [u8; 3], [u8; 3])>,
     /// Whether the app takes the desktop theme's colours, and when it looked at the theme last.
     follow_theme: bool,
@@ -637,7 +639,8 @@ impl Stage {
             weighed: weights::Search::default(),
             still: rack::folder().join("still").exists(),
             drawn: None,
-            zoom: std::fs::read_to_string(rack::folder().join("zoom")).ok().and_then(|z| z.trim().parse().ok()).filter(|z: &f32| (0.7..=1.6).contains(z)).unwrap_or(1.0),
+            zoom: std::fs::read_to_string(rack::folder().join("zoom")).ok().and_then(|z| z.trim().parse().ok()).filter(|z: &f32| (ZOOMS[0]..=ZOOMS[ZOOMS.len() - 1]).contains(z)).unwrap_or(1.0),
+            zoom_said: None,
             follow_theme: rack::folder().join("follow-theme").exists(),
             theme_at: Instant::now() - Duration::from_secs(10),
             open_in: false,
@@ -2026,6 +2029,13 @@ impl Stage {
         }
     }
 
+    /// The background drawn for the window as it is: its size in the app's units, at the screen's
+    /// own pixels (the desktop's scale times the app's size).
+    fn fit(&mut self) {
+        self.field.resize(self.size.width, self.size.height, self.scale * self.zoom);
+        self.zones();
+    }
+
     fn is_spark(&self, ip: &str) -> bool {
         self.rack.as_ref().is_some_and(|r| r.device.iter().any(|d| d.address == ip && d.kind == "spark"))
     }
@@ -2615,19 +2625,16 @@ impl Stage {
             Msg::Opened(id, size) => {
                 self.window = Some(id);
                 self.size = size;
-                self.field.resize(size.width, size.height, self.scale);
-                self.zones();
+                self.fit();
                 return window::get_scale_factor(id).map(Msg::Scale);
             }
             Msg::Resized(size) => {
                 self.size = size;
-                self.field.resize(size.width, size.height, self.scale);
-                self.zones();
+                self.fit();
             }
             Msg::Scale(scale) => {
                 self.scale = scale;
-                self.field.resize(self.size.width, self.size.height, scale);
-                self.zones();
+                self.fit();
             }
             Msg::Focus(on) => {
                 self.focused = on;
@@ -2996,8 +3003,20 @@ impl Stage {
                 let _ = std::fs::remove_file(rack::folder().join("matrix"));
             }
             Msg::Zoom(step) => {
-                self.zoom = if step == 0 { 1.0 } else { (self.zoom + step as f32 * 0.1).clamp(0.7, 1.6) };
-                let _ = std::fs::write(rack::folder().join("zoom"), format!("{:.1}", self.zoom));
+                // The next size up or down the steps (from one between two, the nearer one), or 100 %.
+                let was = self.zoom;
+                self.zoom = match step {
+                    0 => 1.0,
+                    s if s > 0 => ZOOMS.iter().copied().find(|z| *z > was + 0.01).unwrap_or(was),
+                    _ => ZOOMS.iter().rev().copied().find(|z| *z < was - 0.01).unwrap_or(was),
+                };
+                if (self.zoom - was).abs() > f32::EPSILON {
+                    // The window keeps its size on the screen: in the app's own units it grows or shrinks.
+                    self.size = Size::new(self.size.width * was / self.zoom, self.size.height * was / self.zoom);
+                    self.fit();
+                    let _ = std::fs::create_dir_all(rack::folder()).and_then(|_| std::fs::write(rack::folder().join("zoom"), format!("{:.2}", self.zoom)));
+                }
+                self.zoom_said = Some(Instant::now());
             }
             // Kept as a small file beside the rack file: it is this computer's own choice.
             Msg::Theme(on) => {
@@ -4535,8 +4554,15 @@ impl Stage {
             small("On: the background moves. Off: it stands still, which also saves processor time."),
             Space::with_height(10),
             label("SIZE"),
-            row![act("−", false, 1.0, pal, Some(Msg::Zoom(-1))), text(format!("{:.0} %", self.zoom * 100.0)).font(MONO).size(WORD).color(rgb(pal.text, 1.0)), act("+", false, 1.0, pal, Some(Msg::Zoom(1))), act("100 %", false, 1.0, pal, Some(Msg::Zoom(0)))].spacing(10).align_y(Alignment::Center),
-            small("Everything larger or smaller: text, drawings, buttons."),
+            row![
+                act("−", false, 1.0, pal, (self.zoom > ZOOMS[0] + 0.01).then_some(Msg::Zoom(-1))),
+                text(format!("{:.0} %", self.zoom * 100.0)).font(MONO).size(WORD).color(rgb(pal.text, 1.0)).width(64).align_x(Alignment::Center),
+                act("+", false, 1.0, pal, (self.zoom < ZOOMS[ZOOMS.len() - 1] - 0.01).then_some(Msg::Zoom(1))),
+                act("100 %", false, 1.0, pal, ((self.zoom - 1.0).abs() > 0.01).then_some(Msg::Zoom(0))),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            small("Everything larger or smaller: text, drawings, buttons. Anywhere in the app: Ctrl + and Ctrl − change it, Ctrl 0 goes back to 100 %. It is this computer's own choice."),
         ]
         .spacing(8)
         .width(rect.w.min(720.0));
@@ -5750,6 +5776,14 @@ impl Stage {
                 layers = layers.push(container(live).padding(iced::Padding { top: anchor.y, left: anchor.x, right: 0.0, bottom: 0.0 }).width(Length::Fill).height(Length::Fill));
             }
         }
+        // The size just changed: said in the middle for a moment, then it fades.
+        if let Some(t) = self.zoom_said.filter(|t| t.elapsed() < Duration::from_millis(1400)) {
+            let a = (1.0 - (t.elapsed().as_secs_f32() - 0.9).max(0.0) / 0.5).clamp(0.0, 1.0);
+            let pill = container(text(format!("{:.0} %", self.zoom * 100.0)).font(MONO).size(LEAD).color(rgb(pal.sel, a)))
+                .padding([10, 22])
+                .style(move |_| container::Style { background: Some(Background::Color(rgb(pal.ink1, 0.85 * a))), border: Border { color: rgb(pal.faint, a), width: 1.0, radius: 14.0.into() }, ..container::Style::default() });
+            layers = layers.push(container(pill).width(Length::Fill).height(Length::Fill).align_x(Alignment::Center).align_y(Alignment::Center));
+        }
         if staged {
             // Remote access: a round button in the upper right corner, left of the updates mark.
             let count = self.news().values().map(Vec::len).sum::<usize>() + self.app_update.is_some() as usize;
@@ -5968,6 +6002,12 @@ impl Stage {
             // Enter that a text field took (its own "send") is not also the screen's step.
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Enter), .. }) if status == iced::event::Status::Ignored => Some(Msg::Enter),
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Character(c), modifiers, .. }) if modifiers.control() && c.as_str() == "r" => Some(Msg::Again),
+            // The size, as in a browser: Ctrl + and Ctrl − (also Ctrl = on keyboards where + needs Shift), Ctrl 0 for 100 %.
+            Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Character(c), modifiers, .. }) if modifiers.control() && matches!(c.as_str(), "+" | "=" | "-" | "0") => Some(Msg::Zoom(match c.as_str() {
+                "-" => -1,
+                "0" => 0,
+                _ => 1,
+            })),
             _ => None,
         });
         // Twenty pictures a second in front (the current is slow; the old app used fifteen);
@@ -6054,6 +6094,9 @@ const HELP: &str = "Orbit: your Sparks, run with Vade. (`orbit` and `orbit-app` 
                                 (--here: this computer only); the app has the same under Setup → Uninstall
   orbit help                    this list
 ";
+
+/// The sizes the app steps through (Ctrl + / Ctrl −, and Setup › Theme).
+const ZOOMS: [f32; 9] = [0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.4, 1.6];
 
 /// A look at a device that failed because it did not answer (off, starting, or not on the network),
 /// as against one that found something wrong there.
