@@ -412,8 +412,8 @@ Panel {
                 detail: [String(modelData.state || ""), String(modelData.fact || "")].filter(function(x) { return x !== "" }).join("  ·  ")
                 faded: modelData.state === "away"
                 device: String(modelData.address || "")
-                canShell: device !== ""
-                canPower: modelData.can_power === true
+                canShell: device !== "" && modelData.state !== "away"
+                canPower: modelData.can_power === true && modelData.state !== "away"
                 onActivated: root.openDevice(device)
               }
             }
@@ -441,8 +441,8 @@ Panel {
                 detail: [String(modelData.kind || ""), modelData.state === "away" ? "away" : ""].filter(function(x) { return x !== "" }).join("  ·  ")
                 faded: modelData.state === "away"
                 device: String(modelData.address || "")
-                canShell: device !== ""
-                canPower: modelData.can_power === true
+                canShell: device !== "" && modelData.state !== "away"
+                canPower: modelData.can_power === true && modelData.state !== "away"
                 onActivated: root.openDevice(device)
               }
             }

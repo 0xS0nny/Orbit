@@ -1700,6 +1700,10 @@ impl Stage {
         };
         let armed = |k: &str| self.armed.as_deref() == Some(k);
         let mut icons = row![].spacing(8).align_y(Alignment::Center);
+        // A device that is off has nothing to restart or power off.
+        if self.not_answering(d) || self.out_of_reach(d) {
+            return icons.into();
+        }
         if d.kind == "spark" && self.care.is_some() && self.cared.installed() {
             let c = &self.cared;
             let free = c.doing.is_none() && !c.looking;
@@ -2022,6 +2026,12 @@ impl Stage {
     fn not_answering(&self, d: &rack::Device) -> bool {
         let head = self.rack.as_ref().is_some_and(|r| r.head == d.address);
         !d.this && self.there.get(&d.address) == Some(&false) && !(head && self.locked_door.is_some())
+    }
+
+    /// Away from home with the head off: what is behind the head cannot be asked at all. Not "off",
+    /// but not "ready" either.
+    fn out_of_reach(&self, d: &rack::Device) -> bool {
+        !d.this && self.present.is_some() && !self.there.contains_key(&d.address) && self.head().is_some_and(|h| h.address != d.address && self.not_answering(&h))
     }
 
     /// The devices that are back on the network but have not answered the rack's look again yet.
@@ -4403,6 +4413,9 @@ impl Stage {
         if self.not_answering(d) {
             return ("not answering".into(), false);
         }
+        if self.out_of_reach(d) {
+            return ("out of reach".into(), false);
+        }
         let v = &self.vade;
         let head = self.rack.as_ref().is_some_and(|r| r.head == d.address);
         let serving = self.ran.status.as_ref().is_some_and(|s| s.ready);
@@ -4532,15 +4545,16 @@ impl Stage {
         }
         for d in &rack.device {
             if d.kind != "spark" {
-                let state = if self.not_answering(d) { "away" } else if self.there.get(&d.address) == Some(&true) || d.this { "here" } else { "" };
-                f.others.push((named(d), d.kind.clone(), d.address.clone(), self.powered.contains(&d.address) && !d.this, state));
+                let state = if self.not_answering(d) || self.out_of_reach(d) { "away" } else if self.there.get(&d.address) == Some(&true) || d.this { "here" } else { "" };
+                f.others.push((named(d), d.kind.clone(), d.address.clone(), self.powered.contains(&d.address) && !d.this && state != "away", state));
                 continue;
             }
             let reading = self.lived.get(&d.address).cloned();
             // Vade's setup names the Sparks a model runs on, by the head's names for them.
             let known = self.reach.iter().find(|r| r.device.address == d.address).map(|r| r.name.clone());
             let serves = on && (self.ran.setup.is_empty() || known.is_some_and(|n| self.ran.setup.contains(&n)));
-            f.sparks.push(bar::Spark { name: named(d), address: d.address.clone(), power: self.helpers.contains(&d.address) || self.cared.installed() && self.device == d.address, state: if reading.is_none() { "away" } else if serves { "serving" } else { "idle" }, reading });
+            let away = reading.is_none() || self.not_answering(d) || self.out_of_reach(d);
+            f.sparks.push(bar::Spark { name: named(d), address: d.address.clone(), power: !away && (self.helpers.contains(&d.address) || self.cared.installed() && self.device == d.address), state: if away { "away" } else if serves { "serving" } else { "idle" }, reading: if away { None } else { reading } });
         }
         f
     }
@@ -5623,7 +5637,8 @@ impl Stage {
             let has = d.this || !d.own.is_empty() || !d.user.is_empty();
             body = body.push(text(way).font(MONO).size(WORD).color(rgb(if has { pal.text } else { pal.muted }, 1.0)));
             if has {
-                body = body.push(Space::with_height(4)).push(act("Open a terminal on it", false, 1.0, pal, Some(Msg::Shell)));
+                let off = self.not_answering(d) || self.out_of_reach(d);
+                body = body.push(Space::with_height(4)).push(act(if off { "Open a terminal on it (it does not answer)" } else { "Open a terminal on it" }, false, 1.0, pal, (!off).then_some(Msg::Shell)));
             } else {
                 let working = prep.is_some_and(|p| matches!(p.state, State::Checking | State::Working(_)));
                 body = body.push(small(if d.kind == "switch" { "Type its login: the app copies its own key to the switch and imports it for that login (MikroTik RouterOS). Note: RouterOS then accepts only keys for that login over SSH, unless told otherwise. Or use the access this computer already has: then nothing is changed on the switch.".to_string() } else { "Type its login: the app adds its own key there. The password is used once and is not kept. Or use the access this computer already has.".to_string() }));

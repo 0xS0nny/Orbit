@@ -257,9 +257,9 @@ pub fn status_cmd() {
             _ => "",
         };
         if d.kind == "spark" {
-            f.sparks.push(Spark { name, address: d.address.clone(), power, state, reading: None });
+            f.sparks.push(Spark { name, address: d.address.clone(), power: power && state != "away", state, reading: None });
         } else {
-            f.others.push((name, d.kind.clone(), d.address.clone(), power, state));
+            f.others.push((name, d.kind.clone(), d.address.clone(), power && state != "away", state));
         }
     }
     // The head does not answer: perhaps it restarted and its disk waits for the password.
