@@ -134,6 +134,12 @@ pub fn install(shared: &Shared, d: &Device, password: String) {
                 .map(|_| "The helper is installed.".to_string())
                 .map_err(|e| if e.contains("incorrect password") || e.contains("try again") || e.contains("password is required") || e.contains("no password was provided") { "sudo did not accept that password.".to_string() } else { e })
         })();
+        if said.is_ok() {
+            // Known at once, not at the next look: the bar offers restart and power off now, and
+            // the app counts the helper in (updates, restarts).
+            crate::power::remember(&d.address, Some(&crate::power::Way::Helper));
+            crate::updates::look_devices_now();
+        }
         done(&shared, &d, said);
     });
 }

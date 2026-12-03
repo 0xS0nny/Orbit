@@ -365,6 +365,11 @@ struct Stage {
     /// The chat: the way to the engine, what was said, what is being typed, and the stop switch.
     line: Arc<Mutex<Option<Result<chat::Line, String>>>>,
     talk: chat::Shared,
+    /// Whether the way to the engine worked at the last look, and which model it was for.
+    line_was_ok: bool,
+    talk_for: Option<String>,
+    /// The model that ran at the last look, and whether it was ready.
+    runs_for: Option<(String, bool)>,
     talked: chat::Talk,
     typed: String,
     /// A storage box's two settings as they are being typed: how the head names it, its folder.
@@ -600,6 +605,9 @@ impl Stage {
             looked: Arc::new(Mutex::new(None)),
             line: Arc::new(Mutex::new(None)),
             talk: chat::Shared::default(),
+            line_was_ok: false,
+            talk_for: None,
+            runs_for: None,
             talked: chat::Talk::default(),
             typed: String::new(),
             store: (String::new(), String::new()),
@@ -1468,6 +1476,14 @@ impl Stage {
             self.ran = run::View::default();
         }
         self.zones();
+    }
+
+    /// Which models are where, read anew quietly (what is shown stays until the answer is in).
+    fn models_again(&mut self) {
+        if let (Some(shared), Some(c)) = (&self.run, self.ctx()) {
+            run::again(shared, &c);
+            self.models_looked = Instant::now();
+        }
     }
 
     fn run(&mut self) {
@@ -2388,6 +2404,34 @@ impl Stage {
                         self.relined |= dead;
                         self.open_line();
                     }
+                    // The way was opened anew and works: what went wrong before is over, and no
+                    // longer said under the chat (an answer that broke off says so in itself).
+                    if state == Some(true) && !self.line_was_ok {
+                        let mut t = self.talk.lock().unwrap();
+                        if !t.busy && t.error.as_deref().is_some_and(|e| e.starts_with("The engine did not answer")) {
+                            t.error = None;
+                        }
+                    }
+                    self.line_was_ok = state == Some(true);
+                }
+                // A model started or stopped, here or anywhere else (Vade by hand, another computer):
+                // which models are where, and the head's setup, are read anew.
+                let now_runs = self.ran.status.as_ref().filter(|s| !s.model.is_empty()).map(|s| (s.model.clone(), s.ready));
+                if now_runs != self.runs_for && !self.ran.checking && !self.ran.busy() {
+                    if self.runs_for.is_some() || now_runs.is_some() {
+                        self.models_again();
+                    }
+                    self.runs_for = now_runs;
+                }
+                // A model started or stopped since: an error from the one before means nothing now.
+                let serving = self.ran.status.as_ref().filter(|s| s.ready).map(|s| s.endpoint.clone());
+                if serving != self.talk_for {
+                    let mut t = self.talk.lock().unwrap();
+                    if !t.busy {
+                        t.error = None;
+                    }
+                    drop(t);
+                    self.talk_for = serving;
                 }
                 if self.scene == Scene::Home && self.keep.is_none() && self.run.is_some() && !self.ran.checking && std::env::args().any(|a| a == "--history") {
                     self.history();
@@ -2556,7 +2600,13 @@ impl Stage {
                     self.cable_now = l.lock().unwrap().clone();
                 }
                 if let Some(dk) = &self.disk {
-                    self.disked = dk.lock().unwrap().clone();
+                    let fresh = dk.lock().unwrap().clone();
+                    // A model deleted from a Spark: which models are where is read anew (the Models page).
+                    let removed = fresh.said != self.disked.said && fresh.said.as_deref().is_some_and(|s| s.ends_with(" is removed."));
+                    self.disked = fresh;
+                    if removed {
+                        self.models_again();
+                    }
                 }
                 if let Some(keep) = &self.keep {
                     let fresh = keep.lock().unwrap().clone();
