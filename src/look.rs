@@ -174,6 +174,16 @@ pub fn again<'a, M: Clone + 'a>(looking: bool, time: f32, pal: Palette, msg: Opt
         .into()
 }
 
+/// Something with a few words beside it while the pointer rests on it.
+pub fn tip<'a, M: 'a>(content: Element<'a, M>, words: String, pal: Palette) -> Element<'a, M> {
+    let card = container(text(words).font(MONO).size(SMALL).color(rgb(pal.text, 1.0))).padding([6, 10]).style(move |_| container::Style {
+        background: Some(Background::Color(rgb(pal.bg, 0.98))),
+        border: Border { color: rgb(pal.ink2, 1.0), width: 1.0, radius: RADIUS.into() },
+        ..container::Style::default()
+    });
+    iced::widget::tooltip(content, card, iced::widget::tooltip::Position::Left).gap(8).into()
+}
+
 /// A switch for something that is on or off, with what it is beside it. `None` as message
 /// shows it resting (it cannot be turned right now).
 pub fn switch<'a, M: Clone + 'a>(label: impl Into<String>, on: bool, pal: Palette, msg: Option<M>) -> Element<'a, M> {

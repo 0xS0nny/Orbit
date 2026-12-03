@@ -36,7 +36,7 @@ Spark, and the head's own access to the Sparks, which Vade needs.
 | Models | Vade's models and where each is held; weights downloaded with Vade's own `vade pull`, copied from storage or from another Spark over the cables; Vade's plan before a start; start on the Sparks you choose (pairs that are cabled together) and stop; logs, benchmark, verify; the coding agents ("Open in"), in a terminal. Jobs run side by side; each has its own card with progress and log |
 | Chat | Talk to the model that runs |
 | History | Tokens and energy of the last 24 hours and in all, written down by the keeper on the head; whether a model comes back after a power cut |
-| Setup | Devices (keys, logins, updates for each, Orbit on other computers), Vade (its version everywhere, install and update), Cables (live traffic, health, a speed test, `vade cable`, addresses for cables that have none), Scan devices, Uninstall |
+| Setup | Devices (keys, logins, updates for each, Orbit on other computers), Vade (its version everywhere, install and update), Cables (live traffic, health, a speed test, `vade cable`, addresses for cables that have none), Scan devices; at the foot of Devices, Remove Orbit from the rack |
 
 ## On the desktop
 
@@ -147,7 +147,7 @@ head and you give it access to the Sparks. A password is used for the logins you
 
 ## Uninstall
 
-Setup → **Uninstall** (or `orbit open uninstall`; in a terminal `orbit uninstall`) takes Orbit out again and
+Setup → Devices → **Remove Orbit from the rack…** at the foot of the page (or `orbit open uninstall`; in a terminal `orbit uninstall`) takes Orbit out again and
 leaves nothing of its own behind. It says first what goes where and what stays, and acts on a second click.
 
 1. **The rack's devices** ("From the rack's devices too", on when a rack is set up), the head last, as the way

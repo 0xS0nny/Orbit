@@ -50,6 +50,8 @@ use std::time::{Duration, Instant};
 /// Room under the wordmark that the letters' layout leaves for what stands below.
 const COPY_H: f32 = 90.0;
 const LINE_H: f32 = 22.0;
+/// The line Chat is typed into.
+const CHAT_INPUT: &str = "chat";
 const FRAME_GAP: f32 = 16.0;
 /// Seconds the old content takes to scramble away, and the new one to decode in.
 const OUT: f32 = 0.16;
@@ -557,6 +559,8 @@ struct Stage {
     uninstall_rack: bool,
     /// Uninstall: the full list of what goes and what stays is open.
     uninstall_details: bool,
+    /// Chat was opened: the cursor is put into its line as soon as it can take words.
+    chat_focus: bool,
     /// The last "Look again" pressed, and when: it turns for a moment at least, even when the answer is at once.
     asked: Option<(&'static str, f32)>,
     uninstall: Option<uninstall::Shared>,
@@ -754,6 +758,7 @@ impl Stage {
             hush: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             uninstall_rack: true,
             uninstall_details: false,
+            chat_focus: false,
             asked: None,
             uninstall: None,
             uninstalled: uninstall::Progress::default(),
@@ -1550,6 +1555,7 @@ impl Stage {
     fn chat(&mut self) {
         self.field.wordmark(false);
         self.scene = Scene::Chat;
+        self.chat_focus = true;
         self.armed = None;
         if self.can_talk() && self.line.lock().unwrap().is_none() {
             self.open_line();
@@ -2340,6 +2346,14 @@ impl Stage {
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Tick => {
+                // Chat opened: the cursor goes into the line to type in, once it can take words.
+                if self.chat_focus && self.scene == Scene::Chat && matches!(&*self.line.lock().unwrap(), Some(Ok(_))) {
+                    self.chat_focus = false;
+                    return text_input::focus(text_input::Id::new(CHAT_INPUT));
+                }
+                if self.chat_focus && self.scene != Scene::Chat {
+                    self.chat_focus = false;
+                }
                 self.follow_installs();
                 // The footer mark, as the bar's: a turn in 8 seconds while a model serves, in 2 while it writes.
                 match self.ran.status.as_ref().filter(|s| s.ready) {
@@ -3831,9 +3845,9 @@ impl Stage {
         let mut rows = column![].spacing(6);
         // Orbit itself on this computer: its version, a newer one, or why it cannot look.
         let (orbit_says, orbit_act): (String, Element<'_, Msg>) = match (&self.app_update, &self.app_why) {
-            (Some(v), _) => (format!("Orbit {} here · {v} is out", env!("CARGO_PKG_VERSION")), act("↑  Update Orbit", true, 1.0, pal, Some(Msg::UpdateApp))),
-            (None, Some(why)) => (format!("Orbit {} here · {why}", env!("CARGO_PKG_VERSION")), again(updates::looking() || self.just_asked("updates"), self.field.time(), pal, Some(Msg::UpdatesLook))),
-            (None, None) => (format!("Orbit {} here · up to date", env!("CARGO_PKG_VERSION")), again(updates::looking() || self.just_asked("updates"), self.field.time(), pal, Some(Msg::UpdatesLook))),
+            (Some(v), _) => (format!("Orbit {} · {v} is out", env!("CARGO_PKG_VERSION")), act("↑  Update Orbit", true, 1.0, pal, Some(Msg::UpdateApp))),
+            (None, Some(why)) => (format!("Orbit {} · {why}", env!("CARGO_PKG_VERSION")), again(updates::looking() || self.just_asked("updates"), self.field.time(), pal, Some(Msg::UpdatesLook))),
+            (None, None) => (format!("Orbit {} · up to date", env!("CARGO_PKG_VERSION")), again(updates::looking() || self.just_asked("updates"), self.field.time(), pal, Some(Msg::UpdatesLook))),
         };
         rows = rows.push(container(row![text(orbit_says).font(MONO).size(SMALL).color(rgb(if self.app_update.is_some() { pal.sel } else { pal.muted }, 1.0)).width(Length::Fill), orbit_act].spacing(12).align_y(Alignment::Center)).width(width).padding([4, 14]));
         // Everything that can be installed from here, at once.
@@ -3994,7 +4008,9 @@ impl Stage {
             let button_: Element<'_, Msg> = if let Some(word_) = installing {
                 text(word_).font(MONO).size(SMALL).color(rgb(pal.sel, 1.0)).into()
             } else if installable.contains(&p.device.address) && serving.contains(&p.device.address) {
-                act("In use", false, 1.0, pal, None)
+                // It waits while a model runs there; the pointer on it says so.
+                let model = self.ran.status.as_ref().map(|s| bar::title(&s.model)).filter(|m| !m.is_empty()).unwrap_or_else(|| "A model".to_string());
+                look::tip(act("↑  Update", false, 1.0, pal, None::<Msg>), format!("{model} is running on it right now.\nStop the model on Models, then update."), pal)
             } else if installable.contains(&p.device.address) {
                 look::sure("↑  Update", self.armed.as_deref() == Some(key.as_str()), pal, Some(Msg::UpdateDevice(p.device.address.clone())))
             } else if restartable.contains(&p.device.address) {
@@ -4077,6 +4093,15 @@ impl Stage {
         body = body.push(row![act("Back", false, 1.0, pal, Some(Msg::Back)), again(self.devices_looking(), self.field.time(), pal, (!busy).then_some(Msg::LookAgain)), act("Go on", true, 1.0, pal, (sparks_ready && !busy).then_some(Msg::GoOn))].spacing(10));
         if let Some(note) = &self.note {
             body = body.push(text(note.as_str()).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0)).width(width));
+        }
+        // Taking Orbit away again: seldom wanted, so a quiet line at the foot, once the rack is set up.
+        if self.rack.is_some() {
+            let remove = button(text("Remove Orbit from the rack…").font(MONO).size(SMALL)).padding(0).on_press(Msg::Go(Scene::Uninstall)).style(move |_, status| button::Style {
+                background: None,
+                text_color: rgb(if matches!(status, button::Status::Hovered) { pal.sel } else { pal.faint }, 1.0),
+                ..button::Style::default()
+            });
+            body = body.push(Space::with_height(14)).push(remove).push(Space::with_height(10));
         }
         container(scrollable(body).height(Length::Fill)).width(Length::Fill).height(rect.h).into()
     }
@@ -5113,7 +5138,7 @@ impl Stage {
         }
     }
 
-    /// Setup → Uninstall: what goes where, what stays, and the two clicks that do it.
+    /// Setup → Devices → Remove Orbit: what goes where, what stays, and the two clicks that do it.
     fn uninstall_view(&self) -> Element<'_, Msg> {
         let pal = self.field.palette().content();
         let rect = self.search_rect();
@@ -5129,7 +5154,7 @@ impl Stage {
         };
         let bar = || scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4).margin(2));
         let mut body = column![
-            label("UNINSTALL".into()),
+            label("REMOVE ORBIT".into()),
             text("Takes away everything Orbit added, then closes the window. Vade, your models and the cabling stay.").font(SANS).size(BODY).color(rgb(pal.text, 1.0)).width(Length::Fill),
         ]
         .spacing(8)
@@ -5259,11 +5284,13 @@ impl Stage {
     fn setup_line(&self) -> Element<'_, Msg> {
         let pal = self.field.palette().content();
         let mut line = row![].align_y(Alignment::Center);
-        for (i, (label, to)) in [("Devices", Scene::Prepare), ("Network", Scene::Network), ("Vade", Scene::Engine), ("Cables", Scene::Cables), ("Theme", Scene::Theme), ("Scan devices", Scene::Search), ("Uninstall", Scene::Uninstall)].into_iter().enumerate() {
+        for (i, (label, to)) in [("Devices", Scene::Prepare), ("Network", Scene::Network), ("Vade", Scene::Engine), ("Cables", Scene::Cables), ("Theme", Scene::Theme), ("Scan devices", Scene::Search)].into_iter().enumerate() {
             if i > 0 {
                 line = line.push(text("  ·  ").font(MONO).size(WORD).color(rgb(pal.faint, 1.0)));
             }
-            line = line.push(word(label, self.scene == to, 1.0, pal, Msg::Go(to)));
+            // Removing Orbit is reached from the foot of Devices.
+            let lit = self.scene == to || (to == Scene::Prepare && self.scene == Scene::Uninstall);
+            line = line.push(word(label, lit, 1.0, pal, Msg::Go(to)));
         }
         container(row![line].align_y(Alignment::Center)).width(Length::Fill).height(SUB_H).align_x(Alignment::Center).into()
     }
@@ -5787,7 +5814,7 @@ impl Stage {
             _ if t.tokens > 0 => format!("{} tokens · {:.1} a second", t.tokens, t.per_second),
             _ => String::new(),
         };
-        let mut input = text_input("Say something", &self.typed).font(MONO).size(WORD).padding([8, 10]).width(Length::Fill).style(field);
+        let mut input = text_input("Say something", &self.typed).id(text_input::Id::new(CHAT_INPUT)).font(MONO).size(WORD).padding([8, 10]).width(Length::Fill).style(field);
         if open {
             input = input.on_input(Msg::Typed).on_submit(Msg::Say);
         }
@@ -6697,7 +6724,7 @@ const HELP: &str = "Orbit: your Sparks, run with Vade. (`orbit` and `orbit-app` 
   orbit version                 which Orbit this is, and the newest release
   orbit update                  install the newest Orbit (fetched through the head if this computer cannot)
   orbit uninstall               remove Orbit: its parts on the rack's devices first, then everything here
-                                (--here: this computer only); the app has the same under Setup → Uninstall
+                                (--here: this computer only); the app has the same under Setup → Devices → Remove Orbit
   orbit help                    this list
 ";
 
@@ -6802,7 +6829,7 @@ fn main() -> iced::Result {
         // Another computer keeps the way to a rack's remote access, for `orbit code` there.
         Some("connect") => std::process::exit(remote::connect_cmd(args.get(1).map_or("", String::as_str), args.get(2).map_or("", String::as_str))),
         Some("unlock" | "--unlock") => std::process::exit(unlock::unlock_cmd()),
-        // Orbit taken out again: the rack's devices first, then this computer (Setup → Uninstall in the app).
+        // Orbit taken out again: the rack's devices first, then this computer (Setup → Devices → Remove Orbit in the app).
         Some("uninstall" | "--uninstall") => std::process::exit(uninstall::cli(&args[1..])),
         Some("--power") => std::process::exit(bar::power_cmd(args.get(1).map_or("", String::as_str), args.get(2).map_or("", String::as_str))),
         Some("--shell") => std::process::exit(bar::shell_cmd(args.get(1).map_or("", String::as_str))),
