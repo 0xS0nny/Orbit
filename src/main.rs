@@ -1319,7 +1319,9 @@ impl Stage {
             .filter(|d| d.kind != "switch")
             .map(|d| {
                 let (state, lit) = self.device_state(d);
-                let r = self.lived.get(&d.address);
+                // A device that is off has no readings and nothing to update: what it said last is not shown.
+                let off = self.not_answering(d) || self.out_of_reach(d);
+                let r = self.lived.get(&d.address).filter(|_| !off);
                 map::Unit {
                     address: d.address.clone(),
                     name: if d.name.is_empty() { d.address.clone() } else { d.name.clone() },
@@ -1333,7 +1335,7 @@ impl Stage {
                     lit,
                     off: self.not_answering(d),
                     lines: [r.map(|r| format!("{:.0}/{:.0} GB · {:.0} °C · {:.0} W", r.used, r.total, r.heat, r.watts)).unwrap_or_default(), String::new()],
-                    news: news.get(&d.address).map_or(0, Vec::len),
+                    news: if off { 0 } else { news.get(&d.address).map_or(0, Vec::len) },
                     busy: self.busy_word(d).is_some(),
                     memory: r.filter(|r| r.total > 0.0).map(|r| r.used / r.total),
                     jack: jacks.iter().position(|j| port(&j.name).is_some_and(|p| !d.mac.is_empty() && p.macs.iter().any(|m| m.eq_ignore_ascii_case(&d.mac)))),
@@ -4405,7 +4407,8 @@ impl Stage {
     fn device_state(&self, d: &rack::Device) -> (String, bool) {
         use engine::{Access, State as Vade};
         if self.locked_door.is_some() && self.rack.as_ref().is_some_and(|r| r.head == d.address) {
-            return (if self.unlocking.is_some() { "password in the terminal…" } else { "is waiting for its disk password" }.into(), false);
+            // Short words: they stand under the drawing, between its neighbours.
+            return (if self.unlocking.is_some() { "unlocking…" } else { "disk locked" }.into(), false);
         }
         if let Some(word) = self.busy_word(d) {
             return (word, false);
@@ -4424,6 +4427,8 @@ impl Stage {
                 (Vade::Checking, _) | (_, Access::Checking) => ("looking…".to_string(), false),
                 (Vade::Failed(_), _) => ("not prepared".to_string(), false),
                 (Vade::Missing, _) => ("no Vade".to_string(), false),
+                // The head is off or locked: it cannot reach anything, and that is not this Spark's fault.
+                (_, Access::No(_)) if self.locked_door.is_some() || self.unlocked.is_some() || self.head().is_some_and(|h| self.not_answering(&h)) => ("waits for the head".to_string(), false),
                 (_, Access::No(_)) => ("the head cannot reach it".to_string(), false),
                 _ if serving && self.reach.iter().take(self.ran.setup.len().max(1)).any(|r| r.device.address == d.address) => ("serving".to_string(), true),
                 _ if head => ("runs the rack".to_string(), true),
@@ -4876,8 +4881,10 @@ impl Stage {
         };
         let endpoint = self.ran.status.as_ref().filter(|s| s.ready).map(|s| s.endpoint.clone()).unwrap_or_default();
         // The Sparks' graphics cards together, and their memory.
-        let (watts, used, total) = self.lived.values().fold((0.0, 0.0, 0.0), |a, r| (a.0 + r.watts, a.1 + r.used, a.2 + r.total));
-        let sum = if self.lived.is_empty() { String::new() } else { format!("{watts:.0} W on the graphics cards · {used:.0} of {total:.0} GB memory in use") };
+        // Only Sparks that answer count: an old reading of one that is off is not added in.
+        let answering: Vec<&live::Reading> = self.rack.as_ref().map(|r| r.device.iter().filter(|d| !self.not_answering(d) && !self.out_of_reach(d)).filter_map(|d| self.lived.get(&d.address)).collect()).unwrap_or_default();
+        let (watts, used, total) = answering.iter().fold((0.0, 0.0, 0.0), |a, r| (a.0 + r.watts, a.1 + r.used, a.2 + r.total));
+        let sum = if answering.is_empty() { String::new() } else { format!("{watts:.0} W on the graphics cards · {used:.0} of {total:.0} GB memory in use") };
         let under = [endpoint, sum].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
         // One thing to do next, said as a button: finish the setup, start a model, or talk to the one that runs.
         // A device that is off or coming back is not a step of the setup: it is asked again by itself.
@@ -4905,7 +4912,7 @@ impl Stage {
             next.into()
         } else if unprepared {
             act("Finish the setup", true, o, pal, Some(Msg::Go(Scene::Prepare)))
-        } else if self.ran.status.is_some() && !self.ran.running() {
+        } else if self.ran.status.is_some() && !self.ran.running() && !sparks_off && !all_off && !head_off {
             act("Start a model", true, o, pal, Some(Msg::Go(Scene::Run)))
         } else {
             Space::new(0, 38).into()
@@ -5637,8 +5644,12 @@ impl Stage {
             let has = d.this || !d.own.is_empty() || !d.user.is_empty();
             body = body.push(text(way).font(MONO).size(WORD).color(rgb(if has { pal.text } else { pal.muted }, 1.0)));
             if has {
-                let off = self.not_answering(d) || self.out_of_reach(d);
-                body = body.push(Space::with_height(4)).push(act(if off { "Open a terminal on it (it does not answer)" } else { "Open a terminal on it" }, false, 1.0, pal, (!off).then_some(Msg::Shell)));
+                // A device that is off has no terminal to open.
+                if self.not_answering(d) || self.out_of_reach(d) {
+                    body = body.push(small("It does not answer now: a terminal can be opened on it once it is back.".to_string()));
+                } else {
+                    body = body.push(Space::with_height(4)).push(act("Open a terminal on it", false, 1.0, pal, Some(Msg::Shell)));
+                }
             } else {
                 let working = prep.is_some_and(|p| matches!(p.state, State::Checking | State::Working(_)));
                 body = body.push(small(if d.kind == "switch" { "Type its login: the app copies its own key to the switch and imports it for that login (MikroTik RouterOS). Note: RouterOS then accepts only keys for that login over SSH, unless told otherwise. Or use the access this computer already has: then nothing is changed on the switch.".to_string() } else { "Type its login: the app adds its own key there. The password is used once and is not kept. Or use the access this computer already has.".to_string() }));
