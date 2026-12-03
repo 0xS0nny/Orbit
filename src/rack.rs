@@ -60,8 +60,15 @@ impl Energy {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Rack {
-    /// "local" or "tailscale".
+    /// Where the head's remote access (the gateway, see `remote`) can be reached from: "local"
+    /// (the local network) or "tailscale". Before `way` was kept, it also said how this app
+    /// reaches the rack.
     pub network: String,
+    /// How this computer reaches the rack: "auto" (the local network when this computer is in
+    /// it, Tailscale when it is not), "local" or "tailscale" (Tailscale always). Kept on this
+    /// computer only; nothing on the head changes. Empty: as `network` said (see `mode`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub way: String,
     /// The address of the device that runs the rack (Vade's controller).
     pub head: String,
     #[serde(default)]
@@ -81,6 +88,18 @@ pub struct Access {
     pub key: String,
 }
 
+impl Rack {
+    /// How this computer reaches the rack: "auto", "local" or "tailscale".
+    pub fn mode(&self) -> &str {
+        match self.way.as_str() {
+            "auto" | "local" | "tailscale" => &self.way,
+            // A rack from before: Tailscale chosen meant the local network at home, Tailscale away.
+            _ if self.network == "tailscale" => "auto",
+            _ => "local",
+        }
+    }
+}
+
 impl Access {
     pub fn is_off(&self) -> bool {
         self.url.is_empty()
@@ -90,21 +109,24 @@ impl Access {
 /// How the app gets to a device from where this computer is right now.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Way {
-    /// By its address (at home, or Tailscale not chosen).
+    /// By its address in the local network.
     Direct,
-    /// The head, by its Tailscale address (away from home).
+    /// The head, by its Tailscale address.
     Head(String),
-    /// Through the head (its login, Tailscale address and home address), which reaches the device at home.
+    /// Through the head (its login, Tailscale address and local address), which reaches the
+    /// device in the local network.
     Through(String, String, String),
 }
 
-/// The way to a device. With Tailscale chosen, this computer looks whether it is at home (one of
-/// the rack's devices other than the head answers at its address; the head itself is not asked,
-/// as its firewall may count new connections); away, the head is reached by its Tailscale address
-/// and everything else through it. The answer is kept a minute for every program of the app.
+/// The way to a device, as `Rack::mode` says. Automatic: this computer looks whether it is in the
+/// rack's local network (one of the rack's devices answers at its local address; the head is only
+/// pinged, as its firewall may count new connections); if not, the head is reached by its
+/// Tailscale address and everything else through it. That answer is kept a minute for every
+/// program of the app. Tailscale always: so, wherever this computer is.
 pub fn way(address: &str) -> Way {
     let Some(rack) = cached() else { return Way::Direct };
-    if rack.network != "tailscale" || rack.head_tailscale.is_empty() || rack.device.iter().any(|d| d.this && d.address == rack.head) || at_home(&rack) {
+    let mode = rack.mode();
+    if mode == "local" || rack.head_tailscale.is_empty() || rack.device.iter().any(|d| d.this && d.address == rack.head) || (mode == "auto" && at_home(&rack)) {
         return Way::Direct;
     }
     if address == rack.head {
@@ -114,11 +136,28 @@ pub fn way(address: &str) -> Way {
     if user.is_empty() { Way::Direct } else { Way::Through(user, rack.head_tailscale.clone(), rack.head.clone()) }
 }
 
+static KEPT: std::sync::Mutex<Option<(std::time::Instant, Option<Rack>)>> = std::sync::Mutex::new(None);
+
+/// The rack file is read anew at the next connection (its way was just changed).
+pub fn forget_cached() {
+    *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Some(f) = load().and_then(|rack| home_file(&rack.head)) {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+fn home_file(head: &str) -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_dir()).map(|d| d.join(format!("orbit-app-home-{head}")))
+}
+
+/// Whether this computer is in the rack's local network now (kept a minute, see `way`).
+pub fn in_local_network() -> Option<bool> {
+    cached().map(|r| at_home(&r))
+}
+
 /// The rack file, read at most every ten seconds (it is asked for on every connection).
 fn cached() -> Option<Rack> {
-    use std::sync::Mutex;
     use std::time::{Duration, Instant};
-    static KEPT: Mutex<Option<(Instant, Option<Rack>)>> = Mutex::new(None);
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, rack)) = kept.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(10)) {
         let _ = at;
@@ -132,7 +171,7 @@ fn cached() -> Option<Rack> {
 
 fn at_home(rack: &Rack) -> bool {
     use std::time::Duration;
-    let file = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_dir()).map(|d| d.join(format!("orbit-app-home-{}", rack.head)));
+    let file = home_file(&rack.head);
     if let Some(f) = &file {
         if let Ok(age) = std::fs::metadata(f).and_then(|m| m.modified()).map(|m| m.elapsed().unwrap_or_default()) {
             if age < Duration::from_secs(60) {
@@ -196,6 +235,7 @@ pub fn folder() -> PathBuf {
 pub fn build(found: &[&Found], roles: &BTreeMap<String, Kind>, head: &str, tailscale: bool) -> Rack {
     Rack {
         network: if tailscale { "tailscale" } else { "local" }.to_string(),
+        way: if tailscale { "auto" } else { "local" }.to_string(),
         head: head.to_string(),
         energy: Energy::default(),
         head_tailscale: String::new(),
@@ -268,8 +308,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn this_computers_way_carries_over_from_before() {
+        let mut r = Rack { network: "tailscale".into(), way: String::new(), head: "h".into(), energy: Energy::default(), head_tailscale: String::new(), remote: Access::default(), device: vec![] };
+        // Tailscale chosen before meant: Local in the local network, Tailscale elsewhere.
+        assert_eq!(r.mode(), "auto");
+        r.network = "local".into();
+        assert_eq!(r.mode(), "local");
+        // Chosen on this computer: the API's network does not change it.
+        r.way = "tailscale".into();
+        assert_eq!(r.mode(), "tailscale");
+        r.network = "tailscale".into();
+        assert_eq!(r.mode(), "tailscale");
+        r.way = "nonsense".into();
+        assert_eq!(r.mode(), "auto");
+    }
+
+    #[test]
     fn a_rack_reads_back_as_it_was_written() {
-        let rack = Rack { network: "local".into(), head: "10.0.0.2".into(), energy: Energy::default(), head_tailscale: String::new(), remote: Access::default(), device: vec![Device { name: "spark-a".into(), address: "10.0.0.2".into(), mac: "4c:bb:47:00:00:01".into(), kind: "spark".into(), this: false, user: String::new(), ssh: String::new(), models: String::new(), own: String::new(), drawing: String::new() }] };
+        let rack = Rack { network: "local".into(), way: String::new(), head: "10.0.0.2".into(), energy: Energy::default(), head_tailscale: String::new(), remote: Access::default(), device: vec![Device { name: "spark-a".into(), address: "10.0.0.2".into(), mac: "4c:bb:47:00:00:01".into(), kind: "spark".into(), this: false, user: String::new(), ssh: String::new(), models: String::new(), own: String::new(), drawing: String::new() }] };
         let text = toml::to_string(&rack).unwrap();
         assert_eq!(toml::from_str::<Rack>(&text).unwrap(), rack);
         assert!(!text.contains("this"));

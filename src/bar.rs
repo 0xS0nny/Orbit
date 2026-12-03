@@ -124,7 +124,8 @@ pub fn status(f: &Facts) -> Value {
         "model": if on { name } else { String::new() }, "ready": on && f.ready, "loading": on && !f.ready,
         "serving": serving, "writing": f.writing, "answering": if on { f.answering } else { 0 },
         "sparks": f.sparks.iter().map(|s| {
-            let fact = s.reading.as_ref().map(|r| format!("{:.0} of {:.0} GB  ·  {:.0} %  ·  {:.0} °C  ·  {:.0} W", r.used, r.total, r.load, r.heat, r.watts)).unwrap_or_default();
+            // Short, as on the rack page: it fits beside the buttons in the panel.
+            let fact = s.reading.as_ref().map(|r| format!("{:.0}/{:.0} GB · {:.0} °C · {:.0} W", r.used, r.total, r.heat, r.watts)).unwrap_or_default();
             json!({ "name": s.name, "address": s.address, "state": s.state, "fact": fact, "can_power": s.power })
         }).collect::<Vec<_>>(),
         "others": f.others.iter().map(|(n, k, a, p, st)| json!({ "name": n, "kind": k, "address": a, "can_power": p, "state": st })).collect::<Vec<_>>(),
@@ -405,7 +406,7 @@ mod tests {
         assert_eq!(s["headline"], "Inkling 2 Small is running");
         assert_eq!(s["serving"], 2);
         assert_eq!(s["watts"], 40.0);
-        assert_eq!(s["sparks"][0]["fact"], "30 of 120 GB  ·  50 %  ·  40 °C  ·  20 W");
+        assert_eq!(s["sparks"][0]["fact"], "30/120 GB · 40 °C · 20 W");
         let r = record(&on, 0, "");
         assert_eq!(r["tierLabel"], "Inkling 2 Small · 2 Sparks");
         assert_eq!(r["limits"][0]["percent"], 0.25);

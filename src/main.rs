@@ -8,6 +8,7 @@
 mod bar;
 mod cables;
 mod care;
+mod net;
 mod note;
 mod chat;
 mod code;
@@ -126,6 +127,8 @@ enum Scene {
     Chat,
     /// How the app looks: this computer's own choices.
     Theme,
+    /// How this computer reaches the rack: Local, Tailscale, or either as it is.
+    Network,
     /// Tokens and energy over time, and the keeper on the head that writes them down.
     History,
     /// The fast cables between the Sparks: where each goes and whether it is set up.
@@ -138,6 +141,8 @@ enum Scene {
 
 #[derive(Debug, Clone)]
 enum Msg {
+    /// Setup › Network: how this computer reaches the rack ("auto", "local", "tailscale").
+    Way(&'static str),
     Tick,
     /// The pointer came onto something that opens a card (where it stands), or left it.
     Hover(Option<(hover::Target, Rectangle)>),
@@ -380,6 +385,11 @@ struct Stage {
     /// How the Spark in the frame is looked after, the last look at it, and the sudo password being typed.
     /// What the switch in the frame said, asked through the head.
     net: Arc<Mutex<Option<Result<switch::Switch, String>>>>,
+    /// Setup › Network: what was seen of Local and Tailscale, and when it was last asked.
+    route: net::Shared,
+    route_at: Instant,
+    /// `--network`: Setup › Network was opened by itself once (for pictures).
+    network_opened: bool,
     wires: Option<cables::Shared>,
     wired: cables::View,
     /// Vade's own cable check, asked when the Cables view opens.
@@ -616,6 +626,9 @@ impl Stage {
             typed: String::new(),
             store: (String::new(), String::new()),
             net: Arc::new(Mutex::new(None)),
+            route: net::Shared::default(),
+            route_at: Instant::now(),
+            network_opened: false,
             wires: None,
             wired: cables::View::default(),
             vade_cable: None,
@@ -770,7 +783,7 @@ impl Stage {
     /// A declared rack is on the stage: its devices stand at the top and the words under them
     /// change what the one frame shows.
     fn framed(&self) -> bool {
-        self.rack.is_some() && matches!(self.scene, Scene::Run | Scene::Engine | Scene::Prepare | Scene::Device | Scene::Chat | Scene::History | Scene::Cables | Scene::Theme | Scene::Uninstall)
+        self.rack.is_some() && matches!(self.scene, Scene::Run | Scene::Engine | Scene::Prepare | Scene::Device | Scene::Chat | Scene::History | Scene::Cables | Scene::Theme | Scene::Network | Scene::Uninstall)
     }
 
     /// Where what stands on the stage begins.
@@ -818,7 +831,7 @@ impl Stage {
                 zones.push(Zone { rect: self.stage_frame(), pad: 30.0, floor: 0.14 });
                 zones.push(Zone { rect: Rect { x: self.size.width * 0.2, y: 14.0, w: self.size.width * 0.6, h: STRIP_H }, pad: 40.0, floor: 0.25 });
             }
-            Scene::Search | Scene::Declare | Scene::Prepare | Scene::Engine | Scene::Run | Scene::Device | Scene::Chat | Scene::History | Scene::Cables | Scene::Theme | Scene::Uninstall => zones.push(Zone { rect: self.search_rect(), pad: 40.0, floor: 0.3 }),
+            Scene::Search | Scene::Declare | Scene::Prepare | Scene::Engine | Scene::Run | Scene::Device | Scene::Chat | Scene::History | Scene::Cables | Scene::Theme | Scene::Network | Scene::Uninstall => zones.push(Zone { rect: self.search_rect(), pad: 40.0, floor: 0.3 }),
             Scene::Welcome => {}
         }
         self.field.set_zones(zones);
@@ -1592,7 +1605,7 @@ impl Stage {
         self.stir();
     }
 
-    /// Where the gateway listens for the chosen network: the head's Tailscale address, or its home address.
+    /// Where the gateway listens for the chosen network: the head's Tailscale address, or its local address.
     fn remote_listen(&self) -> Option<String> {
         let rack = self.rack.as_ref()?;
         if rack.network == "tailscale" {
@@ -1639,6 +1652,10 @@ impl Stage {
             }
             "tailscale" | "local" => {
                 if let Some(rack) = &mut self.rack {
+                    // A rack from before kept one choice for both: this computer's way stays as it was.
+                    if rack.way.is_empty() {
+                        rack.way = rack.mode().to_string();
+                    }
                     rack.network = what.to_string();
                     self.note = rack::save(rack).err();
                 }
@@ -1683,18 +1700,19 @@ impl Stage {
             if !r.python {
                 body = body.push(small(format!("{head} has no python3, which the gateway needs.")));
             }
-            // The network: the gateway's address, and how this app reaches the rack from away.
+            // Where the gateway can be reached from. How this app itself reaches the rack is Setup › Network.
             body = body.push(Space::with_height(2)).push(label("FROM WHERE"));
             body = body.push(row![
-                word(if tailscale { "(•) Tailscale" } else { "( ) Tailscale" }, tailscale, 1.0, pal, Msg::Remote("tailscale")),
+                word(if tailscale { "( ) Local" } else { "(•) Local" }, !tailscale, 1.0, pal, Msg::Remote("local")),
                 text("  ").size(SMALL),
-                word(if tailscale { "( ) Home network" } else { "(•) Home network" }, !tailscale, 1.0, pal, Msg::Remote("local")),
+                word(if tailscale { "(•) Tailscale" } else { "( ) Tailscale" }, tailscale, 1.0, pal, Msg::Remote("tailscale")),
             ].align_y(Alignment::Center));
             body = body.push(small(if tailscale {
-                if ts_known { format!("From anywhere in your tailnet, even away from home. This app then reaches {head} over Tailscale when you are away, and the other devices through {head}.") } else { format!("{head} is not in your tailnet (no Tailscale address there): install Tailscale on it, or use the home network.") }
+                if ts_known { format!("Tools on any device in your tailnet can use the model, wherever they are. It answers at {head}'s Tailscale address.") } else { format!("{head} is not in your tailnet (no Tailscale address there): install Tailscale on it, or choose Local.") }
             } else {
-                "Only from your home network. Away from home, neither your tools nor this app can reach the rack.".to_string()
+                format!("Tools in the rack's local network can use the model. It answers at {head}'s local address.")
             }));
+            body = body.push(small("This is set on the rack. How this computer reaches the rack is its own choice: Setup › Network.".to_string()));
             if r.on {
                 body = body.push(Space::with_height(2)).push(label("HOW TO USE IT"));
                 let url = r.url();
@@ -1711,7 +1729,7 @@ impl Stage {
                     Some(Err(why)) => body = body.push(text(format!("From this computer: {why}.")).font(MONO).size(SMALL).color(rgb(pal.text, 1.0))),
                     None => {}
                 }
-                // The home network through the head's firewall: once, with the owner's password.
+                // The local network through the head's firewall: once, with the owner's password.
                 if !tailscale && r.firewall && !r.firewall_open {
                     let field = move |_: &Theme, status: text_input::Status| text_input::Style {
                         background: Background::Color(rgb(pal.bg, 0.72)),
@@ -1721,8 +1739,8 @@ impl Stage {
                         value: rgb(pal.text, 1.0),
                         selection: rgb(pal.ink2, 1.0),
                     };
-                    body = body.push(small(format!("{head}'s firewall does not let the home network in on port {} yet.", remote::PORT)));
-                    body = body.push(row![text_input(&format!("your password for sudo on {head}"), &self.sudo).secure(true).on_input(Msg::Sudo).on_submit(Msg::Remote("firewall")).font(MONO).size(WORD).padding([6, 10]).width(280).style(field), act("Let the home network in", true, 1.0, pal, (free && !self.sudo.is_empty()).then_some(Msg::Remote("firewall")))].spacing(10).align_y(Alignment::Center));
+                    body = body.push(small(format!("{head}'s firewall does not let the local network in on port {} yet.", remote::PORT)));
+                    body = body.push(row![text_input(&format!("your password for sudo on {head}"), &self.sudo).secure(true).on_input(Msg::Sudo).on_submit(Msg::Remote("firewall")).font(MONO).size(WORD).padding([6, 10]).width(280).style(field), act("Let the local network in", true, 1.0, pal, (free && !self.sudo.is_empty()).then_some(Msg::Remote("firewall")))].spacing(10).align_y(Alignment::Center));
                 }
                 body = body.push(row![act("Look again", false, 1.0, pal, free.then_some(Msg::Remote("look")))]);
             }
@@ -2481,6 +2499,9 @@ impl Stage {
                 if self.scene == Scene::Home && self.keep.is_none() && self.run.is_some() && !self.ran.checking && std::env::args().any(|a| a == "--history") {
                     self.history();
                 }
+                if self.scene == Scene::Home && self.run.is_some() && !self.ran.checking && std::env::args().any(|a| a == "--network") && !std::mem::replace(&mut self.network_opened, true) {
+                    return self.update(Msg::Go(Scene::Network));
+                }
                 if self.scene == Scene::Home && self.wires.is_none() && self.run.is_some() && !self.ran.checking && std::env::args().any(|a| a == "--wires") {
                     self.cables();
                 }
@@ -2565,6 +2586,12 @@ impl Stage {
                             }
                         }
                     }
+                }
+                if self.scene == Scene::Network && self.route_at.elapsed() > Duration::from_secs(5) {
+                    if let Some(rack) = &self.rack {
+                        net::look(&self.route, rack);
+                    }
+                    self.route_at = Instant::now();
                 }
                 // A quiet look at the rack is done: it takes over, and what runs is read again behind it.
                 if let Some(next) = self.rechecking.as_ref().map(|s| s.lock().unwrap().clone()) {
@@ -2884,7 +2911,7 @@ impl Stage {
                                 self.engine();
                             }
                             Some(rack) => self.prepare(rack),
-                            None => self.rack = Some(rack::Rack { network: String::new(), head: String::new(), energy: rack::Energy::default(), head_tailscale: String::new(), remote: rack::Access::default(), device: vec![] }),
+                            None => self.rack = Some(rack::Rack { network: String::new(), way: String::new(), head: String::new(), energy: rack::Energy::default(), head_tailscale: String::new(), remote: rack::Access::default(), device: vec![] }),
                         }
                     }
                 }
@@ -3040,7 +3067,7 @@ impl Stage {
                 }
                 Scene::Run => {}
                 Scene::Cables => self.cables(),
-                Scene::Theme | Scene::Uninstall => {}
+                Scene::Theme | Scene::Network | Scene::Uninstall => {}
                 Scene::History => self.history(),
                 _ => {}
             },
@@ -3063,8 +3090,8 @@ impl Stage {
                     self.scene = Scene::Search;
                     self.note = None;
                 }
-                Scene::Run | Scene::Engine | Scene::Device | Scene::Chat | Scene::History | Scene::Cables | Scene::Theme | Scene::Uninstall if rack::load().is_some() && self.uninstall.is_none() => self.home(),
-                Scene::Device | Scene::Chat | Scene::History | Scene::Cables | Scene::Theme | Scene::Uninstall => {}
+                Scene::Run | Scene::Engine | Scene::Device | Scene::Chat | Scene::History | Scene::Cables | Scene::Theme | Scene::Network | Scene::Uninstall if rack::load().is_some() && self.uninstall.is_none() => self.home(),
+                Scene::Device | Scene::Chat | Scene::History | Scene::Cables | Scene::Theme | Scene::Network | Scene::Uninstall => {}
                 Scene::Run => {
                     self.run = None;
                     self.engine();
@@ -3437,6 +3464,18 @@ impl Stage {
             }
             Msg::Go(Scene::History) => self.history(),
             Msg::Go(Scene::Cables) => self.cables(),
+            Msg::Go(Scene::Network) => {
+                self.field.wordmark(false);
+                self.scene = Scene::Network;
+                self.armed = None;
+                if let Some(rack) = &self.rack {
+                    net::look(&self.route, rack);
+                    self.route_at = Instant::now();
+                }
+                self.zones();
+                self.stir();
+            }
+            Msg::Way(mode) => self.choose_way(mode),
             Msg::Go(Scene::Theme) => {
                 self.field.wordmark(false);
                 self.scene = Scene::Theme;
@@ -3704,12 +3743,12 @@ impl Stage {
         };
         let net = column![
             label("NETWORK"),
-            word(if self.tailscale { "( ) Local network" } else { "(•) Local network" }, !self.tailscale, 1.0, pal, Msg::Net(false)),
+            word(if self.tailscale { "( ) Local" } else { "(•) Local" }, !self.tailscale, 1.0, pal, Msg::Net(false)),
             match &self.tailscale_here {
-                Some(ip) => word(format!("{} Tailscale  ·  from anywhere, through the device that runs the rack (this computer is {ip})", if self.tailscale { "(•)" } else { "( )" }), self.tailscale, 1.0, pal, Msg::Net(true)),
-                None => text("( ) Tailscale  ·  not running on this computer").font(MONO).size(WORD).color(rgb(pal.faint, 1.0)).into(),
+                Some(ip) => word(format!("{} Tailscale  ·  also from elsewhere (this computer is {ip} in your tailnet)", if self.tailscale { "(•)" } else { "( )" }), self.tailscale, 1.0, pal, Msg::Net(true)),
+                None => text("( ) Tailscale  ·  not connected on this computer").font(MONO).size(WORD).color(rgb(pal.faint, 1.0)).into(),
             },
-            text(if self.tailscale { "The device that runs the rack must be in your tailnet. The others are reached through it." } else { "The app reaches every device by its address in this network." }).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0)),
+            text(if self.tailscale { "Local while this computer is in the rack's local network, Tailscale when it is not: then the device that runs the rack is reached over Tailscale, and the others through it. That device must be in your tailnet. Setup › Network changes this later." } else { "This computer reaches every device at its address in the local network; elsewhere it cannot reach the rack. Setup › Network changes this later." }).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0)),
         ]
         .spacing(5)
         .width(width);
@@ -4759,7 +4798,7 @@ impl Stage {
     /// The views that are about setting the rack up and keeping it: one word in the line, a second
     /// line of their own inside the frame.
     fn setting_up(&self) -> bool {
-        matches!(self.scene, Scene::Prepare | Scene::Engine | Scene::Cables | Scene::Theme | Scene::Uninstall)
+        matches!(self.scene, Scene::Prepare | Scene::Engine | Scene::Cables | Scene::Theme | Scene::Network | Scene::Uninstall)
     }
 
     /// The line of words; the one whose content the frame shows is lit.
@@ -4842,6 +4881,142 @@ impl Stage {
         ]
         .spacing(8)
         .width(rect.w.min(720.0));
+        container(scrollable(container(body).width(Length::Fill).align_x(Alignment::Center)).height(rect.h)).width(Length::Fill).into()
+    }
+
+    /// This computer's way to the rack changes: kept here only, the rack read again over the new way.
+    fn choose_way(&mut self, mode: &'static str) {
+        let Some(rack) = &mut self.rack else { return };
+        if rack.mode() == mode {
+            return;
+        }
+        rack.way = mode.to_string();
+        self.note = rack::save(rack).err();
+        note::note(&format!("this computer's way to the rack is now: {mode}"));
+        // The connections open now go the old way: they are closed, the next ones go the new one.
+        rack::forget_cached();
+        prep::close_all();
+        self.rechecked = Instant::now();
+        self.ask_rack_again();
+        if let Some(rack) = &self.rack {
+            self.route = net::Shared::default();
+            net::look(&self.route, rack);
+            self.route_at = Instant::now();
+        }
+    }
+
+    /// Setup › Network: how this computer reaches the rack, what it sees of Local and of
+    /// Tailscale, and the choice between them.
+    fn network_view(&self) -> Element<'_, Msg> {
+        let pal = self.field.palette().content();
+        let rect = self.search_rect();
+        let label = |t: &'static str| text(t).font(MONO).size(SMALL).color(rgb(pal.ink3, 1.0));
+        let small = |t: String| text(t).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0));
+        let line = |t: String| text(t).font(MONO).size(WORD).color(rgb(pal.text, 1.0));
+        let Some(rack) = &self.rack else { return Space::new(0, 0).into() };
+        let l = self.route.lock().unwrap().clone();
+        let head = self.head().map(|h| if h.name.is_empty() { h.address } else { h.name }).unwrap_or_default();
+        let mode = rack.mode();
+        let ms = |m: Option<f32>| m.map_or("no answer".to_string(), |m| format!("{m:.1} ms"));
+        let asked = l.now.is_some();
+        let mut body = column![].spacing(8).width(rect.w.min(720.0));
+
+        // Right now.
+        body = body.push(label("RIGHT NOW"));
+        let by = l.card.as_ref().map(|c| if c.wifi { " by Wi-Fi" } else { " by cable" }).unwrap_or("");
+        body = body.push(line(match &l.now {
+            None => "asking…".to_string(),
+            Some(rack::Way::Direct) if rack.device.iter().any(|d| d.this && d.address == rack.head) => format!("This computer is {head}: it reaches the other devices over Local."),
+            Some(rack::Way::Direct) => format!("This computer reaches {head} and the other devices over Local{by}."),
+            Some(_) => format!("This computer reaches {head} over Tailscale, and the other devices through {head}."),
+        }));
+        if mode == "auto" && asked {
+            body = body.push(small(match l.in_local {
+                Some(true) => "Automatic: this computer is in the rack's local network, so it takes Local.".to_string(),
+                Some(false) => "Automatic: this computer is not in the rack's local network, so it takes Tailscale.".to_string(),
+                None => String::new(),
+            }));
+        }
+
+        // The choice.
+        let tail_ok = l.tail.running && l.tail.head_found && l.tail.head_online;
+        let local_ok = l.in_local == Some(true) || l.devices.iter().any(|d| d.address == rack.head && d.ms.is_some());
+        let tail_why = if !l.tail.installed {
+            "Tailscale is not installed on this computer.".to_string()
+        } else if !l.tail.running {
+            "Tailscale is not connected on this computer.".to_string()
+        } else if rack.head_tailscale.is_empty() || !l.tail.head_found {
+            format!("{head} is not in this computer's tailnet.")
+        } else {
+            format!("{head} is offline in the tailnet.")
+        };
+        let pick = |key: &'static str, name: &'static str, ok: bool| -> Element<'_, Msg> {
+            let on = mode == key;
+            let mark = if on { "(•)" } else { "( )" };
+            if on || (ok && asked) {
+                word(format!("{mark} {name}"), on, 1.0, pal, Msg::Way(key))
+            } else {
+                text(format!("{mark} {name}")).font(MONO).size(WORD).color(rgb(pal.faint, 1.0)).into()
+            }
+        };
+        body = body.push(Space::with_height(10)).push(label("HOW THIS COMPUTER REACHES THE RACK"));
+        body = body.push(pick("auto", "Automatic", tail_ok));
+        body = body.push(small(format!("Local while this computer is in the rack's local network, Tailscale when it is not.{}", if asked && !tail_ok && mode != "auto" { format!(" Not now: {tail_why}") } else { String::new() })));
+        body = body.push(pick("local", "Local", local_ok));
+        body = body.push(small(format!("Only in the rack's local network: elsewhere this app cannot reach the rack.{}", if asked && !local_ok && mode != "local" { " Not now: this computer is not in the rack's local network." } else { "" })));
+        body = body.push(pick("tailscale", "Tailscale", tail_ok));
+        body = body.push(small(format!("Always over Tailscale, also in the local network: {head} directly, the other devices through {head}.{}", if asked && !tail_ok && mode != "tailscale" { format!(" Not now: {tail_why}") } else { String::new() })));
+        body = body.push(small(format!("This choice is kept on this computer only. Nothing changes on {head} or the other devices, and the devices reach each other as before. Another computer with Orbit makes its own choice.")));
+
+        // Local.
+        body = body.push(Space::with_height(10)).push(label("LOCAL"));
+        body = body.push(line(match &l.card {
+            Some(c) => {
+                let mut parts = vec![if c.wifi { if c.ssid.is_empty() { "Wi-Fi".to_string() } else { format!("Wi-Fi \u{201c}{}\u{201d}", c.ssid) } } else { "cable".to_string() }, c.address.clone()];
+                if !c.speed.is_empty() {
+                    parts.push(c.speed.clone());
+                }
+                format!("This computer: {}", parts.join(" · "))
+            }
+            None if asked => "This computer is not in the rack's local network now.".to_string(),
+            None => "asking…".to_string(),
+        }));
+        let mut table = column![].spacing(3);
+        for d in &l.devices {
+            table = table.push(row![
+                text(d.name.clone()).font(MONO).size(WORD).color(rgb(pal.text, 1.0)).width(200),
+                text(d.address.clone()).font(MONO).size(WORD).color(rgb(pal.muted, 1.0)).width(160),
+                text(ms(d.ms)).font(MONO).size(WORD).color(rgb(if d.ms.is_some() { pal.ink3 } else { pal.faint }, 1.0)),
+            ].spacing(12));
+        }
+        body = body.push(table);
+        body = body.push(small("Each device's local address and how fast it answers a ping. Wi-Fi or a cable makes no difference to Orbit: it sends little (states, readings, the chat). Devices that do not answer a ping may still answer Orbit.".to_string()));
+
+        // Tailscale.
+        body = body.push(Space::with_height(10)).push(label("TAILSCALE"));
+        if !l.tail.installed || !l.tail.running {
+            body = body.push(line(if !asked { "asking…".to_string() } else if !l.tail.installed { "Tailscale is not installed on this computer.".to_string() } else { "Tailscale is installed on this computer, but not connected.".to_string() }));
+        } else {
+            body = body.push(line(format!("This computer: {} · {}", if l.tail.name.is_empty() { "in the tailnet" } else { &l.tail.name }, l.tail.address)));
+            body = body.push(line(if rack.head_tailscale.is_empty() {
+                format!("{head}: its Tailscale address is not known (no Tailscale there, or not asked yet).")
+            } else if !l.tail.head_found {
+                format!("{head}: {} is not in this computer's tailnet.", rack.head_tailscale)
+            } else {
+                let mut parts = vec![if l.tail.head_name.is_empty() { rack.head_tailscale.clone() } else { format!("{} · {}", l.tail.head_name, rack.head_tailscale) }, if l.tail.head_online { "online".into() } else { "offline".into() }];
+                if !l.tail.head_path.is_empty() {
+                    parts.push(l.tail.head_path.clone());
+                }
+                if l.tail.head_online {
+                    parts.push(ms(l.tail.head_ms));
+                }
+                format!("{head}: {}", parts.join(" · "))
+            }));
+            body = body.push(small(format!("Over Tailscale only {head} is reached; it reaches the other devices in its local network. A direct path is about as fast as Local; a relay is slower.")));
+        }
+        if let Some(n) = &self.note {
+            body = body.push(small(n.clone()));
+        }
         container(scrollable(container(body).width(Length::Fill).align_x(Alignment::Center)).height(rect.h)).width(Length::Fill).into()
     }
 
@@ -5008,7 +5183,7 @@ impl Stage {
     fn setup_line(&self) -> Element<'_, Msg> {
         let pal = self.field.palette().content();
         let mut line = row![].align_y(Alignment::Center);
-        for (i, (label, to)) in [("Devices", Scene::Prepare), ("Vade", Scene::Engine), ("Cables", Scene::Cables), ("Theme", Scene::Theme), ("Scan devices", Scene::Search), ("Uninstall", Scene::Uninstall)].into_iter().enumerate() {
+        for (i, (label, to)) in [("Devices", Scene::Prepare), ("Network", Scene::Network), ("Vade", Scene::Engine), ("Cables", Scene::Cables), ("Theme", Scene::Theme), ("Scan devices", Scene::Search), ("Uninstall", Scene::Uninstall)].into_iter().enumerate() {
             if i > 0 {
                 line = line.push(text("  ·  ").font(MONO).size(WORD).color(rgb(pal.faint, 1.0)));
             }
@@ -5995,6 +6170,7 @@ impl Stage {
             Scene::History => self.history_view(),
             Scene::Cables => self.cables_view(),
             Scene::Theme => self.theme_view(),
+            Scene::Network => self.network_view(),
             Scene::Uninstall => self.uninstall_view(),
         };
         // On a declared rack the bar of words stands at the top, always in the same place; under it
@@ -6181,7 +6357,7 @@ impl Stage {
             hover::Target::Remote => {
                 let (on, url) = if self.remote.is_some() { (self.remoted.on, self.remoted.url()) } else { self.rack.as_ref().map(|r| (!r.remote.is_off(), r.remote.url.clone())).unwrap_or_default() };
                 let short = url.trim_start_matches("http://").trim_end_matches("/v1").to_string();
-                let rows = if on { vec![("address".to_string(), short), ("from".into(), if self.rack.as_ref().is_some_and(|r| r.network == "tailscale") { "your tailnet".into() } else { "your home network".into() })] } else { vec![] };
+                let rows = if on { vec![("address".to_string(), short), ("from".into(), if self.rack.as_ref().is_some_and(|r| r.network == "tailscale") { "your tailnet".into() } else { "the local network".into() })] } else { vec![] };
                 Some(hover::Card { title: if on { "Remote access is on".into() } else { "Remote access is off".into() }, under: if on { "other computers use the model with the key".into() } else { String::new() }, rows, foot: "Click to open it.".into() })
             }
             hover::Target::Day(i) => {

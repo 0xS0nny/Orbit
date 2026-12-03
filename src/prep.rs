@@ -311,6 +311,21 @@ fn mux_path() -> Option<String> {
     (path.len() < 60).then_some(path)
 }
 
+/// Ends every shared connection the app keeps open (see `ssh_with`): the next question opens a
+/// new one, the way the rack is reached now (after this computer's way to the rack changed).
+pub(crate) fn close_all() {
+    let Some(pattern) = mux_path() else { return };
+    let Some((dir, prefix)) = pattern.trim_end_matches("%C").rsplit_once('/') else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with(prefix) && name.len() > prefix.len() {
+            let socket = format!("{dir}/{name}");
+            let _ = Command::new("ssh").args(["-F", "/dev/null", "-o", &format!("ControlPath={socket}"), "-O", "exit", "orbit-app"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+    }
+}
+
 /// What is read from a device once the key works. It changes nothing there.
 pub(crate) const LOOK: &str = r#"
 echo "host=$(hostname)"; echo "machine=$(uname -m)"
