@@ -105,6 +105,8 @@ pub fn status(f: &Facts) -> Value {
         watts += r.watts;
     }
     let on = running(f);
+    // A stop under way (Vade's phase, or the app's own stop): neither running nor loading.
+    let stopping = on && f.phase.contains("stop");
     let name = title(&f.model);
     let headline = if let Some(head) = &f.locked {
         format!("{head} is waiting for its disk password")
@@ -112,6 +114,8 @@ pub fn status(f: &Facts) -> Value {
         format!("{head} does not answer")
     } else if !f.known {
         "Looking at the rack…".to_string()
+    } else if stopping {
+        format!("{name} is stopping")
     } else if on && f.ready {
         format!("{name} is running")
     } else if on {
@@ -121,7 +125,7 @@ pub fn status(f: &Facts) -> Value {
     };
     json!({
         "set_up": true, "reachable": f.away.is_none(), "at": now(), "headline": headline,
-        "model": if on { name } else { String::new() }, "ready": on && f.ready, "loading": on && !f.ready,
+        "model": if on { name } else { String::new() }, "ready": on && f.ready, "loading": on && !f.ready && !stopping,
         "serving": serving, "writing": f.writing, "answering": if on { f.answering } else { 0 },
         "sparks": f.sparks.iter().map(|s| {
             // Short, as on the rack page: it fits beside the buttons in the panel.
@@ -417,6 +421,8 @@ mod tests {
         assert_eq!(status(&off)["model"], "");
         assert_eq!(record(&off, 0, "")["tierLabel"], "No model running · 2 Sparks free");
         assert_eq!(status(&rack("qwen", "loading", false))["headline"], "Qwen3.8 Flash-Next FP4-Local is loading");
+        let s = status(&rack("qwen", "stopping", true));
+        assert_eq!((s["headline"].as_str(), s["loading"].as_bool()), (Some("Qwen3.8 Flash-Next FP4-Local is stopping"), Some(false)));
     }
 
     #[test]
