@@ -249,8 +249,6 @@ enum Msg {
     Clip(String),
     /// The rack's API key, copied from the row under the model that runs.
     CopyKey,
-    /// The pointer on one of the picture buttons under the running model (`None`: off them).
-    IconHover(Option<&'static str>),
     /// A question "sure?" put away without doing it.
     Disarm,
     Price(String),
@@ -474,8 +472,6 @@ struct Stage {
     remote_key_shown: bool,
     /// When the API key was copied: its button says so for a moment.
     key_copied: Option<f32>,
-    /// The picture button the pointer rests on, and since when: after a moment it says what it does.
-    icon_hover: Option<(&'static str, f32)>,
     /// What the last restart / power off / allow on a device's page said, and whether it was allowed then.
     powering: Arc<Mutex<(Option<(String, String)>, Option<(String, bool)>)>>,
     powered_said: Option<String>,
@@ -769,7 +765,6 @@ impl Stage {
             uninstall_rack: true,
             uninstall_details: false,
             key_copied: None,
-            icon_hover: None,
             chat_focus: false,
             asked: None,
             uninstall: None,
@@ -3389,7 +3384,6 @@ impl Stage {
             }
             Msg::OpenIn => self.open_in = !self.open_in,
             Msg::Clip(text) => return iced::clipboard::write(text),
-            Msg::IconHover(h) => self.icon_hover = h.map(|k| (k, self.field.time())),
             Msg::Disarm => self.armed = None,
             Msg::CopyKey => {
                 let key = self.api_key();
@@ -5410,21 +5404,15 @@ impl Stage {
             .align_x(Alignment::Center)
             .into()
         } else if serving {
-            // Pictures only: talk to it, open it in a terminal, copy the key for other computers, stop it.
-            // Resting on one a moment says what it does.
+            // Talk to it, open it in a terminal, copy the key for other computers, stop it: alike, in words.
             let copied = self.key_copied.is_some_and(|t| self.field.time() - t < 1.6);
             let stopping = self.armed.as_deref() == Some("stop");
             let model = self.ran.status.as_ref().map(|s| bar::title(&s.model)).unwrap_or_default();
-            let named = |key: &'static str, said: &'static str, b: Element<'static, Msg>| -> Element<'static, Msg> {
-                let long = self.icon_hover.is_some_and(|(k, at)| k == key && self.field.time() - at > 0.5);
-                let inner: Element<'static, Msg> = if long { look::tip_at(b, said.to_string(), pal, iced::widget::tooltip::Position::Bottom) } else { b };
-                mouse_area(inner).on_enter(Msg::IconHover(Some(key))).on_exit(Msg::IconHover(None)).into()
-            };
             let mut next = column![row![
-                named("chat", "Chat with the model", look::icon_act(look::Icon::Chat, false, o, pal, Some(Msg::Go(Scene::Chat)))),
-                named("open", "Open it in a terminal or a coding agent", look::icon_act(look::Icon::Terminal, self.open_in, o, pal, Some(Msg::OpenIn))),
-                named("key", if copied { "API key copied" } else { "Copy the API key, for other computers and apps" }, look::icon_act(if copied { look::Icon::Check } else { look::Icon::Key }, copied, o, pal, Some(Msg::CopyKey))),
-                named("stop", "Stop the model", look::icon_act(look::Icon::Stop, stopping, o, pal, (!self.ran.busy()).then_some(if stopping { Msg::Disarm } else { Msg::Stop }))),
+                act("Chat with it", false, o, pal, Some(Msg::Go(Scene::Chat))),
+                act(if self.open_in { "Open in  ▴" } else { "Open in  ▾" }, self.open_in, o, pal, Some(Msg::OpenIn)),
+                act(if copied { "Key copied" } else { "API" }, copied, o, pal, Some(Msg::CopyKey)),
+                act("Stop", stopping, o, pal, (!self.ran.busy()).then_some(if stopping { Msg::Disarm } else { Msg::Stop })),
             ].spacing(10)].spacing(10).align_x(Alignment::Center);
             // Stopping asks first, in plain words.
             if stopping {
