@@ -5402,7 +5402,7 @@ impl Stage {
                 mouse_area(inner).on_enter(Msg::IconHover(Some(key))).on_exit(Msg::IconHover(None)).into()
             };
             let mut next = column![row![
-                named("chat", "Chat with the model", look::icon_act(look::Icon::Chat, true, o, pal, Some(Msg::Go(Scene::Chat)))),
+                named("chat", "Chat with the model", look::icon_act(look::Icon::Chat, false, o, pal, Some(Msg::Go(Scene::Chat)))),
                 named("open", "Open it in a terminal or a coding agent", look::icon_act(look::Icon::Terminal, self.open_in, o, pal, Some(Msg::OpenIn))),
                 named("key", if copied { "API key copied" } else { "Copy the API key, for other computers and apps" }, look::icon_act(if copied { look::Icon::Check } else { look::Icon::Key }, copied, o, pal, Some(Msg::CopyKey))),
                 named("stop", "Stop the model", look::icon_act(look::Icon::Stop, stopping, o, pal, (!self.ran.busy()).then_some(if stopping { Msg::Disarm } else { Msg::Stop }))),
