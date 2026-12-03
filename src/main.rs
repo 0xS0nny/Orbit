@@ -40,7 +40,7 @@ use devices::{Cables, Icon, Ring, Shape};
 use field::{Field, Rect, Zone};
 use iced::widget::{button, canvas, column, container, image, mouse_area, pick_list, row, scrollable, stack, text, text_input, Space};
 use iced::{keyboard, mouse, window, Alignment, Background, Border, ContentFit, Element, Event, Length, Rectangle, Size, Subscription, Task, Theme};
-use look::{act, bar, boxed, busy_line, dots, fx, rgb, smooth, switch, word, BODY, LEAD, MONO, RADIUS, SANS, SMALL, WORD};
+use look::{act, again, bar, boxed, busy_line, dots, fx, rgb, smooth, switch, word, BODY, LEAD, MONO, RADIUS, SANS, SMALL, WORD};
 use prep::{Prep, State, Trust};
 use scan::{Found, Kind, Scan};
 use std::collections::{BTreeMap, BTreeSet};
@@ -557,6 +557,8 @@ struct Stage {
     uninstall_rack: bool,
     /// Uninstall: the full list of what goes and what stays is open.
     uninstall_details: bool,
+    /// The last "Look again" pressed, and when: it turns for a moment at least, even when the answer is at once.
+    asked: Option<(&'static str, f32)>,
     uninstall: Option<uninstall::Shared>,
     uninstalled: uninstall::Progress,
 }
@@ -752,6 +754,7 @@ impl Stage {
             hush: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             uninstall_rack: true,
             uninstall_details: false,
+            asked: None,
             uninstall: None,
             uninstalled: uninstall::Progress::default(),
         }
@@ -1642,7 +1645,10 @@ impl Stage {
                     self.remote = Some(remote::look(&head));
                 }
             }
-            "look" => self.remote = Some(remote::look(&head)),
+            "look" => {
+                self.asked = Some(("remote", self.field.time()));
+                self.remote = Some(remote::look(&head));
+            }
             "on" => {
                 if let (Some(r), Some(listen)) = (&self.remote, self.remote_listen()) {
                     remote::install(r, &head, listen, self.engine_at());
@@ -1749,7 +1755,7 @@ impl Stage {
                     body = body.push(small(format!("{head}'s firewall does not let the local network in on port {} yet.", remote::PORT)));
                     body = body.push(row![text_input(&format!("your password for sudo on {head}"), &self.sudo).secure(true).on_input(Msg::Sudo).on_submit(Msg::Remote("firewall")).font(MONO).size(WORD).padding([6, 10]).width(280).style(field), act("Let the local network in", true, 1.0, pal, (free && !self.sudo.is_empty()).then_some(Msg::Remote("firewall")))].spacing(10).align_y(Alignment::Center));
                 }
-                body = body.push(row![act("Look again", false, 1.0, pal, free.then_some(Msg::Remote("look")))]);
+                body = body.push(row![again(r.looking || self.just_asked("remote"), self.field.time(), pal, free.then_some(Msg::Remote("look")))]);
             }
         }
         if let Some(line) = r.doing.as_ref().map(|d| format!("{d}…")).or(r.said.clone()) {
@@ -2509,6 +2515,7 @@ impl Stage {
                 if self.scene == Scene::Home && self.run.is_some() && !self.ran.checking && !self.page_opened {
                     let args: Vec<String> = std::env::args().collect();
                     let page = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).and_then(|p| match p.as_str() {
+                        "devices" => Some(Scene::Prepare),
                         "network" => Some(Scene::Network),
                         "cables" => Some(Scene::Cables),
                         "theme" => Some(Scene::Theme),
@@ -2969,6 +2976,7 @@ impl Stage {
             Msg::Unhover(t) if self.hover.as_ref().is_some_and(|h| h.target == t) => return self.update(Msg::Hover(None)),
             Msg::Unhover(_) => {}
             Msg::UpdatesLook => {
+                self.asked = Some(("updates", self.field.time()));
                 updates::ask_now();
                 updates::look_devices_now();
             }
@@ -3080,12 +3088,16 @@ impl Stage {
                 Scene::Prepare | Scene::Engine => return self.update(Msg::LookAgain),
                 // A job under way is not forgotten by looking again.
                 Scene::Run if !self.ran.busy() => {
+                    self.asked = Some(("run", self.field.time()));
                     self.run = None;
                     self.planned = None;
                     self.run();
                 }
                 Scene::Run => {}
-                Scene::Cables => self.cables(),
+                Scene::Cables => {
+                    self.asked = Some(("cables", self.field.time()));
+                    self.cables();
+                }
                 Scene::Theme | Scene::Network | Scene::Uninstall => {}
                 Scene::History => self.history(),
                 _ => {}
@@ -3189,8 +3201,12 @@ impl Stage {
                     }
                 }
             }
-            Msg::LookAgain if self.scene == Scene::Engine => self.engine(),
+            Msg::LookAgain if self.scene == Scene::Engine => {
+                self.asked = Some(("vade", self.field.time()));
+                self.engine();
+            }
             Msg::LookAgain => {
+                self.asked = Some(("devices", self.field.time()));
                 if let Some(rack) = self.rack.clone() {
                     self.prepare(rack);
                 }
@@ -3549,7 +3565,10 @@ impl Stage {
                         "remove" => keep::remove(keep, &head),
                         "comeback on" => keep::comeback(keep, &head, true),
                         "comeback off" => keep::comeback(keep, &head, false),
-                        _ => self.history(),
+                        _ => {
+                            self.asked = Some(("keeper", self.field.time()));
+                            self.history();
+                        }
                     }
                 }
             }
@@ -3813,8 +3832,8 @@ impl Stage {
         // Orbit itself on this computer: its version, a newer one, or why it cannot look.
         let (orbit_says, orbit_act): (String, Element<'_, Msg>) = match (&self.app_update, &self.app_why) {
             (Some(v), _) => (format!("Orbit {} here · {v} is out", env!("CARGO_PKG_VERSION")), act("↑  Update Orbit", true, 1.0, pal, Some(Msg::UpdateApp))),
-            (None, Some(why)) => (format!("Orbit {} here · {why}", env!("CARGO_PKG_VERSION")), act("Look again", false, 1.0, pal, Some(Msg::UpdatesLook))),
-            (None, None) => (format!("Orbit {} here · up to date", env!("CARGO_PKG_VERSION")), act("Look again", false, 1.0, pal, Some(Msg::UpdatesLook))),
+            (None, Some(why)) => (format!("Orbit {} here · {why}", env!("CARGO_PKG_VERSION")), again(updates::looking() || self.just_asked("updates"), self.field.time(), pal, Some(Msg::UpdatesLook))),
+            (None, None) => (format!("Orbit {} here · up to date", env!("CARGO_PKG_VERSION")), again(updates::looking() || self.just_asked("updates"), self.field.time(), pal, Some(Msg::UpdatesLook))),
         };
         rows = rows.push(container(row![text(orbit_says).font(MONO).size(SMALL).color(rgb(if self.app_update.is_some() { pal.sel } else { pal.muted }, 1.0)).width(Length::Fill), orbit_act].spacing(12).align_y(Alignment::Center)).width(width).padding([4, 14]));
         // Everything that can be installed from here, at once.
@@ -4055,7 +4074,7 @@ impl Stage {
             );
         }
         body = body.push(Space::with_height(4));
-        body = body.push(row![act("Back", false, 1.0, pal, Some(Msg::Back)), act("Look again", false, 1.0, pal, (!busy).then_some(Msg::LookAgain)), act("Go on", true, 1.0, pal, (sparks_ready && !busy).then_some(Msg::GoOn))].spacing(10));
+        body = body.push(row![act("Back", false, 1.0, pal, Some(Msg::Back)), again(self.devices_looking(), self.field.time(), pal, (!busy).then_some(Msg::LookAgain)), act("Go on", true, 1.0, pal, (sparks_ready && !busy).then_some(Msg::GoOn))].spacing(10));
         if let Some(note) = &self.note {
             body = body.push(text(note.as_str()).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0)).width(width));
         }
@@ -4156,7 +4175,7 @@ impl Stage {
             let names: Vec<String> = self.reach.iter().filter(|r| v.unasked.contains(&r.device.address)).map(|r| r.device.name.clone()).collect();
             models = models.push(row![
                 small(format!("{} did not answer just now: what {} held before is shown.", names.join(", "), if names.len() == 1 { "it" } else { "they" })).width(Length::Fill),
-                act("Look again", false, 1.0, pal, Some(Msg::Again)),
+                again(v.checking || self.just_asked("run"), self.field.time(), pal, Some(Msg::Again)),
             ].spacing(10).align_y(Alignment::Center));
         }
         let k = &KNOWN[self.model];
@@ -4805,6 +4824,23 @@ impl Stage {
     }
 
     /// Something is being asked or done somewhere: the line under the words moves.
+    /// A "Look again" was pressed just now: it turns for a moment at least.
+    fn just_asked(&self, key: &str) -> bool {
+        self.asked.is_some_and(|(k, at)| k == key && self.field.time() - at < 0.9)
+    }
+
+    /// Vade on the rack is being looked at anew.
+    fn vade_looking(&self) -> bool {
+        use engine::{Access, State as Vade};
+        let v = &self.vade;
+        self.just_asked("vade") || self.rechecking.is_some() || (self.engine.is_some() && (matches!(v.head_state, Some(Vade::Checking)) || v.nodes.iter().any(|n| n.state == Vade::Checking || n.access == Access::Checking)))
+    }
+
+    /// The devices are being looked at anew (what they said before stays on the page meanwhile).
+    fn devices_looking(&self) -> bool {
+        self.just_asked("devices") || self.prep.as_ref().is_some_and(|s| s.lock().unwrap().iter().any(|p| p.state == State::Checking))
+    }
+
     fn busy(&self) -> bool {
         use engine::{Access, State as Vade};
         let working = |s: &Vade| matches!(s, Vade::Checking | Vade::Working(_));
@@ -5542,7 +5578,7 @@ impl Stage {
         if let Some(line) = v.doing.as_ref().map(|d| format!("{d}…")).or(v.said.clone()) {
             end = end.push(small(line));
         }
-        body = body.push(end.push(act("Look again", false, 1.0, pal, v.doing.is_none().then_some(Msg::Go(Scene::Cables)))));
+        body = body.push(end.push(again(v.looking || self.just_asked("cables"), self.field.time(), pal, v.doing.is_none().then_some(Msg::Again))));
         // One page that scrolls as a whole, with room under its end.
         container(scrollable(container(column![body, Space::with_height(16)]).width(Length::Fill).align_x(Alignment::Center)).height(rect.h)).width(Length::Fill).into()
     }
@@ -5680,11 +5716,11 @@ impl Stage {
                     switch("Bring the model back after a power cut", k.comeback, pal, free.then_some(Msg::Keeper(if k.comeback { "comeback off" } else { "comeback on" }))),
                     Space::with_width(Length::Fill),
                     look::sure("Remove the keeper", armed("remove"), pal, free.then_some(Msg::Keeper("remove"))),
-                    act("Look again", false, 1.0, pal, free.then_some(Msg::Keeper("look"))),
+                    again(k.looking || self.just_asked("keeper"), self.field.time(), pal, free.then_some(Msg::Keeper("look"))),
                 ].spacing(10).align_y(Alignment::Center));
                 keeper = keeper.push(small(if armed("remove") { "Click Remove the keeper again: its service stops; the history it wrote stays.".to_string() } else { format!("It runs on {head}. {back}") }));
             } else {
-                keeper = keeper.push(row![act(if armed("install") { "Click again to install it".to_string() } else { format!("Install the keeper on {head}") }, true, 1.0, pal, (free && !self.reach.is_empty()).then_some(Msg::Keeper("install"))), act("Look again", false, 1.0, pal, free.then_some(Msg::Keeper("look")))].spacing(10));
+                keeper = keeper.push(row![act(if armed("install") { "Click again to install it".to_string() } else { format!("Install the keeper on {head}") }, true, 1.0, pal, (free && !self.reach.is_empty()).then_some(Msg::Keeper("install"))), again(k.looking || self.just_asked("keeper"), self.field.time(), pal, free.then_some(Msg::Keeper("look")))].spacing(10));
                 keeper = keeper.push(small(format!("Not installed. Installing puts three files on {head}: ~/.orbit-app/keeper.sh, the list of Sparks beside it, and ~/.config/systemd/user/orbit-app-keeper.service, then starts it. No root, nothing on the Sparks.")));
             }
             if let Some(line) = k.doing.as_ref().map(|d| format!("{d}…")).or(k.said.clone()) {
@@ -6243,7 +6279,7 @@ impl Stage {
         let have = |s: &Vade| matches!(s, Vade::Current | Vade::Old);
         let ready = !v.nodes.is_empty() && v.head_state.as_ref().is_none_or(have) && v.nodes.iter().all(|n| have(&n.state) && (matches!(n.access, Access::Yes(_)) || head.is_some_and(|h| h.address == n.device.address)));
         body = body.push(Space::with_height(4));
-        body = body.push(row![act("Back", false, 1.0, pal, Some(Msg::Back)), act("Look again", false, 1.0, pal, (!busy).then_some(Msg::LookAgain)), act("Go on", true, 1.0, pal, (ready && !busy).then_some(Msg::GoOn))].spacing(10));
+        body = body.push(row![act("Back", false, 1.0, pal, Some(Msg::Back)), again(self.vade_looking(), self.field.time(), pal, (!busy).then_some(Msg::LookAgain)), act("Go on", true, 1.0, pal, (ready && !busy).then_some(Msg::GoOn))].spacing(10));
         if let Some(note) = &self.note {
             body = body.push(small(note.clone()));
         }
@@ -6546,7 +6582,7 @@ impl Stage {
         if let Some(note) = &self.note {
             list = list.push(text(note.as_str()).font(SANS).size(SMALL).color(rgb(pal.text, 1.0)));
         }
-        list = list.push(act("Look again", false, 1.0, pal, Some(Msg::UpdatesLook)));
+        list = list.push(again(updates::looking() || self.just_asked("updates"), self.field.time(), pal, Some(Msg::UpdatesLook)));
         let w = 380.0;
         let boxed = container(list).padding([12, 14]).width(w).style(move |_| container::Style {
             background: Some(Background::Color(rgb(pal.bg, 0.98))),
