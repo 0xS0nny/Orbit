@@ -402,7 +402,15 @@ fn refresh(shared: &Shared, c: &Ctx) {
 /// Spark's lock; when another of Vade's operations holds one at that moment (another status
 /// question, say), Vade answers not ready with "Retry shortly", and it is asked once more after
 /// two seconds, as it advises.
-pub const ASK_STATUS: &str = r#"S=$(timeout 8 vade status --json 2>/dev/null); case "$S" in *"Retry shortly"*) sleep 2; S=$(timeout 8 vade status --json 2>/dev/null);; esac"#;
+///
+/// While Orbit's own start or stop runs on the head, Vade is not asked: with copies its status
+/// takes each Spark's lock, and a start that finds a Spark locked stops (Vade runs its operations
+/// one after the other). During a start the model is the one its launch plan names, loading;
+/// during a stop nothing is said (what was known stays).
+pub const ASK_STATUS: &str = r#"W=; L=; for f in ~/.orbit-app/start.pid ~/.orbit-app/stop.pid; do p=$(cat "$f" 2>/dev/null) && kill -0 "$p" 2>/dev/null && { W=$(basename "$f" .pid); L=${f%.pid}.log; }; done
+if [ "$W" = start ]; then M=$(sed -n 's/^Launch plan: \([A-Za-z0-9._-]*\).*/\1/p' "$L" 2>/dev/null | tail -1); S=; [ -n "$M" ] && S="{\"phase\":\"loading\",\"model\":\"$M\",\"ready\":false,\"endpoint\":\"\"}"
+elif [ "$W" = stop ]; then S=
+else S=$(timeout 8 vade status --json 2>/dev/null); case "$S" in *"Retry shortly"*) sleep 2; S=$(timeout 8 vade status --json 2>/dev/null);; esac; fi"#;
 
 /// Vade's status, printed on the head (see `ASK_STATUS`).
 pub fn status_cmd() -> String {
