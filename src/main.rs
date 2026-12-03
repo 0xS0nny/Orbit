@@ -209,6 +209,8 @@ enum Msg {
     Grant,
     Model(usize),
     Count(usize),
+    /// The model as one server on the Sparks, or as a copy on each of them (Vade's replicas).
+    Copies(bool),
     Plan,
     Cables,
     Start,
@@ -368,6 +370,8 @@ struct Stage {
     reach: Vec<run::Reach>,
     model: usize,
     count: usize,
+    /// A copy of the model on each chosen Spark, behind one address (`vade up --replicas N`).
+    copies: bool,
     /// The last plan Vade showed: the command it was for, and the model Vade said it would start.
     planned: Option<(String, String)>,
     /// Start was clicked and Vade's plan is awaited: when it fits, Start is ready for its second click.
@@ -628,6 +632,7 @@ impl Stage {
             reach: vec![],
             model: 1,
             count: 0,
+            copies: false,
             planned: None,
             want_start: false,
             booted: false,
@@ -978,7 +983,16 @@ impl Stage {
 
     /// The Spark counts the chosen model runs on that this rack has.
     fn counts(&self) -> Vec<usize> {
+        if self.copies && self.copyable() {
+            return (2..=self.reach.len()).collect();
+        }
         run::KNOWN[self.model].sparks.iter().copied().filter(|n| *n <= self.reach.len()).collect()
+    }
+
+    /// Whether the chosen model can run as copies: it runs on one Spark, and there are two or more.
+    /// Vade starts any number of them, on any Sparks: copies need no cable between them.
+    fn copyable(&self) -> bool {
+        run::KNOWN[self.model].sparks.contains(&1) && self.reach.len() >= 2
     }
 
     /// The Sparks a start takes: the ones picked when as many are picked as the number asks
@@ -990,7 +1004,7 @@ impl Stage {
         }
         // Two Sparks run a model over the cable between them: the first pair joined by one,
         // those that hold the weights first.
-        if self.count == 2 {
+        if self.count == 2 && !self.copies {
             if let Some((a, b)) = self.pairs().into_iter().min_by_key(|(a, b)| 2 - (self.holds(a) as u8 + self.holds(b) as u8)) {
                 return vec![a, b];
             }
@@ -1022,11 +1036,17 @@ impl Stage {
     /// cable to each chosen neighbour, the Sparks in cable order), used when Vade has none.
     fn point(&self) -> Option<run::Point> {
         let k = &run::KNOWN[self.model];
-        if !run::needs_point(k) {
+        if !run::needs_point(k) && !self.copies {
             return None;
         }
         let chosen = self.runners();
         let label = |r: &run::Reach| r.device.name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>();
+        // Copies run the model of Vade's setup, on its machines: one apiece, no cables between.
+        if self.copies {
+            let machines: Vec<serde_json::Value> = chosen.iter().map(|r| serde_json::json!({ "name": label(r), "ssh": r.name, "fabric": {} })).collect();
+            let spec = serde_json::json!({ "machines": machines, "hosts": chosen.iter().map(label).collect::<Vec<_>>(), "replicas": true }).to_string();
+            return Some(run::Point::for_model(k, chosen.iter().map(|r| r.name.clone()).collect(), spec));
+        }
         // The cable order: from the first, on to an unvisited neighbour each time.
         let mut order: Vec<&run::Reach> = chosen.first().into_iter().collect();
         while order.len() < chosen.len() {
@@ -1108,6 +1128,16 @@ impl Stage {
 
     fn start_words(&self) -> Option<Vec<String>> {
         let k = &run::KNOWN[self.model];
+        // Copies: Vade's setup holds exactly the chosen Sparks (see `point`), so Vade is told how many.
+        if self.copies {
+            if self.count < 2 || self.runners().len() != self.count {
+                return None;
+            }
+            let mut words = vec!["up".to_string()];
+            words.extend(k.up.iter().map(|w| w.to_string()));
+            words.extend(["--replicas".to_string(), self.count.to_string()]);
+            return Some(words);
+        }
         // A model whose setup Orbit points itself: that setup holds exactly the chosen Sparks, so
         // Vade is told only how many (named, it would see another list and write its own setup).
         if run::needs_point(k) && self.count > 0 && self.runners().len() == self.count {
@@ -1546,6 +1576,7 @@ impl Stage {
             if self.scene != Scene::Run && self.model != i {
                 self.picked.clear();
                 self.model = i;
+                self.copies &= self.copyable();
                 self.count = self.counts().into_iter().max().unwrap_or(0);
             }
         }
@@ -2544,6 +2575,7 @@ impl Stage {
                 if self.scene == Scene::Home && self.run.is_some() && !self.ran.checking && !self.page_opened {
                     let args: Vec<String> = std::env::args().collect();
                     let page = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).and_then(|p| match p.as_str() {
+                        "models" => Some(Scene::Run),
                         "devices" => Some(Scene::Prepare),
                         "network" => Some(Scene::Network),
                         "cables" => Some(Scene::Cables),
@@ -3245,6 +3277,7 @@ impl Stage {
             Msg::Model(i) => {
                 self.picked.clear();
                 self.model = i.min(run::KNOWN.len() - 1);
+                self.copies &= self.copyable();
                 self.count = self.counts().into_iter().max().unwrap_or(0);
                 self.armed = None;
             }
@@ -3252,6 +3285,13 @@ impl Stage {
                 self.picked.clear();
                 self.count = n;
                 self.armed = None;
+            }
+            Msg::Copies(on) => {
+                self.picked.clear();
+                self.copies = on && self.copyable();
+                self.count = self.counts().into_iter().max().unwrap_or(0);
+                self.armed = None;
+                self.planned = None;
             }
             Msg::Plan => {
                 if let (Some(shared), Some(c), Some(words)) = (&self.run, self.ctx(), self.start_words()) {
@@ -3413,7 +3453,7 @@ impl Stage {
                             self.picked.remove(0);
                         }
                         // Two Sparks must be joined by a cable: one that is not starts the pick anew.
-                        if self.count == 2 && self.picked.iter().any(|p| !self.joined(p, &ip)) {
+                        if self.count == 2 && !self.copies && self.picked.iter().any(|p| !self.joined(p, &ip)) {
                             self.picked.clear();
                         }
                         self.picked.push(ip);
@@ -4251,7 +4291,7 @@ impl Stage {
         // What runs, as the first thing read.
         let state: Element<'_, Msg> = match &v.status {
             _ if v.checking => text(format!("Asking Vade what is running{}", dots(time))).font(MONO).size(WORD).color(rgb(pal.muted, 1.0)).into(),
-            Some(s) if s.ready => column![text(format!("{} is running", bar::title(&s.model))).font(MONO).size(BODY).color(rgb(pal.ink3, 1.0)), text(if s.endpoint.is_empty() { "on the head".to_string() } else { format!("at {} on the head", s.endpoint) }).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0))].spacing(2).into(),
+            Some(s) if s.ready => column![text(format!("{} is running{}", bar::title(&s.model), if s.copies > 1 { format!(" as {} copies", s.copies) } else { String::new() })).font(MONO).size(BODY).color(rgb(pal.ink3, 1.0)), text(if s.endpoint.is_empty() { "on the head".to_string() } else { format!("at {} on the head", s.endpoint) }).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0))].spacing(2).into(),
             Some(s) if v.running() => text(format!("{} is {}{}", bar::title(&s.model), s.phase, dots(time))).font(MONO).size(BODY).color(rgb(pal.text, 1.0)).into(),
             Some(_) => text("Nothing is running.").font(MONO).size(WORD).color(rgb(pal.muted, 1.0)).into(),
             None => text(v.error.clone().unwrap_or_default()).font(MONO).size(WORD).color(rgb(pal.text, 1.0)).into(),
@@ -4276,11 +4316,29 @@ impl Stage {
             }
             counts = counts.push(text(if self.count == 1 { "Spark" } else { "Sparks" }).font(MONO).size(WORD).color(rgb(pal.muted, 1.0)));
             right = right.push(Space::with_height(4)).push(counts);
+            // As one server on them, or as a copy on each (Vade's replicas).
+            if self.copyable() {
+                let mut ways = row![text("as").font(MONO).size(WORD).color(rgb(pal.muted, 1.0)), Space::with_width(10)].align_y(Alignment::Center);
+                for (word, copies) in [("one", false), ("copies", true)] {
+                    let on = copies == self.copies;
+                    ways = ways.push(button(text(word).font(MONO).size(WORD)).padding([4, 11]).on_press(Msg::Copies(copies)).style(move |_, status| button::Style {
+                        background: Some(Background::Color(rgb(pal.ink1, if on { 0.9 } else { 0.0 }))),
+                        text_color: rgb(if on { pal.sel } else if matches!(status, button::Status::Hovered) { pal.ink3 } else { pal.muted }, 1.0),
+                        border: Border { color: rgb(pal.ink2, if on { 0.8 } else { 0.35 }), width: 1.0, radius: RADIUS.into() },
+                        ..button::Style::default()
+                    }));
+                    ways = ways.push(Space::with_width(6));
+                }
+                right = right.push(ways);
+                if self.copies {
+                    right = right.push(small(format!("Each Spark runs its own copy of {}, all at one address. One chat runs at one Spark's speed; more chats run at once.", k.title)));
+                }
+            }
             // Which ones, when not all of them: click the Sparks that should run it.
             if self.count < total {
                 let mut which = row![].spacing(6).align_y(Alignment::Center);
                 // With one of two picked, only the Sparks cabled to it can join it.
-                let lone = (self.count == 2 && self.picked.len() == 1).then(|| self.picked[0].clone());
+                let lone = (self.count == 2 && !self.copies && self.picked.len() == 1).then(|| self.picked[0].clone());
                 for r in &self.reach {
                     // While picking, the pick is shown; else the Sparks it would run on.
                     let on = if self.picked.is_empty() { chosen.iter().any(|c| c.device.address == r.device.address) } else { self.picked.contains(&r.device.address) };
@@ -4293,7 +4351,7 @@ impl Stage {
                     }));
                 }
                 right = right.push(which.wrap());
-                let pairs: Vec<String> = if self.count == 2 && !self.wired.links.is_empty() { self.pairs().iter().map(|(a, b)| format!("{} + {}", a.device.name, b.device.name)).collect() } else { vec![] };
+                let pairs: Vec<String> = if self.count == 2 && !self.copies && !self.wired.links.is_empty() { self.pairs().iter().map(|(a, b)| format!("{} + {}", a.device.name, b.device.name)).collect() } else { vec![] };
                 right = right.push(small(if self.count == 2 && !pairs.is_empty() {
                     let now = chosen.iter().map(|c| c.device.name.clone()).collect::<Vec<_>>().join(" + ");
                     format!("Two Sparks run it over the cable between them, so only neighbours on the ring can pair: {}. {}", pairs.join(" · "), match self.picked.len() {
@@ -4318,6 +4376,9 @@ impl Stage {
         right = right.push(Space::with_height(8));
         if this_runs {
             right = right.push(row![act("Chat with it", true, 1.0, pal, Some(Msg::Go(Scene::Chat))), look::sure("Stop", armed("stop"), pal, (!busy).then_some(Msg::Stop))].spacing(10));
+            if self.copyable() && v.setup.len() < total {
+                right = right.push(small("To run it on more Sparks as copies, stop it, then choose “as copies” and start it again.".into()));
+            }
         } else if v.running() {
             right = right.push(small("Another model is running. Stop it before starting this one.".into()));
             right = right.push(look::sure("Stop the running model", armed("stop"), pal, (!busy).then_some(Msg::Stop)));
@@ -5375,7 +5436,7 @@ impl Stage {
             // A stop under way (from here, or Vade's own phase says so): it says that, not running or loading.
             Some(s) if !s.model.is_empty() && (self.ran.running_jobs().any(|j| j.kind == "stop") || (s.phase.contains("stop") && s.phase != "stopped")) => format!("{} is stopping{}", bar::title(&s.model), dots(self.field.time())),
             Some(s) if s.ready && s.active > 0 => format!("{} is answering", bar::title(&s.model)),
-            Some(s) if s.ready => format!("{} is running", bar::title(&s.model)),
+            Some(s) if s.ready => format!("{} is running{}", bar::title(&s.model), if s.copies > 1 { format!(" as {} copies", s.copies) } else { String::new() }),
             // A start from here: loading until the engine itself answers as ready.
             _ if starting => format!("{} is loading{}{}", run::KNOWN[self.model].title, if self.progress > 0.01 { format!(" · {:.0} %", self.progress * 100.0) } else { String::new() }, dots(self.field.time())),
             // Vade's phase says it runs, but the engine does not take requests yet.

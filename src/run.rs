@@ -52,6 +52,9 @@ pub struct Status {
     pub ready: bool,
     pub model: String,
     pub endpoint: String,
+    /// Copies of the model, each its own server behind one address (`vade up --replicas N`), as
+    /// Vade's `server_sets` lists them; 0 for one server.
+    pub copies: usize,
     /// Requests the engine is answering right now, by its own count.
     pub active: u32,
     /// The engine's own counters (`/metrics`): requests waiting, answers finished, tokens read
@@ -274,7 +277,8 @@ pub type Shared = Arc<Mutex<View>>;
 fn parse_status(text: &str) -> Option<Status> {
     let v: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
     let word = |k: &str| v[k].as_str().unwrap_or("").to_string();
-    Some(Status { phase: word("phase"), ready: v["ready"].as_bool().unwrap_or(false), model: word("model"), endpoint: word("endpoint"), ..Status::default() })
+    let servers = v["server_sets"].as_array().map_or(0, |a| a.len());
+    Some(Status { phase: word("phase"), ready: v["ready"].as_bool().unwrap_or(false), model: word("model"), endpoint: word("endpoint"), copies: if servers > 1 { servers } else { 0 }, ..Status::default() })
 }
 
 /// The size of each known model's copy, as Vade reports it (0 where there is none).
@@ -1134,6 +1138,15 @@ fn store_copy_script(k: &Known, from: &Source, to: &Reach) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copies_are_read_from_vades_status() {
+        let two = r#"{"phase":"running","ready":true,"model":"inkling-2-mini","endpoint":"http://localhost:18080/v1","server_sets":[{"server":1,"machines":["a"],"local_port":18081},{"server":2,"machines":["b"],"local_port":18082}]}"#;
+        assert_eq!(parse_status(two).unwrap().copies, 2);
+        let one = r#"{"phase":"running","ready":true,"model":"inkling-2-mini","server_sets":[{"server":1,"machines":["a","b"],"local_port":18080}]}"#;
+        assert_eq!(parse_status(one).unwrap().copies, 0);
+        assert_eq!(parse_status(r#"{"phase":"stopped"}"#).unwrap().copies, 0);
+    }
 
     #[test]
     fn the_cable_copy_is_a_sound_script() {
