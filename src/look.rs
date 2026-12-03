@@ -184,6 +184,91 @@ pub fn tip<'a, M: 'a>(content: Element<'a, M>, words: String, pal: Palette) -> E
     iced::widget::tooltip(content, card, iced::widget::tooltip::Position::Left).gap(8).into()
 }
 
+/// The small pictures on buttons that carry no words.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Icon {
+    /// Two messages, one answering the other.
+    Chat,
+    /// A terminal's prompt, `>_`.
+    Terminal,
+    Key,
+    Stop,
+    /// Done (a copy was made).
+    Check,
+}
+
+struct Pictured {
+    icon: Icon,
+    main: bool,
+    alpha: f32,
+    pal: Palette,
+}
+
+impl<M> canvas::Program<M> for Pictured {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, _theme: &Theme, bounds: Rectangle, cursor: mouse::Cursor) -> Vec<Geometry> {
+        let mut f = canvas::Frame::new(renderer, bounds.size());
+        let over = cursor.is_over(bounds);
+        let colour = rgb(if self.main || over { self.pal.text } else { self.pal.muted }, self.alpha);
+        let (x, y) = (bounds.width / 2.0, bounds.height / 2.0);
+        let line = Stroke::default().with_color(colour).with_width(1.5).with_line_cap(LineCap::Round);
+        let p = |a: f32, b: f32| Point::new(x + a, y + b);
+        match self.icon {
+            Icon::Chat => {
+                // The message said, upper left, and the answer, lower right, overlapping a little.
+                f.stroke(&Path::rounded_rectangle(p(-8.5, -7.5), iced::Size::new(11.0, 8.0), 2.5.into()), line);
+                f.fill(&Path::rounded_rectangle(p(-2.5, -0.5), iced::Size::new(11.0, 8.0), 2.5.into()), colour);
+            }
+            Icon::Terminal => {
+                f.stroke(&Path::new(|b| {
+                    b.move_to(p(-7.5, -5.0));
+                    b.line_to(p(-2.5, 0.0));
+                    b.line_to(p(-7.5, 5.0));
+                }), line);
+                f.stroke(&Path::line(p(0.5, 6.0), p(7.5, 6.0)), line);
+            }
+            Icon::Key => {
+                f.stroke(&Path::circle(p(-4.5, 0.0), 3.8), line);
+                f.stroke(&Path::new(|b| {
+                    b.move_to(p(-0.7, 0.0));
+                    b.line_to(p(8.0, 0.0));
+                    b.move_to(p(5.0, 0.0));
+                    b.line_to(p(5.0, 3.5));
+                    b.move_to(p(8.0, 0.0));
+                    b.line_to(p(8.0, 3.0));
+                }), line);
+            }
+            Icon::Stop => f.fill(&Path::rounded_rectangle(p(-5.0, -5.0), iced::Size::new(10.0, 10.0), 1.5.into()), colour),
+            Icon::Check => {
+                f.stroke(&Path::new(|b| {
+                    b.move_to(p(-6.0, 0.5));
+                    b.line_to(p(-2.0, 4.5));
+                    b.line_to(p(6.5, -4.5));
+                }), line.with_width(1.8));
+            }
+        }
+        vec![f.into_geometry()]
+    }
+}
+
+/// A button with a picture only, the size of one with a word (`act`).
+pub fn icon_act<'a, M: Clone + 'a>(icon: Icon, main: bool, alpha: f32, pal: Palette, msg: Option<M>) -> Element<'a, M> {
+    let off = msg.is_none();
+    button(canvas::Canvas::new(Pictured { icon, main: main && !off, alpha: if off { alpha * 0.5 } else { alpha }, pal }).width(52.0).height(36.0))
+        .padding(0)
+        .on_press_maybe(msg)
+        .style(move |_, status| {
+            let over = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(rgb(if over { pal.ink1 } else { pal.bg }, 0.72 * alpha))),
+                border: Border { color: rgb(if off { pal.ink1 } else if main || over { pal.ink3 } else { pal.ink1 }, if main && !over && !off { 0.55 * alpha } else { alpha }), width: 1.0, radius: RADIUS.into() },
+                ..button::Style::default()
+            }
+        })
+        .into()
+}
+
 /// A switch for something that is on or off, with what it is beside it. `None` as message
 /// shows it resting (it cannot be turned right now).
 pub fn switch<'a, M: Clone + 'a>(label: impl Into<String>, on: bool, pal: Palette, msg: Option<M>) -> Element<'a, M> {
