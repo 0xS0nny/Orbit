@@ -185,6 +185,26 @@ pub fn parts(d: &Device, head: bool) -> String {
     p.join(" · ")
 }
 
+/// What goes from a device, in a few words (`parts` says it in full).
+pub fn brief(d: &Device, head: bool) -> String {
+    if d.kind == "switch" {
+        return if !d.user.is_empty() { "the app's key".into() } else { "nothing".into() };
+    }
+    if !d.this && d.user.is_empty() && d.own.is_empty() {
+        return "nothing".into();
+    }
+    let mut p: Vec<&str> = if d.this { vec!["Orbit's folder"] } else { vec!["the app's key", "Orbit's folder"] };
+    p.push(if d.kind == "spark" { "the helper" } else { "the power rule" });
+    if head {
+        p.extend(["keeper", "gateway", "history", "remote access"]);
+    }
+    p.join(" · ")
+}
+
+/// What goes from this computer and what stays, in a few words.
+pub const HERE_BRIEF: &str = "the app, its settings and key, the menu bar widget";
+pub const STAYS_BRIEF: &str = "Vade and what it runs · your models · the cabling · the head's own access to the others";
+
 /// What stays everywhere, whatever is chosen.
 pub const STAYS: [&str; 5] = [
     "Vade: ~/.vade, ~/.config/vade and what Vade runs. A running model keeps running (Vade's own `vade down` stops it).",
