@@ -22,6 +22,8 @@ once() {
   local now status ready model endpoint out=0 in=0 watts=0 m s w
   now=$(date +%s)
   status=$(vade status --json 2>/dev/null)
+  # A Spark busy with another of Vade's operations: asked once more, as Vade advises.
+  case "$status" in *"Retry shortly"*) sleep 2; status=$(vade status --json 2>/dev/null);; esac
   ready=0; echo "$status" | grep -q '"ready":true' && ready=1
   model=$(echo "$status" | sed -n 's/.*"model":"\([^"]*\)".*/\1/p' | head -1)
   endpoint=$(echo "$status" | sed -n 's/.*"endpoint":"\([^"]*\)".*/\1/p' | head -1)
