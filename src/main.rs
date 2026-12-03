@@ -5382,7 +5382,15 @@ impl Stage {
             .align_x(Alignment::Center)
             .into()
         } else if serving {
-            let mut next = column![row![act("Chat with it", true, o, pal, Some(Msg::Go(Scene::Chat))), act(if self.open_in { "Open in  ▴" } else { "Open in  ▾" }, false, o, pal, Some(Msg::OpenIn)), act("Stop or measure it", false, o, pal, Some(Msg::Go(Scene::Run))), act(if self.key_copied.is_some_and(|t| self.field.time() - t < 1.6) { "Key copied" } else { "API" }, false, o, pal, Some(Msg::CopyKey))].spacing(10)].spacing(10).align_x(Alignment::Center);
+            // Pictures only: talk to it, open it in a terminal, copy the key for other computers, and (apart) the Models page to stop or measure it.
+            let copied = self.key_copied.is_some_and(|t| self.field.time() - t < 1.6);
+            let mut next = column![row![
+                look::icon_act(look::Icon::Chat, true, o, pal, Some(Msg::Go(Scene::Chat))),
+                look::icon_act(look::Icon::Terminal, self.open_in, o, pal, Some(Msg::OpenIn)),
+                look::icon_act(if copied { look::Icon::Check } else { look::Icon::Key }, copied, o, pal, Some(Msg::CopyKey)),
+                Space::with_width(8),
+                look::icon_act(look::Icon::Stop, false, o, pal, Some(Msg::Go(Scene::Run))),
+            ].spacing(10)].spacing(10).align_x(Alignment::Center);
             if self.open_in {
                 // A session with the running model, in a terminal: Vade's own chat, or a coding agent Vade wires to it.
                 let mut ways = row![].spacing(8);
