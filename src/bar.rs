@@ -28,7 +28,7 @@ pub struct Spark {
     /// Its address, and whether the helper is there to restart or power it off.
     pub address: String,
     pub power: bool,
-    /// "serving", "idle" or "away".
+    /// "serving", "loading" (its model is not ready yet), "stopping", "idle" or "away".
     pub state: &'static str,
     pub reading: Option<crate::live::Reading>,
 }
@@ -105,6 +105,8 @@ pub fn status(f: &Facts) -> Value {
         watts += r.watts;
     }
     let on = running(f);
+    // A stop under way (Vade's phase, or the app's own stop): neither running nor loading.
+    let stopping = on && f.phase.contains("stop");
     let name = title(&f.model);
     let headline = if let Some(head) = &f.locked {
         format!("{head} is waiting for its disk password")
@@ -112,6 +114,8 @@ pub fn status(f: &Facts) -> Value {
         format!("{head} does not answer")
     } else if !f.known {
         "Looking at the rack…".to_string()
+    } else if stopping {
+        format!("{name} is stopping")
     } else if on && f.ready {
         format!("{name} is running")
     } else if on {
@@ -121,10 +125,11 @@ pub fn status(f: &Facts) -> Value {
     };
     json!({
         "set_up": true, "reachable": f.away.is_none(), "at": now(), "headline": headline,
-        "model": if on { name } else { String::new() }, "ready": on && f.ready, "loading": on && !f.ready,
+        "model": if on { name } else { String::new() }, "ready": on && f.ready, "loading": on && !f.ready && !stopping,
         "serving": serving, "writing": f.writing, "answering": if on { f.answering } else { 0 },
         "sparks": f.sparks.iter().map(|s| {
-            let fact = s.reading.as_ref().map(|r| format!("{:.0} of {:.0} GB  ·  {:.0} %  ·  {:.0} °C  ·  {:.0} W", r.used, r.total, r.load, r.heat, r.watts)).unwrap_or_default();
+            // Short, as on the rack page: it fits beside the buttons in the panel.
+            let fact = s.reading.as_ref().map(|r| format!("{:.0}/{:.0} GB · {:.0} °C · {:.0} W", r.used, r.total, r.heat, r.watts)).unwrap_or_default();
             json!({ "name": s.name, "address": s.address, "state": s.state, "fact": fact, "can_power": s.power })
         }).collect::<Vec<_>>(),
         "others": f.others.iter().map(|(n, k, a, p, st)| json!({ "name": n, "kind": k, "address": a, "can_power": p, "state": st })).collect::<Vec<_>>(),
@@ -138,7 +143,7 @@ fn record(f: &Facts, at_ms: u64, iso: &str) -> Value {
     let share = |x: f32| (f64::from(x).clamp(0.0, 1.0) * 100.0).round() / 100.0;
     let read: Vec<&crate::live::Reading> = f.sparks.iter().filter_map(|s| s.reading.as_ref()).collect();
     let on = running(f);
-    let n = f.sparks.iter().filter(|s| s.state == "serving").count().max(1);
+    let n = f.sparks.iter().filter(|s| matches!(s.state, "serving" | "loading")).count().max(1);
     // The panel writes this line beside the name without shortening it: it has to be short by itself.
     let tier = if on {
         format!("{}{} · {n} Spark{}", title(&f.model), if f.ready { "" } else { " loading" }, if n == 1 { "" } else { "s" })
@@ -237,7 +242,7 @@ pub fn status_cmd() {
         return;
     };
     // The app is not open: one question to the head, nothing about each Spark.
-    let said = rack.device.iter().find(|d| d.address == rack.head).map(|head| output(&mut on_head(head, "timeout 8 vade status --json 2>/dev/null"), None));
+    let said = rack.device.iter().find(|d| d.address == rack.head).map(|head| output(&mut on_head(head, &crate::run::status_cmd()), None));
     let v: Option<Value> = said.as_ref().and_then(|s| s.as_ref().ok()).and_then(|t| serde_json::from_str(t.trim()).ok());
     let mut f = Facts { known: true, ..Facts::default() };
     if let Some(v) = &v {
@@ -405,7 +410,7 @@ mod tests {
         assert_eq!(s["headline"], "Inkling 2 Small is running");
         assert_eq!(s["serving"], 2);
         assert_eq!(s["watts"], 40.0);
-        assert_eq!(s["sparks"][0]["fact"], "30 of 120 GB  ·  50 %  ·  40 °C  ·  20 W");
+        assert_eq!(s["sparks"][0]["fact"], "30/120 GB · 40 °C · 20 W");
         let r = record(&on, 0, "");
         assert_eq!(r["tierLabel"], "Inkling 2 Small · 2 Sparks");
         assert_eq!(r["limits"][0]["percent"], 0.25);
@@ -416,6 +421,8 @@ mod tests {
         assert_eq!(status(&off)["model"], "");
         assert_eq!(record(&off, 0, "")["tierLabel"], "No model running · 2 Sparks free");
         assert_eq!(status(&rack("qwen", "loading", false))["headline"], "Qwen3.8 Flash-Next FP4-Local is loading");
+        let s = status(&rack("qwen", "stopping", true));
+        assert_eq!((s["headline"].as_str(), s["loading"].as_bool()), (Some("Qwen3.8 Flash-Next FP4-Local is stopping"), Some(false)));
     }
 
     #[test]

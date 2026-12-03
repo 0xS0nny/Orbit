@@ -3,8 +3,9 @@
 //! hairline boxes with small corners, one accent, nothing raised.
 
 use crate::field::Palette;
+use iced::widget::canvas::{self, path::Arc, Geometry, LineCap, Path, Stroke};
 use iced::widget::{button, container, row, text, Space};
-use iced::{font, Background, Border, Color, Element, Font, Length};
+use iced::{font, mouse, Background, Border, Color, Element, Font, Length, Point, Radians, Rectangle, Renderer, Theme};
 
 pub const MONO: Font = Font { family: font::Family::Name("JetBrains Mono"), weight: font::Weight::Medium, ..Font::DEFAULT };
 pub const SANS: Font = Font { family: font::Family::Name("Inter"), ..Font::DEFAULT };
@@ -128,6 +129,59 @@ pub fn act<'a, M: Clone + 'a>(label: impl Into<String>, main: bool, alpha: f32, 
             }
         })
         .into()
+}
+
+/// A small circle that turns, while something is being looked at.
+struct Spin {
+    time: f32,
+    colour: Color,
+}
+
+impl<M> canvas::Program<M> for Spin {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, _theme: &Theme, bounds: Rectangle, _cursor: mouse::Cursor) -> Vec<Geometry> {
+        let mut f = canvas::Frame::new(renderer, bounds.size());
+        let center = Point::new(bounds.width / 2.0, bounds.height / 2.0);
+        let radius = bounds.width.min(bounds.height) / 2.0 - 1.5;
+        let faint = Color { a: self.colour.a * 0.25, ..self.colour };
+        f.stroke(&Path::circle(center, radius), Stroke::default().with_color(faint).with_width(1.6));
+        // A third of the circle, once round in under a second.
+        let start = (self.time * 1.15).fract() * std::f32::consts::TAU;
+        let arc = Path::new(|p| p.arc(Arc { center, radius, start_angle: Radians(start), end_angle: Radians(start + 2.1) }));
+        f.stroke(&arc, Stroke::default().with_color(self.colour).with_width(1.8).with_line_cap(LineCap::Round));
+        vec![f.into_geometry()]
+    }
+}
+
+pub fn spinner<'a, M: 'a>(time: f32, size: f32, colour: Color) -> Element<'a, M> {
+    canvas::Canvas::new(Spin { time, colour }).width(size).height(size).into()
+}
+
+/// "Look again". While the look is under way it turns and says so, and cannot be pressed.
+pub fn again<'a, M: Clone + 'a>(looking: bool, time: f32, pal: Palette, msg: Option<M>) -> Element<'a, M> {
+    if !looking {
+        return act("Look again", false, 1.0, pal, msg);
+    }
+    button(row![spinner(time, 13.0, rgb(pal.ink3, 1.0)), text("Looking").font(MONO).size(WORD)].spacing(8).align_y(iced::Alignment::Center))
+        .padding([9, 16])
+        .style(move |_, _| button::Style {
+            background: Some(Background::Color(rgb(pal.bg, 0.72))),
+            text_color: rgb(pal.muted, 1.0),
+            border: Border { color: rgb(pal.ink2, 1.0), width: 1.0, radius: RADIUS.into() },
+            ..button::Style::default()
+        })
+        .into()
+}
+
+/// Something with a few words beside it while the pointer rests on it.
+pub fn tip<'a, M: 'a>(content: Element<'a, M>, words: String, pal: Palette) -> Element<'a, M> {
+    let card = container(text(words).font(MONO).size(SMALL).color(rgb(pal.text, 1.0))).padding([6, 10]).style(move |_| container::Style {
+        background: Some(Background::Color(rgb(pal.bg, 0.98))),
+        border: Border { color: rgb(pal.ink2, 1.0), width: 1.0, radius: RADIUS.into() },
+        ..container::Style::default()
+    });
+    iced::widget::tooltip(content, card, iced::widget::tooltip::Position::Left).gap(8).into()
 }
 
 /// A switch for something that is on or off, with what it is beside it. `None` as message

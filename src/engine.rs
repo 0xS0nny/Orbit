@@ -76,6 +76,9 @@ pub struct View {
     pub grant_error: Option<String>,
     /// What the installs said, line by line, newest last.
     pub log: Vec<String>,
+    /// The head's own names for the Sparks in its Vade setup (an alias like `spark-a1b2` in its
+    /// SSH config), by the address each stands for.
+    pub head_names: BTreeMap<String, String>,
 }
 
 impl View {
@@ -234,6 +237,7 @@ fn check_access(shared: &Shared) {
     let shared = shared.clone();
     std::thread::spawn(move || {
         let names = Arc::new(head_names(&head));
+        shared.lock().unwrap().head_names = (*names).clone();
         for other in others {
             let (shared, head, names) = (shared.clone(), head.clone(), names.clone());
             std::thread::spawn(move || {

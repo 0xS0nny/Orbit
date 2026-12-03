@@ -24,6 +24,21 @@ pub type Shared = Arc<Mutex<BTreeMap<String, bool>>>;
 /// How often a device is asked.
 const EVERY: Duration = Duration::from_secs(3);
 
+/// Missed answers in a row before a device counts as gone: one lost ping (a busy moment on the
+/// network) does not make a device that is there look switched off.
+const MISSES: u32 = 2;
+
+/// Whether a device counts as there after this answer, given the missed answers before it in a
+/// row (counted here); `None`: not decided yet (a first miss).
+fn settle(misses: &mut u32, yes: bool) -> Option<bool> {
+    if yes {
+        *misses = 0;
+        return Some(true);
+    }
+    *misses += 1;
+    (*misses >= MISSES).then_some(false)
+}
+
 /// One ping, a second at most.
 fn ping(at: &str) -> bool {
     Command::new("ping").args(["-c", "1", "-W", "1", "-n", "-q", at]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
@@ -68,6 +83,7 @@ pub fn watch(devices: Vec<Device>, head: Option<Device>, alive: Arc<AtomicBool>)
     for d in devices.iter().filter(|d| !d.this).cloned() {
         let (out, alive, is_head) = (shared.clone(), alive.clone(), d.address == head_address);
         std::thread::spawn(move || {
+            let mut misses = 0;
             while alive.load(Ordering::Relaxed) {
                 let at = match rack::way(&d.address) {
                     Way::Direct => Some(d.address.clone()),
@@ -75,9 +91,11 @@ pub fn watch(devices: Vec<Device>, head: Option<Device>, alive: Arc<AtomicBool>)
                     // Asked by the head, below.
                     Way::Through(..) => None,
                 };
-                if let Some(at) = at {
-                    let yes = there(&at, is_head);
-                    out.lock().unwrap().insert(d.address.clone(), yes);
+                if let Some(at) = at
+                    && let Some(yes) = settle(&mut misses, there(&at, is_head))
+                {
+                    let before = out.lock().unwrap().insert(d.address.clone(), yes);
+                    changed(&d, before, yes);
                 }
                 sleep(&alive, EVERY);
             }
@@ -88,6 +106,7 @@ pub fn watch(devices: Vec<Device>, head: Option<Device>, alive: Arc<AtomicBool>)
         let (out, alive) = (shared.clone(), alive.clone());
         let behind: Vec<String> = devices.iter().filter(|d| !d.this && d.address != h.address).map(|d| d.address.clone()).collect();
         std::thread::spawn(move || {
+            let mut misses: BTreeMap<String, u32> = BTreeMap::new();
             while alive.load(Ordering::Relaxed) {
                 let away: Vec<String> = behind.iter().filter(|a| matches!(rack::way(a), Way::Through(..))).cloned().collect();
                 if !away.is_empty() {
@@ -95,7 +114,13 @@ pub fn watch(devices: Vec<Device>, head: Option<Device>, alive: Arc<AtomicBool>)
                     let said = if head_there { output(&mut on_head(&h, &format!("timeout 6 bash -c '{}'", ask_script(&away).replace('\'', r"'\''"))), None).ok() } else { None };
                     let mut m = out.lock().unwrap();
                     match said {
-                        Some(text) => m.extend(parse(&text)),
+                        Some(text) => {
+                            for (a, yes) in parse(&text) {
+                                if let Some(yes) = settle(misses.entry(a.clone()).or_default(), yes) {
+                                    m.insert(a, yes);
+                                }
+                            }
+                        }
                         // The head does not answer: what is behind it is not known.
                         None => away.iter().for_each(|a| {
                             m.remove(a);
@@ -107,6 +132,14 @@ pub fn watch(devices: Vec<Device>, head: Option<Device>, alive: Arc<AtomicBool>)
         });
     }
     shared
+}
+
+/// A device gone or back, in the app's diary.
+fn changed(d: &Device, before: Option<bool>, now: bool) {
+    if before.is_some_and(|b| b != now) {
+        let name = if d.name.is_empty() { d.address.as_str() } else { d.name.as_str() };
+        crate::note::note(&format!("{name} {}", if now { "answers again" } else { "does not answer (ping, ports 22/80/443)" }));
+    }
 }
 
 /// One look at every device at once, for the bar while the app is not open. Devices behind the
@@ -153,6 +186,17 @@ mod tests {
         // Nothing listens there any more: refused, so the address still answers.
         assert!(knock("127.0.0.1", port));
         assert!(there("127.0.0.1", false));
+    }
+
+    #[test]
+    fn one_missed_answer_is_not_gone() {
+        let mut n = 0;
+        assert_eq!(settle(&mut n, false), None);
+        assert_eq!(settle(&mut n, true), Some(true));
+        assert_eq!(settle(&mut n, false), None);
+        assert_eq!(settle(&mut n, false), Some(false));
+        assert_eq!(settle(&mut n, false), Some(false));
+        assert_eq!(settle(&mut n, true), Some(true));
     }
 
     #[test]

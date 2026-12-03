@@ -187,6 +187,7 @@ pub fn send(shared: &Shared, url: String, model: Option<String>, said: String, s
         }
         t.busy = false;
         if let Err(e) = result {
+            crate::note::note(&format!("an answer in the chat failed: {e}"));
             t.error = Some(e);
         }
         tidy(&mut t);

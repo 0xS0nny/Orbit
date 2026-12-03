@@ -47,7 +47,9 @@ if base is None:
     for m in spec["machines"]:
         lines += ["[machine %s]" % m["name"], "ssh = %s" % m["ssh"], "model_path = -"] + ["fabric.%s = %s" % (p, ip) for p, ip in m["fabric"].items()] + [""]
     n = len(spec["machines"])
-    lines += ["[group set-%d-1]" % n, "hosts = " + ",".join(spec["hosts"]), "local_port = 18080", "layout = layout-%d" % n]
+    # Copies (vade up --replicas N) need no set and no cables: Vade's guide, "Serve many chats with replicas".
+    if not spec.get("replicas"):
+        lines += ["[group set-%d-1]" % n, "hosts = " + ",".join(spec["hosts"]), "local_port = 18080", "layout = layout-%d" % n]
     base, came = "\n".join(lines) + "\n", "a new setup in Vade's format"
 
 out, section, seen = [], None, set()

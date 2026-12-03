@@ -52,6 +52,12 @@ pub struct Status {
     pub ready: bool,
     pub model: String,
     pub endpoint: String,
+    /// Copies of the model, each its own server behind one address (`vade up --replicas N`), as
+    /// Vade's `server_sets` lists them; 0 for one server.
+    pub copies: usize,
+    /// Vade could not check every Spark: another of its operations held one ("Retry shortly").
+    /// Its `ready` is then no answer either way.
+    pub unsure: bool,
     /// Requests the engine is answering right now, by its own count.
     pub active: u32,
     /// The engine's own counters (`/metrics`): requests waiting, answers finished, tokens read
@@ -274,7 +280,14 @@ pub type Shared = Arc<Mutex<View>>;
 fn parse_status(text: &str) -> Option<Status> {
     let v: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
     let word = |k: &str| v[k].as_str().unwrap_or("").to_string();
-    Some(Status { phase: word("phase"), ready: v["ready"].as_bool().unwrap_or(false), model: word("model"), endpoint: word("endpoint"), ..Status::default() })
+    let servers = v["server_sets"].as_array().map_or(0, |a| a.len());
+    let unsure = busy(&v);
+    Some(Status { phase: word("phase"), ready: v["ready"].as_bool().unwrap_or(false), model: word("model"), endpoint: word("endpoint"), copies: if servers > 1 { servers } else { 0 }, unsure, ..Status::default() })
+}
+
+/// Whether Vade's status says one of its Sparks was busy with another of its operations.
+pub fn busy(v: &serde_json::Value) -> bool {
+    v["errors"].as_array().is_some_and(|e| e.iter().any(|x| x.as_str().is_some_and(|t| t.contains("Retry shortly"))))
 }
 
 /// The size of each known model's copy, as Vade reports it (0 where there is none).
@@ -306,7 +319,13 @@ pub struct Ctx {
 }
 
 fn refresh(shared: &Shared, c: &Ctx) {
-    let status = output(&mut on_head(&c.head, "vade status --json 2>/dev/null"), None).ok().and_then(|t| parse_status(&t));
+    let mut status = output(&mut on_head(&c.head, &status_cmd()), None).ok().and_then(|t| parse_status(&t));
+    // Vade still busy after its retry: what was known about the same model stays.
+    if let Some(s) = status.as_mut().filter(|s| s.unsure)
+        && let Some(old) = shared.lock().unwrap().status.as_ref().filter(|o| o.model == s.model)
+    {
+        s.ready = old.ready;
+    }
     let setup = output(&mut on_head(&c.head, "vade config --json 2>/dev/null"), None)
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim()).ok())
@@ -379,18 +398,37 @@ fn refresh(shared: &Shared, c: &Ctx) {
     (v.status, v.setup, v.held, v.unasked, v.bytes, v.sources, v.checking) = (status, setup, held, unasked, bytes, sources, false);
 }
 
+/// Vade's status into `$S` on the head. With copies, `vade status` reaches each Spark under that
+/// Spark's lock; when another of Vade's operations holds one at that moment (another status
+/// question, say), Vade answers not ready with "Retry shortly", and it is asked once more after
+/// two seconds, as it advises.
+///
+/// While Orbit's own start or stop runs on the head, Vade is not asked: with copies its status
+/// takes each Spark's lock, and a start that finds a Spark locked stops (Vade runs its operations
+/// one after the other). During a start the model is the one its launch plan names, loading;
+/// during a stop nothing is said (what was known stays).
+pub const ASK_STATUS: &str = r#"W=; L=; for f in ~/.orbit-app/start.pid ~/.orbit-app/stop.pid; do p=$(cat "$f" 2>/dev/null) && kill -0 "$p" 2>/dev/null && { W=$(basename "$f" .pid); L=${f%.pid}.log; }; done
+if [ "$W" = start ]; then M=$(sed -n 's/^Launch plan: \([A-Za-z0-9._-]*\).*/\1/p' "$L" 2>/dev/null | tail -1); S=; [ -n "$M" ] && S="{\"phase\":\"loading\",\"model\":\"$M\",\"ready\":false,\"endpoint\":\"\"}"
+elif [ "$W" = stop ]; then S=
+else S=$(timeout 8 vade status --json 2>/dev/null); case "$S" in *"Retry shortly"*) sleep 2; S=$(timeout 8 vade status --json 2>/dev/null);; esac; fi"#;
+
+/// Vade's status, printed on the head (see `ASK_STATUS`).
+pub fn status_cmd() -> String {
+    format!("{ASK_STATUS}; printf '%s\\n' \"$S\"")
+}
+
 /// A light look at what runs, every few seconds: a model started or stopped somewhere else
 /// (the bar, a terminal, the keeper after a power cut) shows up here too. Reads only.
 pub fn pulse(shared: &Shared, c: &Ctx) {
     // Vade's status, and after it the engine's own count of the requests it is answering.
     // (Its token counters only move when an answer ends, so they say nothing about speed.)
-    const ASK: &str = r#"S=$(timeout 8 vade status --json 2>/dev/null); printf '%s\n==count\n' "$S"
+    const ASK: &str = r#"printf '%s\n==count\n' "$S"
 E=$(printf %s "$S" | sed -n 's/.*"endpoint":"\([^"]*\)\/v1".*/\1/p')
 [ -n "$E" ] && curl -s -m 3 "$E/metrics" 2>/dev/null | grep '^vade_'
 # The engine itself says it takes requests: only then is the model really there to use.
 [ -n "$E" ] && { curl -s -m 3 "$E/v1/models" 2>/dev/null | grep -q '"status":"ready"' && echo engine=ready || echo engine=not; }
 true"#;
-    let ask = format!("{ASK}\n{JOBS}");
+    let ask = format!("{ASK_STATUS}\n{ASK}\n{JOBS}");
     static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if ASKING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
@@ -401,23 +439,35 @@ true"#;
         ASKING.store(false, std::sync::atomic::Ordering::Release);
         // The head does not answer: three times in a row, and what it said last is not kept as
         // if it were still so (a model "running" on a head that is off).
-        let Ok(said) = said else {
-            let mut v = out.lock().unwrap();
-            v.missed += 1;
-            if v.missed >= 3 && !v.checking {
-                v.status = None;
+        let said = match said {
+            Ok(said) => said,
+            Err(e) => {
+                let mut v = out.lock().unwrap();
+                v.missed += 1;
+                crate::note::note(&format!("the head did not answer what runs ({} in a row): {}", v.missed, e.lines().last().unwrap_or("").trim()));
+                if v.missed >= 3 && !v.checking && v.status.is_some() {
+                    v.status = None;
+                    crate::note::note("what runs is no longer shown: the head did not answer three times");
+                }
+                return;
             }
-            return;
         };
-        out.lock().unwrap().missed = 0;
+        {
+            let mut v = out.lock().unwrap();
+            if v.missed > 0 {
+                crate::note::note(&format!("the head answers what runs again (after {})", v.missed));
+            }
+            v.missed = 0;
+        }
         out.lock().unwrap().head_jobs = parse_jobs(&said);
         let (status, count) = said.split_once("==count").unwrap_or((said.as_str(), ""));
         let Some(mut s) = parse_status(status) else { return };
         s.active = active(count);
         (s.queued, s.total, s.prompt, s.completion) = (metric(count, "vade_requests_queued") as u32, metric(count, "vade_requests_total"), metric(count, "vade_tokens_prompt_total"), metric(count, "vade_tokens_completion_total"));
         (s.cached, s.kv_used, s.kv_capacity, s.hit_ratio) = (metric(count, "vade_tokens_cached_total"), metric(count, "vade_kv_cache_used_bytes"), metric(count, "vade_kv_cache_capacity_bytes"), metric(count, "vade_prefix_cache_hit_ratio"));
-        // "Running" only when Vade says ready and the engine itself answers as ready.
-        s.ready = s.ready && !count.contains("engine=not");
+        // "Running" only when Vade says ready and the engine itself answers as ready. Vade still
+        // busy after its retry: the engine's own answer counts.
+        s.ready = (s.ready || (s.unsure && count.contains("engine=ready"))) && !count.contains("engine=not");
         // Also while a start is followed: that is when the phase changes (starting, then running).
         let mut v = out.lock().unwrap();
         if !v.checking {
@@ -446,8 +496,10 @@ pub fn again(shared: &Shared, c: &Ctx) {
 }
 
 /// Starts reading what runs, what the head's setup names and which models are where. Reads only.
-pub fn check(c: &Ctx) -> Shared {
-    let shared: Shared = Arc::new(Mutex::new(View { checking: true, ..View::default() }));
+/// What was known (`kept`: what runs, the setup's Sparks) stays shown until the new answers are in.
+pub fn check(c: &Ctx, kept: Option<(Status, Vec<String>)>) -> Shared {
+    let (status, setup) = kept.map_or((None, vec![]), |(s, setup)| (Some(s), setup));
+    let shared: Shared = Arc::new(Mutex::new(View { checking: true, status, setup, ..View::default() }));
     let (out, c) = (shared.clone(), c.clone());
     std::thread::spawn(move || refresh(&out, &c));
     shared
@@ -1123,6 +1175,18 @@ fn store_copy_script(k: &Known, from: &Source, to: &Reach) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copies_are_read_from_vades_status() {
+        let two = r#"{"phase":"running","ready":true,"model":"inkling-2-mini","endpoint":"http://localhost:18080/v1","server_sets":[{"server":1,"machines":["a"],"local_port":18081},{"server":2,"machines":["b"],"local_port":18082}]}"#;
+        assert_eq!(parse_status(two).unwrap().copies, 2);
+        let one = r#"{"phase":"running","ready":true,"model":"inkling-2-mini","server_sets":[{"server":1,"machines":["a","b"],"local_port":18080}]}"#;
+        assert_eq!(parse_status(one).unwrap().copies, 0);
+        assert_eq!(parse_status(r#"{"phase":"stopped"}"#).unwrap().copies, 0);
+        let busy = r#"{"phase":"running","ready":false,"model":"inkling-2-mini","errors":["spark-e221: Another vade operation is using this machine. Retry shortly."]}"#;
+        assert!(parse_status(busy).unwrap().unsure && !parse_status(two).unwrap().unsure);
+        assert!(std::process::Command::new("bash").args(["-n", "-c", &status_cmd()]).status().unwrap().success());
+    }
 
     #[test]
     fn the_cable_copy_is_a_sound_script() {

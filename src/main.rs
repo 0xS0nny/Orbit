@@ -8,6 +8,8 @@
 mod bar;
 mod cables;
 mod care;
+mod net;
+mod note;
 mod chat;
 mod code;
 mod devices;
@@ -38,7 +40,7 @@ use devices::{Cables, Icon, Ring, Shape};
 use field::{Field, Rect, Zone};
 use iced::widget::{button, canvas, column, container, image, mouse_area, pick_list, row, scrollable, stack, text, text_input, Space};
 use iced::{keyboard, mouse, window, Alignment, Background, Border, ContentFit, Element, Event, Length, Rectangle, Size, Subscription, Task, Theme};
-use look::{act, bar, boxed, busy_line, dots, fx, rgb, smooth, switch, word, BODY, LEAD, MONO, RADIUS, SANS, SMALL, WORD};
+use look::{act, again, bar, boxed, busy_line, dots, fx, rgb, smooth, switch, word, BODY, LEAD, MONO, RADIUS, SANS, SMALL, WORD};
 use prep::{Prep, State, Trust};
 use scan::{Found, Kind, Scan};
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,6 +50,8 @@ use std::time::{Duration, Instant};
 /// Room under the wordmark that the letters' layout leaves for what stands below.
 const COPY_H: f32 = 90.0;
 const LINE_H: f32 = 22.0;
+/// The line Chat is typed into.
+const CHAT_INPUT: &str = "chat";
 const FRAME_GAP: f32 = 16.0;
 /// Seconds the old content takes to scramble away, and the new one to decode in.
 const OUT: f32 = 0.16;
@@ -125,6 +129,8 @@ enum Scene {
     Chat,
     /// How the app looks: this computer's own choices.
     Theme,
+    /// How this computer reaches the rack: Local, Tailscale, or either as it is.
+    Network,
     /// Tokens and energy over time, and the keeper on the head that writes them down.
     History,
     /// The fast cables between the Sparks: where each goes and whether it is set up.
@@ -137,6 +143,10 @@ enum Scene {
 
 #[derive(Debug, Clone)]
 enum Msg {
+    /// Setup › Network: how this computer reaches the rack ("auto", "local", "tailscale"), and
+    /// the choice the pointer is on (its words are shown).
+    Way(&'static str),
+    WayHover(Option<&'static str>),
     Tick,
     /// The pointer came onto something that opens a card (where it stands), or left it.
     Hover(Option<(hover::Target, Rectangle)>),
@@ -199,6 +209,8 @@ enum Msg {
     Grant,
     Model(usize),
     Count(usize),
+    /// The model as one server on the Sparks, or as a copy on each of them (Vade's replicas).
+    Copies(bool),
     Plan,
     Cables,
     Start,
@@ -237,6 +249,10 @@ enum Msg {
     OpenIn,
     PickSpark(String),
     Clip(String),
+    /// The rack's API key, copied from the row under the model that runs.
+    CopyKey,
+    /// A question "sure?" put away without doing it.
+    Disarm,
     Price(String),
     OtherWatts(String),
     Currency(&'static str),
@@ -354,6 +370,8 @@ struct Stage {
     reach: Vec<run::Reach>,
     model: usize,
     count: usize,
+    /// A copy of the model on each chosen Spark, behind one address (`vade up --replicas N`).
+    copies: bool,
     /// The last plan Vade showed: the command it was for, and the model Vade said it would start.
     planned: Option<(String, String)>,
     /// Start was clicked and Vade's plan is awaited: when it fits, Start is ready for its second click.
@@ -365,6 +383,8 @@ struct Stage {
     /// The chat: the way to the engine, what was said, what is being typed, and the stop switch.
     line: Arc<Mutex<Option<Result<chat::Line, String>>>>,
     talk: chat::Shared,
+    /// A look at the rack taken again quietly, until it is done (see `ask_rack_again`).
+    rechecking: Option<engine::Shared>,
     /// Whether the way to the engine worked at the last look, and which model it was for.
     line_was_ok: bool,
     talk_for: Option<String>,
@@ -377,6 +397,12 @@ struct Stage {
     /// How the Spark in the frame is looked after, the last look at it, and the sudo password being typed.
     /// What the switch in the frame said, asked through the head.
     net: Arc<Mutex<Option<Result<switch::Switch, String>>>>,
+    /// Setup › Network: what was seen of Local and Tailscale, and when it was last asked.
+    route: net::Shared,
+    route_at: Instant,
+    /// `--page NAME`: that Setup page was opened by itself once (for pictures).
+    page_opened: bool,
+    way_hover: Option<&'static str>,
     wires: Option<cables::Shared>,
     wired: cables::View,
     /// Vade's own cable check, asked when the Cables view opens.
@@ -448,6 +474,8 @@ struct Stage {
     remoted: remote::Remote,
     remote_open: bool,
     remote_key_shown: bool,
+    /// When the API key was copied: its button says so for a moment.
+    key_copied: Option<f32>,
     /// What the last restart / power off / allow on a device's page said, and whether it was allowed then.
     powering: Arc<Mutex<(Option<(String, String)>, Option<(String, bool)>)>>,
     powered_said: Option<String>,
@@ -539,6 +567,12 @@ struct Stage {
     hush: Arc<std::sync::atomic::AtomicBool>,
     /// Uninstall: whether the rack's devices are cleaned too, and how far it has come.
     uninstall_rack: bool,
+    /// Uninstall: the full list of what goes and what stays is open.
+    uninstall_details: bool,
+    /// Chat was opened: the cursor is put into its line as soon as it can take words.
+    chat_focus: bool,
+    /// The last "Look again" pressed, and when: it turns for a moment at least, even when the answer is at once.
+    asked: Option<(&'static str, f32)>,
     uninstall: Option<uninstall::Shared>,
     uninstalled: uninstall::Progress,
 }
@@ -598,6 +632,7 @@ impl Stage {
             reach: vec![],
             model: 1,
             count: 0,
+            copies: false,
             planned: None,
             want_start: false,
             booted: false,
@@ -605,6 +640,7 @@ impl Stage {
             looked: Arc::new(Mutex::new(None)),
             line: Arc::new(Mutex::new(None)),
             talk: chat::Shared::default(),
+            rechecking: None,
             line_was_ok: false,
             talk_for: None,
             runs_for: None,
@@ -612,6 +648,10 @@ impl Stage {
             typed: String::new(),
             store: (String::new(), String::new()),
             net: Arc::new(Mutex::new(None)),
+            route: net::Shared::default(),
+            route_at: Instant::now(),
+            page_opened: false,
+            way_hover: None,
             wires: None,
             wired: cables::View::default(),
             vade_cable: None,
@@ -728,6 +768,10 @@ impl Stage {
             relined: false,
             hush: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             uninstall_rack: true,
+            uninstall_details: false,
+            key_copied: None,
+            chat_focus: false,
+            asked: None,
             uninstall: None,
             uninstalled: uninstall::Progress::default(),
         }
@@ -766,7 +810,7 @@ impl Stage {
     /// A declared rack is on the stage: its devices stand at the top and the words under them
     /// change what the one frame shows.
     fn framed(&self) -> bool {
-        self.rack.is_some() && matches!(self.scene, Scene::Run | Scene::Engine | Scene::Prepare | Scene::Device | Scene::Chat | Scene::History | Scene::Cables | Scene::Theme | Scene::Uninstall)
+        self.rack.is_some() && matches!(self.scene, Scene::Run | Scene::Engine | Scene::Prepare | Scene::Device | Scene::Chat | Scene::History | Scene::Cables | Scene::Theme | Scene::Network | Scene::Uninstall)
     }
 
     /// Where what stands on the stage begins.
@@ -814,7 +858,7 @@ impl Stage {
                 zones.push(Zone { rect: self.stage_frame(), pad: 30.0, floor: 0.14 });
                 zones.push(Zone { rect: Rect { x: self.size.width * 0.2, y: 14.0, w: self.size.width * 0.6, h: STRIP_H }, pad: 40.0, floor: 0.25 });
             }
-            Scene::Search | Scene::Declare | Scene::Prepare | Scene::Engine | Scene::Run | Scene::Device | Scene::Chat | Scene::History | Scene::Cables | Scene::Theme | Scene::Uninstall => zones.push(Zone { rect: self.search_rect(), pad: 40.0, floor: 0.3 }),
+            Scene::Search | Scene::Declare | Scene::Prepare | Scene::Engine | Scene::Run | Scene::Device | Scene::Chat | Scene::History | Scene::Cables | Scene::Theme | Scene::Network | Scene::Uninstall => zones.push(Zone { rect: self.search_rect(), pad: 40.0, floor: 0.3 }),
             Scene::Welcome => {}
         }
         self.field.set_zones(zones);
@@ -884,6 +928,7 @@ impl Stage {
         let working = self.engine.is_some() && (self.vade.granting.is_some() || self.vade.nodes.iter().any(|n| matches!(n.state, engine::State::Working(_))) || matches!(self.vade.head_state, Some(engine::State::Working(_))));
         if !working {
             self.engine = Some(engine::check(rack));
+            self.rechecking = None;
             self.vade = engine::View::default();
             // What runs is asked again once Vade on the rack is known anew.
             if !self.ran.busy() {
@@ -897,6 +942,7 @@ impl Stage {
     /// Everything known about the rack is dropped: it was declared anew.
     fn forget(&mut self) {
         self.engine = None;
+        self.rechecking = None;
         self.vade = engine::View::default();
         self.run = None;
         self.ran = run::View::default();
@@ -937,7 +983,16 @@ impl Stage {
 
     /// The Spark counts the chosen model runs on that this rack has.
     fn counts(&self) -> Vec<usize> {
+        if self.copies && self.copyable() {
+            return (2..=self.reach.len()).collect();
+        }
         run::KNOWN[self.model].sparks.iter().copied().filter(|n| *n <= self.reach.len()).collect()
+    }
+
+    /// Whether the chosen model can run as copies: it runs on one Spark, and there are two or more.
+    /// Vade starts any number of them, on any Sparks: copies need no cable between them.
+    fn copyable(&self) -> bool {
+        run::KNOWN[self.model].sparks.contains(&1) && self.reach.len() >= 2
     }
 
     /// The Sparks a start takes: the ones picked when as many are picked as the number asks
@@ -949,7 +1004,7 @@ impl Stage {
         }
         // Two Sparks run a model over the cable between them: the first pair joined by one,
         // those that hold the weights first.
-        if self.count == 2 {
+        if self.count == 2 && !self.copies {
             if let Some((a, b)) = self.pairs().into_iter().min_by_key(|(a, b)| 2 - (self.holds(a) as u8 + self.holds(b) as u8)) {
                 return vec![a, b];
             }
@@ -981,11 +1036,17 @@ impl Stage {
     /// cable to each chosen neighbour, the Sparks in cable order), used when Vade has none.
     fn point(&self) -> Option<run::Point> {
         let k = &run::KNOWN[self.model];
-        if !run::needs_point(k) {
+        if !run::needs_point(k) && !self.copies {
             return None;
         }
         let chosen = self.runners();
         let label = |r: &run::Reach| r.device.name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>();
+        // Copies run the model of Vade's setup, on its machines: one apiece, no cables between.
+        if self.copies {
+            let machines: Vec<serde_json::Value> = chosen.iter().map(|r| serde_json::json!({ "name": label(r), "ssh": r.name, "fabric": {} })).collect();
+            let spec = serde_json::json!({ "machines": machines, "hosts": chosen.iter().map(label).collect::<Vec<_>>(), "replicas": true }).to_string();
+            return Some(run::Point::for_model(k, chosen.iter().map(|r| r.name.clone()).collect(), spec));
+        }
         // The cable order: from the first, on to an unvisited neighbour each time.
         let mut order: Vec<&run::Reach> = chosen.first().into_iter().collect();
         while order.len() < chosen.len() {
@@ -1067,6 +1128,16 @@ impl Stage {
 
     fn start_words(&self) -> Option<Vec<String>> {
         let k = &run::KNOWN[self.model];
+        // Copies: Vade's setup holds exactly the chosen Sparks (see `point`), so Vade is told how many.
+        if self.copies {
+            if self.count < 2 || self.runners().len() != self.count {
+                return None;
+            }
+            let mut words = vec!["up".to_string()];
+            words.extend(k.up.iter().map(|w| w.to_string()));
+            words.extend(["--replicas".to_string(), self.count.to_string()]);
+            return Some(words);
+        }
         // A model whose setup Orbit points itself: that setup holds exactly the chosen Sparks, so
         // Vade is told only how many (named, it would see another list and write its own setup).
         if run::needs_point(k) && self.count > 0 && self.runners().len() == self.count {
@@ -1077,6 +1148,20 @@ impl Stage {
         }
         // Picked Sparks are always named to Vade; else Vade may take the first ones of its setup.
         let named = self.picked.len() == self.count && self.count > 0;
+        // One picked Spark that is a machine of Vade's setup for this same model (copies leave such
+        // a setup): named with --hosts, a machine of the setup as it stands. With one name and a
+        // setup of several machines, --sparks starts on the setup's first machine instead.
+        let setup_model = self.ran.status.as_ref().map_or("", |s| s.model.as_str());
+        if let (true, 1, Some(r)) = (named, self.count, self.runners().first())
+            && self.ran.setup.len() > 1
+            && self.ran.setup.contains(&r.name)
+            && setup_model == k.name()
+        {
+            let mut words = vec!["up".to_string()];
+            words.extend(k.up.iter().map(|w| w.to_string()));
+            words.extend(["--hosts".to_string(), r.name.clone()]);
+            return engine::safe(&r.name).then_some(words);
+        }
         run::up_words(&run::KNOWN[self.model], self.count, &self.runners(), if named { &[] } else { &self.ran.setup }, self.ran.status.as_ref().map_or("", |s| s.model.as_str()))
     }
 
@@ -1462,6 +1547,7 @@ impl Stage {
             self.waiting_alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
             self.waiting = self.rack.as_ref().map(|r| updates::watch(r.device.clone(), self.head(), self.waiting_alive.clone()));
             // Which devices are there, every few seconds: what is off shows as off, what comes back is asked again.
+            note::note(&format!("Orbit {} watches the rack", env!("CARGO_PKG_VERSION")));
             self.present = self.rack.as_ref().map(|r| here::watch(r.device.clone(), self.head(), self.waiting_alive.clone()));
             self.waiting_for = ways;
         }
@@ -1504,6 +1590,7 @@ impl Stage {
             if self.scene != Scene::Run && self.model != i {
                 self.picked.clear();
                 self.model = i;
+                self.copies &= self.copyable();
                 self.count = self.counts().into_iter().max().unwrap_or(0);
             }
         }
@@ -1520,6 +1607,7 @@ impl Stage {
     fn chat(&mut self) {
         self.field.wordmark(false);
         self.scene = Scene::Chat;
+        self.chat_focus = true;
         self.armed = None;
         if self.can_talk() && self.line.lock().unwrap().is_none() {
             self.open_line();
@@ -1585,7 +1673,7 @@ impl Stage {
         self.stir();
     }
 
-    /// Where the gateway listens for the chosen network: the head's Tailscale address, or its home address.
+    /// Where the gateway listens for the chosen network: the head's Tailscale address, or its local address.
     fn remote_listen(&self) -> Option<String> {
         let rack = self.rack.as_ref()?;
         if rack.network == "tailscale" {
@@ -1615,7 +1703,10 @@ impl Stage {
                     self.remote = Some(remote::look(&head));
                 }
             }
-            "look" => self.remote = Some(remote::look(&head)),
+            "look" => {
+                self.asked = Some(("remote", self.field.time()));
+                self.remote = Some(remote::look(&head));
+            }
             "on" => {
                 if let (Some(r), Some(listen)) = (&self.remote, self.remote_listen()) {
                     remote::install(r, &head, listen, self.engine_at());
@@ -1632,6 +1723,10 @@ impl Stage {
             }
             "tailscale" | "local" => {
                 if let Some(rack) = &mut self.rack {
+                    // A rack from before kept one choice for both: this computer's way stays as it was.
+                    if rack.way.is_empty() {
+                        rack.way = rack.mode().to_string();
+                    }
                     rack.network = what.to_string();
                     self.note = rack::save(rack).err();
                 }
@@ -1676,18 +1771,19 @@ impl Stage {
             if !r.python {
                 body = body.push(small(format!("{head} has no python3, which the gateway needs.")));
             }
-            // The network: the gateway's address, and how this app reaches the rack from away.
+            // Where the gateway can be reached from. How this app itself reaches the rack is Setup › Network.
             body = body.push(Space::with_height(2)).push(label("FROM WHERE"));
             body = body.push(row![
-                word(if tailscale { "(•) Tailscale" } else { "( ) Tailscale" }, tailscale, 1.0, pal, Msg::Remote("tailscale")),
+                word(if tailscale { "( ) Local" } else { "(•) Local" }, !tailscale, 1.0, pal, Msg::Remote("local")),
                 text("  ").size(SMALL),
-                word(if tailscale { "( ) Home network" } else { "(•) Home network" }, !tailscale, 1.0, pal, Msg::Remote("local")),
+                word(if tailscale { "(•) Tailscale" } else { "( ) Tailscale" }, tailscale, 1.0, pal, Msg::Remote("tailscale")),
             ].align_y(Alignment::Center));
             body = body.push(small(if tailscale {
-                if ts_known { format!("From anywhere in your tailnet, even away from home. This app then reaches {head} over Tailscale when you are away, and the other devices through {head}.") } else { format!("{head} is not in your tailnet (no Tailscale address there): install Tailscale on it, or use the home network.") }
+                if ts_known { format!("Tools on any device in your tailnet can use the model, wherever they are. It answers at {head}'s Tailscale address.") } else { format!("{head} is not in your tailnet (no Tailscale address there): install Tailscale on it, or choose Local.") }
             } else {
-                "Only from your home network. Away from home, neither your tools nor this app can reach the rack.".to_string()
+                format!("Tools in the rack's local network can use the model. It answers at {head}'s local address.")
             }));
+            body = body.push(small("This is set on the rack. How this computer reaches the rack is its own choice: Setup › Network.".to_string()));
             if r.on {
                 body = body.push(Space::with_height(2)).push(label("HOW TO USE IT"));
                 let url = r.url();
@@ -1704,7 +1800,7 @@ impl Stage {
                     Some(Err(why)) => body = body.push(text(format!("From this computer: {why}.")).font(MONO).size(SMALL).color(rgb(pal.text, 1.0))),
                     None => {}
                 }
-                // The home network through the head's firewall: once, with the owner's password.
+                // The local network through the head's firewall: once, with the owner's password.
                 if !tailscale && r.firewall && !r.firewall_open {
                     let field = move |_: &Theme, status: text_input::Status| text_input::Style {
                         background: Background::Color(rgb(pal.bg, 0.72)),
@@ -1714,10 +1810,10 @@ impl Stage {
                         value: rgb(pal.text, 1.0),
                         selection: rgb(pal.ink2, 1.0),
                     };
-                    body = body.push(small(format!("{head}'s firewall does not let the home network in on port {} yet.", remote::PORT)));
-                    body = body.push(row![text_input(&format!("your password for sudo on {head}"), &self.sudo).secure(true).on_input(Msg::Sudo).on_submit(Msg::Remote("firewall")).font(MONO).size(WORD).padding([6, 10]).width(280).style(field), act("Let the home network in", true, 1.0, pal, (free && !self.sudo.is_empty()).then_some(Msg::Remote("firewall")))].spacing(10).align_y(Alignment::Center));
+                    body = body.push(small(format!("{head}'s firewall does not let the local network in on port {} yet.", remote::PORT)));
+                    body = body.push(row![text_input(&format!("your password for sudo on {head}"), &self.sudo).secure(true).on_input(Msg::Sudo).on_submit(Msg::Remote("firewall")).font(MONO).size(WORD).padding([6, 10]).width(280).style(field), act("Let the local network in", true, 1.0, pal, (free && !self.sudo.is_empty()).then_some(Msg::Remote("firewall")))].spacing(10).align_y(Alignment::Center));
                 }
-                body = body.push(row![act("Look again", false, 1.0, pal, free.then_some(Msg::Remote("look")))]);
+                body = body.push(row![again(r.looking || self.just_asked("remote"), self.field.time(), pal, free.then_some(Msg::Remote("look")))]);
             }
         }
         if let Some(line) = r.doing.as_ref().map(|d| format!("{d}…")).or(r.said.clone()) {
@@ -1739,7 +1835,26 @@ impl Stage {
         if !self.ran.running() {
             return vec![];
         }
-        self.reach.iter().filter(|r| if self.ran.setup.is_empty() { true } else { self.ran.setup.contains(&r.name) }).map(|r| r.device.address.clone()).collect()
+        self.reach.iter().filter(|r| self.in_setup(&r.device.address)).map(|r| r.device.address.clone()).collect()
+    }
+
+    /// Whether a Spark is one of those the head's Vade setup names (all of them when it names
+    /// none). The setup may name a Spark by an alias of the head's (`spark-a1b2`) or as the app
+    /// reaches it (`user@address`): both are the same Spark.
+    fn in_setup(&self, address: &str) -> bool {
+        // A start from here: the Sparks it starts are the setup, whatever Vade's saved one still
+        // says (it names the Sparks of the run before until the start has written the new one).
+        if !self.starting.is_empty() && self.ran.running_jobs().any(|j| j.kind == "start") {
+            return self.starting.contains(&address.to_string());
+        }
+        let setup = &self.ran.setup;
+        setup.is_empty()
+            || self.reach.iter().any(|r| r.device.address == address && setup.contains(&r.name))
+            || self.vade.head_names.get(address).is_some_and(|n| setup.contains(n))
+            // By the rack's own name for it (`spark-8350`), which is Vade's too: known from the start,
+            // before the look at Vade on the rack has finished.
+            || self.rack.as_ref().is_some_and(|r| r.device.iter().any(|d| d.address == address && !d.name.is_empty() && setup.contains(&d.name)))
+            || setup.iter().any(|n| n == address || n.rsplit_once('@').is_some_and(|(_, at)| at == address))
     }
 
     /// The devices whose waiting system updates the app can install (a Spark with its helper).
@@ -2036,6 +2151,9 @@ impl Stage {
         // Ten seconds apart at least: a head whose firewall counts new SSH connections must not refuse the app.
         if (soon || failed) && self.rechecked.elapsed() > Duration::from_secs(if soon { 10 } else { 20 }) {
             self.rechecked = now;
+            let names: Vec<String> = stale.iter().map(|ip| self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.address == *ip)).map_or(ip.clone(), |d| if d.name.is_empty() { ip.clone() } else { d.name.clone() })).collect();
+            let why: Vec<String> = stale.iter().filter_map(|ip| self.vade.nodes.iter().find(|n| n.device.address == *ip)).map(|n| format!("{}: {:?} / {:?}", n.device.name, n.state, n.access)).collect();
+            note::note(&format!("the rack is asked again ({}) for {}{}", if soon { "came back" } else { "did not answer" }, names.join(", "), if why.is_empty() { String::new() } else { format!(" · {}", why.join(" · ")) }));
             self.ask_rack_again();
         }
     }
@@ -2106,10 +2224,17 @@ impl Stage {
     fn ask_rack_again(&mut self) {
         let Some(rack) = &self.rack else { return };
         let shared = engine::check(rack);
-        self.vade = shared.lock().unwrap().clone();
-        self.engine = Some(shared);
-        if !self.ran.busy() {
-            self.run = None;
+        // Quietly, where the rack was known: what is shown (the model that runs, each Spark's
+        // state) stays until the new answers are in, then the new look takes over (see Tick).
+        // Before, everything was forgotten at once, and a running model seemed gone for seconds.
+        if self.engine_settled() {
+            self.rechecking = Some(shared);
+        } else {
+            self.vade = shared.lock().unwrap().clone();
+            self.engine = Some(shared);
+            if !self.ran.busy() {
+                self.run = None;
+            }
         }
         if self.wired.doing.is_none() {
             self.wires = Some(cables::look(self.sparks()));
@@ -2226,7 +2351,21 @@ impl Stage {
 
     /// Starts asking Vade what runs and which models are where.
     fn begin_run(&mut self) {
-        let Some(head) = self.vade.head.clone() else { return };
+        if !self.reach_from_vade() {
+            return;
+        }
+        self.note = None;
+        self.armed = None;
+        // What runs stays shown while it is asked anew (after a start, Vade is looked at again).
+        let kept = self.ran.status.clone().map(|s| (s, self.ran.setup.clone()));
+        self.run = self.ctx().map(|c| run::check(&c, kept.clone()));
+        self.ran = run::View { checking: true, status: kept.as_ref().map(|k| k.0.clone()), setup: kept.map(|k| k.1).unwrap_or_default(), ..run::View::default() };
+        self.count = self.counts().into_iter().max().unwrap_or(0);
+    }
+
+    /// The Sparks the head reaches, and how it names each (from the look at Vade). False without a head.
+    fn reach_from_vade(&mut self) -> bool {
+        let Some(head) = self.vade.head.clone() else { return false };
         // Each Spark as the head types it after ssh; the head itself, if a Spark, by its own address.
         self.reach = self
             .vade
@@ -2240,11 +2379,7 @@ impl Stage {
                 _ => None,
             })
             .collect();
-        self.note = None;
-        self.armed = None;
-        self.run = self.ctx().map(|c| run::check(&c));
-        self.ran = run::View { checking: true, ..run::View::default() };
-        self.count = self.counts().into_iter().max().unwrap_or(0);
+        true
     }
 
     fn declare(&mut self) {
@@ -2273,6 +2408,14 @@ impl Stage {
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Tick => {
+                // Chat opened: the cursor goes into the line to type in, once it can take words.
+                if self.chat_focus && self.scene == Scene::Chat && matches!(&*self.line.lock().unwrap(), Some(Ok(_))) {
+                    self.chat_focus = false;
+                    return text_input::focus(text_input::Id::new(CHAT_INPUT));
+                }
+                if self.chat_focus && self.scene != Scene::Chat {
+                    self.chat_focus = false;
+                }
                 self.follow_installs();
                 // The footer mark, as the bar's: a turn in 8 seconds while a model serves, in 2 while it writes.
                 match self.ran.status.as_ref().filter(|s| s.ready) {
@@ -2412,6 +2555,15 @@ impl Stage {
                             t.error = None;
                         }
                     }
+                    if self.line_was_ok && state != Some(true) {
+                        let why = match &*self.line.lock().unwrap() {
+                            Some(Err(e)) => e.clone(),
+                            _ => "opened anew".to_string(),
+                        };
+                        note::note(&format!("the way to the engine is lost: {why}"));
+                    } else if !self.line_was_ok && state == Some(true) {
+                        note::note("the way to the engine is open");
+                    }
                     self.line_was_ok = state == Some(true);
                 }
                 // A model started or stopped, here or anywhere else (Vade by hand, another computer):
@@ -2435,6 +2587,23 @@ impl Stage {
                 }
                 if self.scene == Scene::Home && self.keep.is_none() && self.run.is_some() && !self.ran.checking && std::env::args().any(|a| a == "--history") {
                     self.history();
+                }
+                if self.scene == Scene::Home && self.run.is_some() && !self.ran.checking && !self.page_opened {
+                    let args: Vec<String> = std::env::args().collect();
+                    let page = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).and_then(|p| match p.as_str() {
+                        "models" => Some(Scene::Run),
+                        "devices" => Some(Scene::Prepare),
+                        "network" => Some(Scene::Network),
+                        "cables" => Some(Scene::Cables),
+                        "theme" => Some(Scene::Theme),
+                        "vade" => Some(Scene::Engine),
+                        "uninstall" => Some(Scene::Uninstall),
+                        _ => None,
+                    });
+                    if let Some(page) = page {
+                        self.page_opened = true;
+                        return self.update(Msg::Go(page));
+                    }
                 }
                 if self.scene == Scene::Home && self.wires.is_none() && self.run.is_some() && !self.ran.checking && std::env::args().any(|a| a == "--wires") {
                     self.cables();
@@ -2519,6 +2688,23 @@ impl Stage {
                                 self.device(ip);
                             }
                         }
+                    }
+                }
+                if self.scene == Scene::Network && self.route_at.elapsed() > Duration::from_secs(5) {
+                    if let Some(rack) = &self.rack {
+                        net::look(&self.route, rack);
+                    }
+                    self.route_at = Instant::now();
+                }
+                // A quiet look at the rack is done: it takes over, and what runs is read again behind it.
+                if let Some(next) = self.rechecking.as_ref().map(|s| s.lock().unwrap().clone()) {
+                    use engine::{Access, State as Vade};
+                    let done = next.head.is_some() && !next.nodes.is_empty() && next.granting.is_none() && !matches!(next.head_state, Some(Vade::Checking)) && !next.nodes.iter().any(|n| n.state == Vade::Checking || n.access == Access::Checking);
+                    if done {
+                        self.engine = self.rechecking.take();
+                        self.vade = next;
+                        self.reach_from_vade();
+                        self.models_again();
                     }
                 }
                 if let Some(shared) = &self.engine {
@@ -2828,7 +3014,7 @@ impl Stage {
                                 self.engine();
                             }
                             Some(rack) => self.prepare(rack),
-                            None => self.rack = Some(rack::Rack { network: String::new(), head: String::new(), energy: rack::Energy::default(), head_tailscale: String::new(), remote: rack::Access::default(), device: vec![] }),
+                            None => self.rack = Some(rack::Rack { network: String::new(), way: String::new(), head: String::new(), energy: rack::Energy::default(), head_tailscale: String::new(), remote: rack::Access::default(), device: vec![] }),
                         }
                     }
                 }
@@ -2867,6 +3053,7 @@ impl Stage {
             Msg::Unhover(t) if self.hover.as_ref().is_some_and(|h| h.target == t) => return self.update(Msg::Hover(None)),
             Msg::Unhover(_) => {}
             Msg::UpdatesLook => {
+                self.asked = Some(("updates", self.field.time()));
                 updates::ask_now();
                 updates::look_devices_now();
             }
@@ -2978,13 +3165,17 @@ impl Stage {
                 Scene::Prepare | Scene::Engine => return self.update(Msg::LookAgain),
                 // A job under way is not forgotten by looking again.
                 Scene::Run if !self.ran.busy() => {
+                    self.asked = Some(("run", self.field.time()));
                     self.run = None;
                     self.planned = None;
                     self.run();
                 }
                 Scene::Run => {}
-                Scene::Cables => self.cables(),
-                Scene::Theme | Scene::Uninstall => {}
+                Scene::Cables => {
+                    self.asked = Some(("cables", self.field.time()));
+                    self.cables();
+                }
+                Scene::Theme | Scene::Network | Scene::Uninstall => {}
                 Scene::History => self.history(),
                 _ => {}
             },
@@ -3007,14 +3198,15 @@ impl Stage {
                     self.scene = Scene::Search;
                     self.note = None;
                 }
-                Scene::Run | Scene::Engine | Scene::Device | Scene::Chat | Scene::History | Scene::Cables | Scene::Theme | Scene::Uninstall if rack::load().is_some() && self.uninstall.is_none() => self.home(),
-                Scene::Device | Scene::Chat | Scene::History | Scene::Cables | Scene::Theme | Scene::Uninstall => {}
+                Scene::Run | Scene::Engine | Scene::Device | Scene::Chat | Scene::History | Scene::Cables | Scene::Theme | Scene::Network | Scene::Uninstall if rack::load().is_some() && self.uninstall.is_none() => self.home(),
+                Scene::Device | Scene::Chat | Scene::History | Scene::Cables | Scene::Theme | Scene::Network | Scene::Uninstall => {}
                 Scene::Run => {
                     self.run = None;
                     self.engine();
                 }
                 Scene::Engine => {
                     self.engine = None;
+                    self.rechecking = None;
                     if let Some(rack) = self.rack.clone() {
                         self.prepare(rack);
                     }
@@ -3086,8 +3278,12 @@ impl Stage {
                     }
                 }
             }
-            Msg::LookAgain if self.scene == Scene::Engine => self.engine(),
+            Msg::LookAgain if self.scene == Scene::Engine => {
+                self.asked = Some(("vade", self.field.time()));
+                self.engine();
+            }
             Msg::LookAgain => {
+                self.asked = Some(("devices", self.field.time()));
                 if let Some(rack) = self.rack.clone() {
                     self.prepare(rack);
                 }
@@ -3097,6 +3293,7 @@ impl Stage {
             Msg::Model(i) => {
                 self.picked.clear();
                 self.model = i.min(run::KNOWN.len() - 1);
+                self.copies &= self.copyable();
                 self.count = self.counts().into_iter().max().unwrap_or(0);
                 self.armed = None;
             }
@@ -3104,6 +3301,13 @@ impl Stage {
                 self.picked.clear();
                 self.count = n;
                 self.armed = None;
+            }
+            Msg::Copies(on) => {
+                self.picked.clear();
+                self.copies = on && self.copyable();
+                self.count = self.counts().into_iter().max().unwrap_or(0);
+                self.armed = None;
+                self.planned = None;
             }
             Msg::Plan => {
                 if let (Some(shared), Some(c), Some(words)) = (&self.run, self.ctx(), self.start_words()) {
@@ -3239,6 +3443,19 @@ impl Stage {
             }
             Msg::OpenIn => self.open_in = !self.open_in,
             Msg::Clip(text) => return iced::clipboard::write(text),
+            Msg::Disarm => self.armed = None,
+            Msg::CopyKey => {
+                let key = self.api_key();
+                if key.is_empty() {
+                    // Remote access is off: there is no key to copy yet; its panel says how.
+                    if !self.remote_open {
+                        self.remote_do("open");
+                    }
+                } else {
+                    self.key_copied = Some(self.field.time());
+                    return iced::clipboard::write(key);
+                }
+            }
             // Which Sparks run the model: picked one by one, as many as the chosen number.
             Msg::PickSpark(ip) => {
                 self.armed = None;
@@ -3252,7 +3469,7 @@ impl Stage {
                             self.picked.remove(0);
                         }
                         // Two Sparks must be joined by a cable: one that is not starts the pick anew.
-                        if self.count == 2 && self.picked.iter().any(|p| !self.joined(p, &ip)) {
+                        if self.count == 2 && !self.copies && self.picked.iter().any(|p| !self.joined(p, &ip)) {
                             self.picked.clear();
                         }
                         self.picked.push(ip);
@@ -3365,6 +3582,14 @@ impl Stage {
                 if planned {
                     self.starting = self.runners().iter().map(|r| r.device.address.clone()).collect();
                     self.go("start");
+                    // What is shown takes the new Sparks at once; Vade's own setup replaces it at the next look.
+                    if let Some(shared) = &self.run {
+                        let mut v = shared.lock().unwrap();
+                        if v.running_jobs().any(|j| j.kind == "start") {
+                            v.setup = self.starting.clone();
+                            self.ran.setup = self.starting.clone();
+                        }
+                    }
                 } else {
                     self.want_start = true;
                     return self.update(Msg::Plan);
@@ -3380,6 +3605,19 @@ impl Stage {
             }
             Msg::Go(Scene::History) => self.history(),
             Msg::Go(Scene::Cables) => self.cables(),
+            Msg::Go(Scene::Network) => {
+                self.field.wordmark(false);
+                self.scene = Scene::Network;
+                self.armed = None;
+                if let Some(rack) = &self.rack {
+                    net::look(&self.route, rack);
+                    self.route_at = Instant::now();
+                }
+                self.zones();
+                self.stir();
+            }
+            Msg::Way(mode) => self.choose_way(mode),
+            Msg::WayHover(h) => self.way_hover = h,
             Msg::Go(Scene::Theme) => {
                 self.field.wordmark(false);
                 self.scene = Scene::Theme;
@@ -3398,6 +3636,9 @@ impl Stage {
                 self.stir();
             }
             Msg::Uninstall("rack") => self.uninstall_rack = !self.uninstall_rack,
+            Msg::Uninstall("all") => self.uninstall_rack = true,
+            Msg::Uninstall("here") => self.uninstall_rack = false,
+            Msg::Uninstall("details") => self.uninstall_details = !self.uninstall_details,
             Msg::Uninstall("go") => {
                 if self.armed.as_deref() != Some("uninstall") {
                     self.armed = Some("uninstall".into());
@@ -3430,7 +3671,10 @@ impl Stage {
                         "remove" => keep::remove(keep, &head),
                         "comeback on" => keep::comeback(keep, &head, true),
                         "comeback off" => keep::comeback(keep, &head, false),
-                        _ => self.history(),
+                        _ => {
+                            self.asked = Some(("keeper", self.field.time()));
+                            self.history();
+                        }
                     }
                 }
             }
@@ -3647,12 +3891,12 @@ impl Stage {
         };
         let net = column![
             label("NETWORK"),
-            word(if self.tailscale { "( ) Local network" } else { "(•) Local network" }, !self.tailscale, 1.0, pal, Msg::Net(false)),
+            word(if self.tailscale { "( ) Local" } else { "(•) Local" }, !self.tailscale, 1.0, pal, Msg::Net(false)),
             match &self.tailscale_here {
-                Some(ip) => word(format!("{} Tailscale  ·  from anywhere, through the device that runs the rack (this computer is {ip})", if self.tailscale { "(•)" } else { "( )" }), self.tailscale, 1.0, pal, Msg::Net(true)),
-                None => text("( ) Tailscale  ·  not running on this computer").font(MONO).size(WORD).color(rgb(pal.faint, 1.0)).into(),
+                Some(ip) => word(format!("{} Tailscale  ·  also from elsewhere (this computer is {ip} in your tailnet)", if self.tailscale { "(•)" } else { "( )" }), self.tailscale, 1.0, pal, Msg::Net(true)),
+                None => text("( ) Tailscale  ·  not connected on this computer").font(MONO).size(WORD).color(rgb(pal.faint, 1.0)).into(),
             },
-            text(if self.tailscale { "The device that runs the rack must be in your tailnet. The others are reached through it." } else { "The app reaches every device by its address in this network." }).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0)),
+            text(if self.tailscale { "Local while this computer is in the rack's local network, Tailscale when it is not: then the device that runs the rack is reached over Tailscale, and the others through it. That device must be in your tailnet. Setup › Network changes this later." } else { "This computer reaches every device at its address in the local network; elsewhere it cannot reach the rack. Setup › Network changes this later." }).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0)),
         ]
         .spacing(5)
         .width(width);
@@ -3693,9 +3937,9 @@ impl Stage {
         let mut rows = column![].spacing(6);
         // Orbit itself on this computer: its version, a newer one, or why it cannot look.
         let (orbit_says, orbit_act): (String, Element<'_, Msg>) = match (&self.app_update, &self.app_why) {
-            (Some(v), _) => (format!("Orbit {} here · {v} is out", env!("CARGO_PKG_VERSION")), act("↑  Update Orbit", true, 1.0, pal, Some(Msg::UpdateApp))),
-            (None, Some(why)) => (format!("Orbit {} here · {why}", env!("CARGO_PKG_VERSION")), act("Look again", false, 1.0, pal, Some(Msg::UpdatesLook))),
-            (None, None) => (format!("Orbit {} here · up to date", env!("CARGO_PKG_VERSION")), act("Look again", false, 1.0, pal, Some(Msg::UpdatesLook))),
+            (Some(v), _) => (format!("Orbit {} · {v} is out", env!("CARGO_PKG_VERSION")), act("↑  Update Orbit", true, 1.0, pal, Some(Msg::UpdateApp))),
+            (None, Some(why)) => (format!("Orbit {} · {why}", env!("CARGO_PKG_VERSION")), again(updates::looking() || self.just_asked("updates"), self.field.time(), pal, Some(Msg::UpdatesLook))),
+            (None, None) => (format!("Orbit {} · up to date", env!("CARGO_PKG_VERSION")), again(updates::looking() || self.just_asked("updates"), self.field.time(), pal, Some(Msg::UpdatesLook))),
         };
         rows = rows.push(container(row![text(orbit_says).font(MONO).size(SMALL).color(rgb(if self.app_update.is_some() { pal.sel } else { pal.muted }, 1.0)).width(Length::Fill), orbit_act].spacing(12).align_y(Alignment::Center)).width(width).padding([4, 14]));
         // Everything that can be installed from here, at once.
@@ -3856,7 +4100,9 @@ impl Stage {
             let button_: Element<'_, Msg> = if let Some(word_) = installing {
                 text(word_).font(MONO).size(SMALL).color(rgb(pal.sel, 1.0)).into()
             } else if installable.contains(&p.device.address) && serving.contains(&p.device.address) {
-                act("In use", false, 1.0, pal, None)
+                // It waits while a model runs there; the pointer on it says so.
+                let model = self.ran.status.as_ref().map(|s| bar::title(&s.model)).filter(|m| !m.is_empty()).unwrap_or_else(|| "A model".to_string());
+                look::tip(act("↑  Update", false, 1.0, pal, None::<Msg>), format!("{model} is running on it right now.\nStop the model on Models, then update."), pal)
             } else if installable.contains(&p.device.address) {
                 look::sure("↑  Update", self.armed.as_deref() == Some(key.as_str()), pal, Some(Msg::UpdateDevice(p.device.address.clone())))
             } else if restartable.contains(&p.device.address) {
@@ -3936,9 +4182,18 @@ impl Stage {
             );
         }
         body = body.push(Space::with_height(4));
-        body = body.push(row![act("Back", false, 1.0, pal, Some(Msg::Back)), act("Look again", false, 1.0, pal, (!busy).then_some(Msg::LookAgain)), act("Go on", true, 1.0, pal, (sparks_ready && !busy).then_some(Msg::GoOn))].spacing(10));
+        body = body.push(row![act("Back", false, 1.0, pal, Some(Msg::Back)), again(self.devices_looking(), self.field.time(), pal, (!busy).then_some(Msg::LookAgain)), act("Go on", true, 1.0, pal, (sparks_ready && !busy).then_some(Msg::GoOn))].spacing(10));
         if let Some(note) = &self.note {
             body = body.push(text(note.as_str()).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0)).width(width));
+        }
+        // Taking Orbit away again: seldom wanted, so a quiet line at the foot, once the rack is set up.
+        if self.rack.is_some() {
+            let remove = button(text("Remove Orbit from the rack…").font(MONO).size(SMALL)).padding(0).on_press(Msg::Go(Scene::Uninstall)).style(move |_, status| button::Style {
+                background: None,
+                text_color: rgb(if matches!(status, button::Status::Hovered) { pal.sel } else { pal.faint }, 1.0),
+                ..button::Style::default()
+            });
+            body = body.push(Space::with_height(14)).push(remove).push(Space::with_height(10));
         }
         container(scrollable(body).height(Length::Fill)).width(Length::Fill).height(rect.h).into()
     }
@@ -4037,7 +4292,7 @@ impl Stage {
             let names: Vec<String> = self.reach.iter().filter(|r| v.unasked.contains(&r.device.address)).map(|r| r.device.name.clone()).collect();
             models = models.push(row![
                 small(format!("{} did not answer just now: what {} held before is shown.", names.join(", "), if names.len() == 1 { "it" } else { "they" })).width(Length::Fill),
-                act("Look again", false, 1.0, pal, Some(Msg::Again)),
+                again(v.checking || self.just_asked("run"), self.field.time(), pal, Some(Msg::Again)),
             ].spacing(10).align_y(Alignment::Center));
         }
         let k = &KNOWN[self.model];
@@ -4052,7 +4307,7 @@ impl Stage {
         // What runs, as the first thing read.
         let state: Element<'_, Msg> = match &v.status {
             _ if v.checking => text(format!("Asking Vade what is running{}", dots(time))).font(MONO).size(WORD).color(rgb(pal.muted, 1.0)).into(),
-            Some(s) if s.ready => column![text(format!("{} is running", bar::title(&s.model))).font(MONO).size(BODY).color(rgb(pal.ink3, 1.0)), text(if s.endpoint.is_empty() { "on the head".to_string() } else { format!("at {} on the head", s.endpoint) }).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0))].spacing(2).into(),
+            Some(s) if s.ready => column![text(format!("{} is running{}", bar::title(&s.model), if s.copies > 1 { format!(" as {} copies", s.copies) } else { String::new() })).font(MONO).size(BODY).color(rgb(pal.ink3, 1.0)), text(if s.endpoint.is_empty() { "on the head".to_string() } else { format!("at {} on the head", s.endpoint) }).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0))].spacing(2).into(),
             Some(s) if v.running() => text(format!("{} is {}{}", bar::title(&s.model), s.phase, dots(time))).font(MONO).size(BODY).color(rgb(pal.text, 1.0)).into(),
             Some(_) => text("Nothing is running.").font(MONO).size(WORD).color(rgb(pal.muted, 1.0)).into(),
             None => text(v.error.clone().unwrap_or_default()).font(MONO).size(WORD).color(rgb(pal.text, 1.0)).into(),
@@ -4077,11 +4332,29 @@ impl Stage {
             }
             counts = counts.push(text(if self.count == 1 { "Spark" } else { "Sparks" }).font(MONO).size(WORD).color(rgb(pal.muted, 1.0)));
             right = right.push(Space::with_height(4)).push(counts);
+            // As one server on them, or as a copy on each (Vade's replicas).
+            if self.copyable() {
+                let mut ways = row![text("as").font(MONO).size(WORD).color(rgb(pal.muted, 1.0)), Space::with_width(10)].align_y(Alignment::Center);
+                for (word, copies) in [("one", false), ("copies", true)] {
+                    let on = copies == self.copies;
+                    ways = ways.push(button(text(word).font(MONO).size(WORD)).padding([4, 11]).on_press(Msg::Copies(copies)).style(move |_, status| button::Style {
+                        background: Some(Background::Color(rgb(pal.ink1, if on { 0.9 } else { 0.0 }))),
+                        text_color: rgb(if on { pal.sel } else if matches!(status, button::Status::Hovered) { pal.ink3 } else { pal.muted }, 1.0),
+                        border: Border { color: rgb(pal.ink2, if on { 0.8 } else { 0.35 }), width: 1.0, radius: RADIUS.into() },
+                        ..button::Style::default()
+                    }));
+                    ways = ways.push(Space::with_width(6));
+                }
+                right = right.push(ways);
+                if self.copies {
+                    right = right.push(small(format!("Each Spark runs its own copy of {}, all at one address. One chat runs at one Spark's speed; more chats run at once.", k.title)));
+                }
+            }
             // Which ones, when not all of them: click the Sparks that should run it.
             if self.count < total {
                 let mut which = row![].spacing(6).align_y(Alignment::Center);
                 // With one of two picked, only the Sparks cabled to it can join it.
-                let lone = (self.count == 2 && self.picked.len() == 1).then(|| self.picked[0].clone());
+                let lone = (self.count == 2 && !self.copies && self.picked.len() == 1).then(|| self.picked[0].clone());
                 for r in &self.reach {
                     // While picking, the pick is shown; else the Sparks it would run on.
                     let on = if self.picked.is_empty() { chosen.iter().any(|c| c.device.address == r.device.address) } else { self.picked.contains(&r.device.address) };
@@ -4094,7 +4367,7 @@ impl Stage {
                     }));
                 }
                 right = right.push(which.wrap());
-                let pairs: Vec<String> = if self.count == 2 && !self.wired.links.is_empty() { self.pairs().iter().map(|(a, b)| format!("{} + {}", a.device.name, b.device.name)).collect() } else { vec![] };
+                let pairs: Vec<String> = if self.count == 2 && !self.copies && !self.wired.links.is_empty() { self.pairs().iter().map(|(a, b)| format!("{} + {}", a.device.name, b.device.name)).collect() } else { vec![] };
                 right = right.push(small(if self.count == 2 && !pairs.is_empty() {
                     let now = chosen.iter().map(|c| c.device.name.clone()).collect::<Vec<_>>().join(" + ");
                     format!("Two Sparks run it over the cable between them, so only neighbours on the ring can pair: {}. {}", pairs.join(" · "), match self.picked.len() {
@@ -4119,6 +4392,9 @@ impl Stage {
         right = right.push(Space::with_height(8));
         if this_runs {
             right = right.push(row![act("Chat with it", true, 1.0, pal, Some(Msg::Go(Scene::Chat))), look::sure("Stop", armed("stop"), pal, (!busy).then_some(Msg::Stop))].spacing(10));
+            if self.copyable() && v.setup.len() < total {
+                right = right.push(small("To run it on more Sparks as copies, stop it, then choose “as copies” and start it again.".into()));
+            }
         } else if v.running() {
             right = right.push(small("Another model is running. Stop it before starting this one.".into()));
             right = right.push(look::sure("Stop the running model", armed("stop"), pal, (!busy).then_some(Msg::Stop)));
@@ -4499,19 +4775,18 @@ impl Stage {
         if d.kind != "spark" {
             return None;
         }
-        let name = self.reach.iter().find(|r| r.device.address == d.address).map(|r| r.name.clone());
         // A start from this app: its Sparks load the model from the click on, before Vade says so.
         let running = |kind: &str| self.ran.running_jobs().any(|j| j.kind == kind);
         if running("start") && (self.starting.is_empty() || self.starting.contains(&d.address)) {
             return Some("loading the model…".into());
         }
-        if running("stop") && self.ran.status.as_ref().is_some_and(|s| !s.model.is_empty()) && (self.ran.setup.is_empty() || name.as_ref().is_some_and(|n| self.ran.setup.contains(n))) {
+        if running("stop") && self.ran.status.as_ref().is_some_and(|s| !s.model.is_empty()) && self.in_setup(&d.address) {
             return Some("stopping…".into());
         }
         // A model that Vade is starting: the Sparks of its setup are loading it.
         if let Some(s) = self.ran.status.as_ref().filter(|s| !s.ready && !s.model.is_empty() && !matches!(s.phase.as_str(), "" | "stopped")) {
             let _ = s;
-            if self.ran.setup.is_empty() || name.as_ref().is_some_and(|n| self.ran.setup.contains(n)) {
+            if self.in_setup(&d.address) {
                 return Some("loading the model…".into());
             }
         }
@@ -4551,7 +4826,7 @@ impl Stage {
                 // The head is off or locked: it cannot reach anything, and that is not this Spark's fault.
                 (_, Access::No(_)) if self.locked_door.is_some() || self.unlocked.is_some() || self.head().is_some_and(|h| self.not_answering(&h)) => ("waits for the head".to_string(), false),
                 (_, Access::No(_)) => ("the head cannot reach it".to_string(), false),
-                _ if serving && self.reach.iter().take(self.ran.setup.len().max(1)).any(|r| r.device.address == d.address) => ("serving".to_string(), true),
+                _ if serving && self.in_setup(&d.address) => ("serving".to_string(), true),
                 _ if head => ("runs the rack".to_string(), true),
                 _ => ("ready".to_string(), true),
             },
@@ -4665,9 +4940,13 @@ impl Stage {
         let status = self.ran.status.clone();
         let on = status.as_ref().is_some_and(|s| !s.model.is_empty() && s.phase != "stopped");
         let named = |d: &rack::Device| if d.name.is_empty() { d.address.clone() } else { d.name.clone() };
-        let mut f = bar::Facts { locked: self.locked_door.as_ref().and_then(|_| self.head()).map(|h| if h.name.is_empty() { h.address } else { h.name }), away: self.head().filter(|h| self.not_answering(h)).map(|h| if h.name.is_empty() { h.address } else { h.name }), known: self.run.is_some() && status.is_some(), writing: if self.talked.busy { self.talked.per_second } else { 0.0 }, answering: status.as_ref().map_or(0, |s| s.active), ..bar::Facts::default() };
+        let mut f = bar::Facts { locked: self.locked_door.as_ref().and_then(|_| self.head()).map(|h| if h.name.is_empty() { h.address } else { h.name }), away: self.head().filter(|h| self.not_answering(h)).map(|h| if h.name.is_empty() { h.address } else { h.name }), known: status.is_some(), writing: if self.talked.busy { self.talked.per_second } else { 0.0 }, answering: status.as_ref().map_or(0, |s| s.active), ..bar::Facts::default() };
         if let Some(s) = status {
             (f.model, f.ready, f.phase) = (s.model, s.ready, s.phase);
+            // The app's own stop, before Vade says so itself.
+            if self.ran.running_jobs().any(|j| j.kind == "stop") {
+                f.phase = "stopping".to_string();
+            }
         }
         for d in &rack.device {
             if d.kind != "spark" {
@@ -4676,16 +4955,51 @@ impl Stage {
                 continue;
             }
             let reading = self.lived.get(&d.address).cloned();
-            // Vade's setup names the Sparks a model runs on, by the head's names for them.
-            let known = self.reach.iter().find(|r| r.device.address == d.address).map(|r| r.name.clone());
-            let serves = on && (self.ran.setup.is_empty() || known.is_some_and(|n| self.ran.setup.contains(&n)));
-            let away = reading.is_none() || self.not_answering(d) || self.out_of_reach(d);
-            f.sparks.push(bar::Spark { name: named(d), address: d.address.clone(), power: !away && (self.helpers.contains(&d.address) || self.cared.installed() && self.device == d.address), state: if away { "away" } else if serves { "serving" } else { "idle" }, reading: if away { None } else { reading } });
+            // Vade's setup names the Sparks a model runs on (see `in_setup`).
+            let serves = on && self.in_setup(&d.address);
+            // Away when it does not answer; a reading that is late (the app waits a moment after a
+            // refusal, a busy Spark) does not make a Spark that answers look switched off.
+            let away = self.not_answering(d) || self.out_of_reach(d) || (reading.is_none() && !d.this && self.there.get(&d.address) != Some(&true));
+            // Serving once the model is ready; before that it loads, or stops.
+            let state = match () {
+                _ if away => "away",
+                _ if serves && f.phase.contains("stop") => "stopping",
+                _ if serves && f.ready => "serving",
+                _ if serves => "loading",
+                _ => "idle",
+            };
+            f.sparks.push(bar::Spark { name: named(d), address: d.address.clone(), power: !away && (self.helpers.contains(&d.address) || self.cared.installed() && self.device == d.address), state, reading: if away { None } else { reading } });
         }
         f
     }
 
     /// Something is being asked or done somewhere: the line under the words moves.
+    /// The key other computers use the rack's model with (remote access); empty while it is off.
+    fn api_key(&self) -> String {
+        if self.remote.is_some() {
+            if self.remoted.on { self.remoted.key.clone() } else { String::new() }
+        } else {
+            self.rack.as_ref().map(|r| r.remote.key.clone()).unwrap_or_default()
+        }
+    }
+
+    /// A "Look again" was pressed just now: it turns for a moment at least.
+    fn just_asked(&self, key: &str) -> bool {
+        self.asked.is_some_and(|(k, at)| k == key && self.field.time() - at < 0.9)
+    }
+
+    /// Vade on the rack is being looked at anew.
+    fn vade_looking(&self) -> bool {
+        use engine::{Access, State as Vade};
+        let v = &self.vade;
+        self.just_asked("vade") || self.rechecking.is_some() || (self.engine.is_some() && (matches!(v.head_state, Some(Vade::Checking)) || v.nodes.iter().any(|n| n.state == Vade::Checking || n.access == Access::Checking)))
+    }
+
+    /// The devices are being looked at anew (what they said before stays on the page meanwhile).
+    fn devices_looking(&self) -> bool {
+        self.just_asked("devices") || self.prep.as_ref().is_some_and(|s| s.lock().unwrap().iter().any(|p| p.state == State::Checking))
+    }
+
     fn busy(&self) -> bool {
         use engine::{Access, State as Vade};
         let working = |s: &Vade| matches!(s, Vade::Checking | Vade::Working(_));
@@ -4702,7 +5016,7 @@ impl Stage {
     /// The views that are about setting the rack up and keeping it: one word in the line, a second
     /// line of their own inside the frame.
     fn setting_up(&self) -> bool {
-        matches!(self.scene, Scene::Prepare | Scene::Engine | Scene::Cables | Scene::Theme | Scene::Uninstall)
+        matches!(self.scene, Scene::Prepare | Scene::Engine | Scene::Cables | Scene::Theme | Scene::Network | Scene::Uninstall)
     }
 
     /// The line of words; the one whose content the frame shows is lit.
@@ -4788,6 +5102,148 @@ impl Stage {
         container(scrollable(container(body).width(Length::Fill).align_x(Alignment::Center)).height(rect.h)).width(Length::Fill).into()
     }
 
+    /// This computer's way to the rack changes: kept here only, the rack read again over the new way.
+    fn choose_way(&mut self, mode: &'static str) {
+        let Some(rack) = &mut self.rack else { return };
+        if rack.mode() == mode {
+            return;
+        }
+        rack.way = mode.to_string();
+        self.note = rack::save(rack).err();
+        note::note(&format!("this computer's way to the rack is now: {mode}"));
+        // The connections open now go the old way: they are closed, the next ones go the new one.
+        rack::forget_cached();
+        prep::close_all();
+        self.rechecked = Instant::now();
+        self.ask_rack_again();
+        if let Some(rack) = &self.rack {
+            self.route = net::Shared::default();
+            net::look(&self.route, rack);
+            self.route_at = Instant::now();
+        }
+    }
+
+    /// Setup › Network, on one page: how this computer reaches the rack now; the choice in one
+    /// line (what each does is said under it, for the one the pointer is on, else the chosen one);
+    /// then Local and Tailscale side by side, each with this computer first.
+    fn network_view(&self) -> Element<'_, Msg> {
+        let pal = self.field.palette().content();
+        let rect = self.search_rect();
+        // The frame's width, not the narrower one of a search: two columns stand side by side.
+        let width = (self.size.width - 120.0).clamp(rect.w.min(520.0), 820.0);
+        let label = |t: &'static str| text(t).font(MONO).size(SMALL).color(rgb(pal.ink3, 1.0));
+        let small = |t: String| text(t).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0));
+        let mono = |t: String, c: [u8; 3]| text(t).font(MONO).size(WORD).color(rgb(c, 1.0));
+        let Some(rack) = &self.rack else { return Space::new(0, 0).into() };
+        let l = self.route.lock().unwrap().clone();
+        let head = self.head().map(|h| if h.name.is_empty() { h.address } else { h.name }).unwrap_or_default();
+        let mode = rack.mode();
+        let asked = l.now.is_some();
+        let ms = |m: Option<f32>| m.map_or("no answer".to_string(), |m| format!("{m:.1} ms"));
+
+        // Right now, in one line.
+        let by = l.card.as_ref().map(|c| if c.wifi { " by Wi-Fi" } else { " by cable" }).unwrap_or("");
+        let now = match &l.now {
+            None => "asking…".to_string(),
+            Some(rack::Way::Direct) if rack.device.iter().any(|d| d.this && d.address == rack.head) => format!("This computer is {head}: it reaches the other devices over Local."),
+            Some(rack::Way::Direct) => format!("This computer reaches the rack over Local{by}."),
+            Some(_) => format!("This computer reaches {head} over Tailscale, the other devices through {head}."),
+        };
+
+        // The choice, in one line; what each does under it.
+        let tail_ok = l.tail.running && l.tail.head_found && l.tail.head_online;
+        let local_ok = l.in_local == Some(true) || l.devices.iter().any(|d| d.address == rack.head && d.ms.is_some());
+        let tail_why = if !l.tail.installed {
+            "Tailscale is not installed on this computer".to_string()
+        } else if !l.tail.running {
+            "Tailscale is not connected on this computer".to_string()
+        } else if rack.head_tailscale.is_empty() || !l.tail.head_found {
+            format!("{head} is not in this computer's tailnet")
+        } else {
+            format!("{head} is offline in the tailnet")
+        };
+        let says = |key: &str| -> String {
+            let (what, ok, why) = match key {
+                "auto" => ("Local while this computer is in the rack's local network, Tailscale when it is not.".to_string(), tail_ok, tail_why.clone()),
+                "local" => ("Only in the rack's local network: elsewhere this app cannot reach the rack.".to_string(), local_ok, "this computer is not in the rack's local network".to_string()),
+                _ => (format!("Always Tailscale, also in the local network: {head} directly, the other devices through it."), tail_ok, tail_why.clone()),
+            };
+            if asked && !ok && mode != key { format!("{what} Not now: {why}.") } else { what }
+        };
+        let pick = |key: &'static str, name: &'static str, ok: bool| -> Element<'_, Msg> {
+            let on = mode == key;
+            let shown = format!("{} {name}", if on { "(•)" } else { "( )" });
+            let inner: Element<'_, Msg> = if on || (ok && asked) { word(shown, on, 1.0, pal, Msg::Way(key)) } else { text(shown).font(MONO).size(WORD).color(rgb(pal.faint, 1.0)).into() };
+            mouse_area(inner).on_enter(Msg::WayHover(Some(key))).on_exit(Msg::WayHover(None)).into()
+        };
+        let choice = row![pick("auto", "Automatic", tail_ok), pick("local", "Local", local_ok), pick("tailscale", "Tailscale", tail_ok)].spacing(28).align_y(Alignment::Center);
+        let explained = says(self.way_hover.unwrap_or(match mode { "auto" => "auto", "local" => "local", _ => "tailscale" }));
+
+        // Local: this computer, then each device.
+        let card = match &l.card {
+            Some(c) => {
+                let what = if c.wifi { if c.ssid.is_empty() { "Wi-Fi".to_string() } else { format!("Wi-Fi \u{201c}{}\u{201d}", c.ssid) } } else { "cable".to_string() };
+                column![mono("This computer".to_string(), pal.text), mono(what, pal.muted), mono([c.address.clone(), c.speed.clone()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · "), pal.muted)].spacing(2)
+            }
+            None => column![mono(if asked { "This computer is not in the rack's local network now.".to_string() } else { "asking…".to_string() }, pal.text)],
+        };
+        let mut devices = column![].spacing(6);
+        for d in &l.devices {
+            devices = devices.push(row![
+                text(d.name.clone()).font(MONO).size(SMALL).color(rgb(pal.text, 1.0)).width(Length::Fill),
+                text(d.address.clone()).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0)).width(120),
+                text(ms(d.ms)).font(MONO).size(SMALL).color(rgb(if d.ms.is_some() { pal.ink3 } else { pal.faint }, 1.0)).width(72),
+            ].spacing(8));
+        }
+        let local = column![label("LOCAL"), card, Space::with_height(6), devices].spacing(10).width(Length::FillPortion(6));
+
+        // Tailscale: this computer, then the head.
+        let mut tail = column![label("TAILSCALE")].spacing(10).width(Length::FillPortion(5));
+        if !l.tail.installed || !l.tail.running {
+            tail = tail.push(mono(if !asked { "asking…".to_string() } else if !l.tail.installed { "Not installed on this computer.".to_string() } else { "Installed, not connected on this computer.".to_string() }, pal.text));
+        } else {
+            let mut me = column![mono("This computer".to_string(), pal.text)].spacing(2);
+            for x in [&l.tail.name, &l.tail.address].into_iter().filter(|x| !x.is_empty()) {
+                me = me.push(mono(x.clone(), pal.muted));
+            }
+            tail = tail.push(me);
+            let (state, colour) = if rack.head_tailscale.is_empty() {
+                ("its Tailscale address is not known".to_string(), pal.faint)
+            } else if !l.tail.head_found {
+                ("not in this computer's tailnet".to_string(), pal.faint)
+            } else if !l.tail.head_online {
+                ("offline".to_string(), pal.faint)
+            } else {
+                let path = if l.tail.head_path.starts_with("direct") { "direct" } else if l.tail.head_path.is_empty() { "" } else { "through a relay" };
+                ([Some("online"), (!path.is_empty()).then_some(path)].into_iter().flatten().map(str::to_string).chain([ms(l.tail.head_ms)]).collect::<Vec<_>>().join(" · "), pal.ink3)
+            };
+            let mut it = column![mono(head.clone(), pal.text)].spacing(2);
+            for x in [&l.tail.head_name, &rack.head_tailscale].into_iter().filter(|x| !x.is_empty()) {
+                it = it.push(mono(x.clone(), pal.muted));
+            }
+            tail = tail.push(Space::with_height(6)).push(it.push(mono(state, colour)));
+            tail = tail.push(small(format!("Only {head} is reached over Tailscale; it reaches the other devices itself. Direct is about as fast as Local; a relay is slower.")));
+        }
+
+        let mut body = column![
+            column![label("RIGHT NOW"), mono(now, pal.text)].spacing(10),
+            column![
+                label("HOW THIS COMPUTER REACHES THE RACK"),
+                choice,
+                column![small(explained), small(format!("Kept on this computer only: nothing changes on {head} or the other devices."))].spacing(6),
+            ]
+            .spacing(12),
+            row![local, tail].spacing(48),
+        ]
+        .spacing(30)
+        .padding(iced::Padding { top: 8.0, ..iced::Padding::ZERO })
+        .width(width);
+        if let Some(n) = &self.note {
+            body = body.push(small(n.clone()));
+        }
+        container(scrollable(container(body).width(Length::Fill).align_x(Alignment::Center)).height(rect.h)).width(Length::Fill).into()
+    }
+
     /// What keeps Uninstall from starting now: a job of the app's that is under way.
     fn uninstall_blocker(&self) -> Option<String> {
         if let Some(j) = self.ran.running_jobs().next() {
@@ -4816,11 +5272,11 @@ impl Stage {
         }
     }
 
-    /// Setup → Uninstall: what goes where, what stays, and the two clicks that do it.
+    /// Setup → Devices → Remove Orbit: what goes where, what stays, and the two clicks that do it.
     fn uninstall_view(&self) -> Element<'_, Msg> {
         let pal = self.field.palette().content();
         let rect = self.search_rect();
-        let width = rect.w.min(820.0);
+        let width = (self.size.width - 120.0).clamp(rect.w.min(520.0), 760.0);
         let label = |t: String| text(t).font(MONO).size(SMALL).color(rgb(pal.ink3, 1.0));
         let small = |t: String| text(t).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0)).width(Length::Fill);
         let quiet = |label: &'static str, msg: Msg| button(text(label).font(MONO).size(SMALL)).padding([0, 4]).on_press(msg).style(move |_, status| button::Style { background: None, text_color: rgb(if matches!(status, button::Status::Hovered) { pal.sel } else { pal.ink3 }, 1.0), ..button::Style::default() });
@@ -4831,10 +5287,9 @@ impl Stage {
             scrollable::Style { container: container::Style::default(), vertical_rail: rail, horizontal_rail: rail, gap: None }
         };
         let bar = || scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4).margin(2));
-        let line = |who: String, what: String| row![text(who).font(MONO).size(WORD).color(rgb(pal.text, 1.0)).width(170), text(what).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0)).width(Length::Fill)].spacing(12);
         let mut body = column![
-            label("UNINSTALL".into()),
-            text("Removes Orbit and leaves nothing of its own behind: first on the rack's devices, while the app's key still opens them, then on this computer. Then the window closes.").font(SANS).size(BODY).color(rgb(pal.text, 1.0)).width(Length::Fill),
+            label("REMOVE ORBIT".into()),
+            text("Takes away everything Orbit added, then closes the window. Vade, your models and the cabling stay.").font(SANS).size(BODY).color(rgb(pal.text, 1.0)).width(Length::Fill),
         ]
         .spacing(8)
         .width(width);
@@ -4865,85 +5320,97 @@ impl Stage {
             }
             return container(scrollable(container(body).width(Length::Fill).align_x(Alignment::Center)).direction(bar()).style(thin).height(rect.h)).width(Length::Fill).into();
         }
-        // On the rack: each device and what goes from it, the head last.
-        if let Some(r) = self.rack.as_ref() {
-            body = body.push(Space::with_height(6)).push(label("ON THE RACK".into()));
-            body = body.push(switch("From the rack's devices too", self.uninstall_rack, pal, Some(Msg::Uninstall("rack"))));
-            if self.uninstall_rack {
-                let mut devices: Vec<&rack::Device> = r.device.iter().collect();
-                devices.sort_by_key(|d| if d.address == r.head { 2 } else if d.kind == "switch" { 1 } else { 0 });
-                // Devices that lose the same things share one row (in the order they are done).
-                let mut groups: Vec<(Vec<String>, String)> = vec![];
-                for d in devices {
-                    let head = d.address == r.head;
-                    let who = format!("{}{}", if d.name.is_empty() { &d.address } else { &d.name }, if head { " · head" } else { "" });
-                    let what = uninstall::parts(d, head);
-                    match groups.last_mut() {
-                        Some((names, w)) if *w == what && !head => names.push(who),
-                        _ => groups.push((vec![who], what)),
-                    }
+        // Before: from where, what goes (in short, the rest on request), the password, the button.
+        let details = self.uninstall_details;
+        if self.rack.is_some() {
+            let pick = |on: bool, name: &'static str, msg: Msg| word(format!("{} {name}", if on { "(•)" } else { "( )" }), on, 1.0, pal, msg);
+            body = body.push(column![
+                label("FROM WHERE".into()),
+                row![pick(self.uninstall_rack, "The rack and this computer", Msg::Uninstall("all")), pick(!self.uninstall_rack, "Only this computer", Msg::Uninstall("here"))].spacing(28),
+                small(if self.uninstall_rack { "The rack's devices first, while the app's key still opens them, then this computer.".into() } else { "The rack's devices keep Orbit's parts and the app's key; only this computer is cleaned.".into() }),
+            ].spacing(10));
+        }
+        // What goes: one line a device (devices that lose the same share one), this computer last.
+        let mut rows: Vec<(String, String, String)> = vec![];
+        if let Some(r) = rack {
+            let mut devices: Vec<&rack::Device> = r.device.iter().filter(|d| !d.this).collect();
+            devices.sort_by_key(|d| if d.address == r.head { 2 } else if d.kind == "switch" { 1 } else { 0 });
+            for d in devices {
+                let head = d.address == r.head;
+                let who = format!("{}{}", if d.name.is_empty() { &d.address } else { &d.name }, if head { " · head" } else { "" });
+                let (short, full) = (uninstall::brief(d, head), uninstall::parts(d, head));
+                match rows.last_mut() {
+                    Some((names, s, f)) if *s == short && *f == full && !head => names.push_str(&format!("\n{who}")),
+                    _ => rows.push((who, short, full)),
                 }
-                for (names, what) in groups {
-                    let one: Element<'_, Msg> = if names.len() == 1 {
-                        line(names[0].clone(), what).into()
-                    } else {
-                        column![text(names.join(" · ")).font(MONO).size(WORD).color(rgb(pal.text, 1.0)), row![Space::with_width(182), text(what).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0)).width(Length::Fill)]].spacing(2).into()
-                    };
-                    body = body.push(one);
-                }
-                body = body.push(small("Root-owned parts need your sudo password there, as installing the helper did: used once, not kept, tried on every device. If you leave it empty, or a device is off or refuses, they are listed afterwards with the commands to finish by hand; the others go on.".into()));
-                let field = move |_: &Theme, status: text_input::Status| text_input::Style {
-                    background: Background::Color(rgb(pal.bg, 0.72)),
-                    border: Border { color: rgb(if matches!(status, text_input::Status::Focused) { pal.ink3 } else { pal.ink1 }, 1.0), width: 1.0, radius: RADIUS.into() },
-                    icon: rgb(pal.muted, 1.0),
-                    placeholder: rgb(pal.faint, 1.0),
-                    value: rgb(pal.text, 1.0),
-                    selection: rgb(pal.ink2, 1.0),
-                };
-                body = body.push(text_input("sudo password (optional)", &self.sudo).secure(true).on_input(Msg::Sudo).font(MONO).size(WORD).padding([7, 10]).width(320).style(field));
+            }
+        }
+        let here_full = if bar::private() { format!("only this second profile's files ({}); the program and the desktop's parts stay", rack::folder().display()) } else { uninstall::HERE_GOES.join(" · ") };
+        rows.push(("this computer".into(), if bar::private() { "this profile's files".into() } else { uninstall::HERE_BRIEF.into() }, here_full));
+        let mut goes = column![row![label("WHAT GOES".into()), Space::with_width(Length::Fill), quiet(if details { "details ▴" } else { "details ▾" }, Msg::Uninstall("details"))].align_y(Alignment::Center)].spacing(8);
+        let mut table = column![].spacing(if details { 12 } else { 6 });
+        for (who, short, full) in rows {
+            let names = text(who).font(MONO).size(SMALL).color(rgb(pal.text, 1.0)).width(Length::FillPortion(2));
+            table = table.push(if details {
+                Element::from(column![names, text(full).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0)).width(Length::Fill)].spacing(3))
             } else {
-                body = body.push(small("Off: the devices keep Orbit's parts and the app's key line; only this computer is cleaned.".into()));
+                Element::from(row![names, text(short).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0)).width(Length::FillPortion(3))].spacing(16))
+            });
+        }
+        goes = goes.push(container(table).padding([12, 14]).width(Length::Fill).style(move |_| boxed(pal, false)));
+        // What stays.
+        let mut stays = column![label("STAYS".into())].spacing(8);
+        if details {
+            let mut list: Vec<String> = uninstall::STAYS.iter().map(|s| s.to_string()).collect();
+            if rack.is_some() {
+                list.push("Linger on the head (your services there run without a login): switched off only where Orbit wrote down that it switched it on, and no other service of yours needs it.".into());
             }
-        }
-        // What stands in the way, or what to know before the second click.
-        let blocker = self.uninstall_blocker();
-        body = body.push(Space::with_height(8));
-        if let Some(b) = &blocker {
-            body = body.push(text(format!("Not now: {b}. Uninstall waits until it has finished; Orbit stops nothing for it.")).font(SANS).size(SMALL).color(rgb(pal.sel, 1.0)).width(Length::Fill));
-        } else if self.ran.status.as_ref().is_some_and(|s| s.ready) {
-            body = body.push(text("A model is being served. Orbit stops nothing: it keeps running under Vade (stop it first under Models if you want it gone). What Orbit added for it ends: remote access and the live count.").font(SANS).size(SMALL).color(rgb(pal.text, 1.0)).width(Length::Fill));
-        }
-        let armed = self.armed.as_deref() == Some("uninstall");
-        body = body.push(look::sure(if rack.is_some() { "Uninstall Orbit from the rack and this computer" } else { "Uninstall Orbit from this computer" }, armed, pal, blocker.is_none().then_some(Msg::Uninstall("go"))));
-        if armed {
-            body = body.push(text("Click again: this cannot be undone. The window closes at the end; a desktop notice says when everything is gone.").font(SANS).size(SMALL).color(rgb(pal.text, 1.0)).width(Length::Fill));
-        }
-        // What goes from this computer and what stays, side by side, under the button (so that the
-        // button is in view on a usual window).
-        let mut here = column![label("ON THIS COMPUTER".into())].spacing(6).width(Length::FillPortion(2));
-        if bar::private() {
-            here = here.push(small(format!("·  only this second profile's files ({}); the program and the desktop's parts stay", rack::folder().display())));
+            for s in list {
+                stays = stays.push(small(format!("·  {s}")));
+            }
         } else {
-            for g in uninstall::HERE_GOES {
-                here = here.push(small(format!("·  {g}")));
-            }
-        }
-        let mut stays = column![label("STAYS".into())].spacing(6).width(Length::FillPortion(3));
-        for s in uninstall::STAYS {
-            stays = stays.push(small(format!("·  {s}")));
-        }
-        if rack.is_some() {
-            stays = stays.push(small("·  Linger on the head (your services there run without a login): switched off only where Orbit wrote down that it switched it on, and no other service of yours needs it.".into()));
+            stays = stays.push(text(uninstall::STAYS_BRIEF).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0)));
         }
         let others: Vec<String> = self.orbits.keys().filter_map(|ip| self.rack.as_ref()?.device.iter().find(|d| &d.address == ip)).map(|d| if d.name.is_empty() { d.address.clone() } else { d.name.clone() }).collect();
         if !others.is_empty() {
-            stays = stays.push(small(format!("·  Orbit as installed on {}: uninstall it there (orbit uninstall --here), as it is that computer's own.", others.join(", "))));
+            stays = stays.push(small(format!("Orbit on {} is that computer's own: uninstall it there.", others.join(", "))));
         }
-        body = body.push(Space::with_height(10)).push(row![here, stays].spacing(24));
-        body = body.push(small("The same from a terminal: orbit uninstall   (orbit uninstall --here: this computer only).".into()));
+        body = body.push(column![goes, stays].spacing(18));
+        // The password, for what root owns on the devices.
+        if rack.is_some() {
+            let field = move |_: &Theme, status: text_input::Status| text_input::Style {
+                background: Background::Color(rgb(pal.bg, 0.72)),
+                border: Border { color: rgb(if matches!(status, text_input::Status::Focused) { pal.ink3 } else { pal.ink1 }, 1.0), width: 1.0, radius: RADIUS.into() },
+                icon: rgb(pal.muted, 1.0),
+                placeholder: rgb(pal.faint, 1.0),
+                value: rgb(pal.text, 1.0),
+                selection: rgb(pal.ink2, 1.0),
+            };
+            body = body.push(column![
+                label("YOUR SUDO PASSWORD ON THE DEVICES".into()),
+                text_input("optional", &self.sudo).secure(true).on_input(Msg::Sudo).font(MONO).size(WORD).padding([7, 10]).width(320).style(field),
+                small("For the parts root owns (the helper, the rules). Used once, not kept. Without it, or where a device is off, Orbit shows the commands to finish by hand.".into()),
+            ].spacing(8));
+        }
+        // What stands in the way, or what to know before the second click; then the button.
+        let blocker = self.uninstall_blocker();
+        let mut go = column![].spacing(8);
+        if let Some(b) = &blocker {
+            go = go.push(text(format!("Not now: {b}. Uninstall waits until it has finished.")).font(SANS).size(SMALL).color(rgb(pal.sel, 1.0)).width(Length::Fill));
+        } else if self.ran.status.as_ref().is_some_and(|s| s.ready) {
+            go = go.push(small("A model is running: it keeps running under Vade. Stop it under Models first if you want it gone.".into()));
+        }
+        let armed = self.armed.as_deref() == Some("uninstall");
+        go = go.push(look::sure(if rack.is_some() { "Uninstall Orbit from the rack and this computer" } else { "Uninstall Orbit from this computer" }, armed, pal, blocker.is_none().then_some(Msg::Uninstall("go"))));
+        if armed {
+            go = go.push(text("Click again: this cannot be undone. The window closes at the end; a desktop notice says when everything is gone.").font(SANS).size(SMALL).color(rgb(pal.text, 1.0)).width(Length::Fill));
+        }
+        go = go.push(small("From a terminal: orbit uninstall (or orbit uninstall --here for this computer only).".into()));
+        body = body.push(go);
         if let Some(n) = &self.note {
             body = body.push(small(n.clone()));
         }
+        let body = body.spacing(16);
         container(scrollable(container(body).width(Length::Fill).align_x(Alignment::Center)).direction(bar()).style(thin).height(rect.h)).width(Length::Fill).into()
     }
 
@@ -4951,11 +5418,13 @@ impl Stage {
     fn setup_line(&self) -> Element<'_, Msg> {
         let pal = self.field.palette().content();
         let mut line = row![].align_y(Alignment::Center);
-        for (i, (label, to)) in [("Devices", Scene::Prepare), ("Vade", Scene::Engine), ("Cables", Scene::Cables), ("Theme", Scene::Theme), ("Scan devices", Scene::Search), ("Uninstall", Scene::Uninstall)].into_iter().enumerate() {
+        for (i, (label, to)) in [("Devices", Scene::Prepare), ("Network", Scene::Network), ("Vade", Scene::Engine), ("Cables", Scene::Cables), ("Theme", Scene::Theme), ("Scan devices", Scene::Search)].into_iter().enumerate() {
             if i > 0 {
                 line = line.push(text("  ·  ").font(MONO).size(WORD).color(rgb(pal.faint, 1.0)));
             }
-            line = line.push(word(label, self.scene == to, 1.0, pal, Msg::Go(to)));
+            // Removing Orbit is reached from the foot of Devices.
+            let lit = self.scene == to || (to == Scene::Prepare && self.scene == Scene::Uninstall);
+            line = line.push(word(label, lit, 1.0, pal, Msg::Go(to)));
         }
         container(row![line].align_y(Alignment::Center)).width(Length::Fill).height(SUB_H).align_x(Alignment::Center).into()
     }
@@ -4988,8 +5457,10 @@ impl Stage {
             _ if head_off => format!("{head_name} does not answer"),
             _ if sparks_off => "The Sparks are off.".to_string(),
             _ if !back.is_empty() && !serving_now => format!("{} {} coming back{}", named(back.clone()), if back.len() == 1 { "is" } else { "are" }, dots(self.field.time())),
+            // A stop under way (from here, or Vade's own phase says so): it says that, not running or loading.
+            Some(s) if !s.model.is_empty() && (self.ran.running_jobs().any(|j| j.kind == "stop") || (s.phase.contains("stop") && s.phase != "stopped")) => format!("{} is stopping{}", bar::title(&s.model), dots(self.field.time())),
             Some(s) if s.ready && s.active > 0 => format!("{} is answering", bar::title(&s.model)),
-            Some(s) if s.ready => format!("{} is running", bar::title(&s.model)),
+            Some(s) if s.ready => format!("{} is running{}", bar::title(&s.model), if s.copies > 1 { format!(" as {} copies", s.copies) } else { String::new() }),
             // A start from here: loading until the engine itself answers as ready.
             _ if starting => format!("{} is loading{}{}", run::KNOWN[self.model].title, if self.progress > 0.01 { format!(" · {:.0} %", self.progress * 100.0) } else { String::new() }, dots(self.field.time())),
             // Vade's phase says it runs, but the engine does not take requests yet.
@@ -5000,13 +5471,13 @@ impl Stage {
             None if self.vade.nodes.iter().any(|n| matches!(n.state, Vade::Failed(_))) => "The rack is not prepared yet.".to_string(),
             None => format!("Asking the rack{}", dots(self.field.time())),
         };
-        let endpoint = self.ran.status.as_ref().filter(|s| s.ready).map(|s| s.endpoint.clone()).unwrap_or_default();
         // The Sparks' graphics cards together, and their memory.
         // Only Sparks that answer count: an old reading of one that is off is not added in.
         let answering: Vec<&live::Reading> = self.rack.as_ref().map(|r| r.device.iter().filter(|d| !self.not_answering(d) && !self.out_of_reach(d)).filter_map(|d| self.lived.get(&d.address)).collect()).unwrap_or_default();
         let (watts, used, total) = answering.iter().fold((0.0, 0.0, 0.0), |a, r| (a.0 + r.watts, a.1 + r.used, a.2 + r.total));
         let sum = if answering.is_empty() { String::new() } else { format!("{watts:.0} W on the graphics cards · {used:.0} of {total:.0} GB memory in use") };
-        let under = [endpoint, sum].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        // The engine's own address is the head's (localhost there): the key below is what other computers use.
+        let under = sum;
         // One thing to do next, said as a button: finish the setup, start a model, or talk to the one that runs.
         // A device that is off or coming back is not a step of the setup: it is asked again by itself.
         let waited = |d: &rack::Device| self.not_answering(d) || self.came_back.contains_key(&d.address) || self.unlocked.is_some() || (self.failed_for_silence(&d.address) && self.there.get(&d.address) != Some(&true));
@@ -5021,7 +5492,28 @@ impl Stage {
             .align_x(Alignment::Center)
             .into()
         } else if serving {
-            let mut next = column![row![act("Chat with it", true, o, pal, Some(Msg::Go(Scene::Chat))), act(if self.open_in { "Open in  ▴" } else { "Open in  ▾" }, false, o, pal, Some(Msg::OpenIn)), act("Stop or measure it", false, o, pal, Some(Msg::Go(Scene::Run)))].spacing(10)].spacing(10).align_x(Alignment::Center);
+            // Talk to it, open it in a terminal, copy the key for other computers, stop it: alike, in words.
+            let copied = self.key_copied.is_some_and(|t| self.field.time() - t < 1.6);
+            let stopping = self.armed.as_deref() == Some("stop");
+            let model = self.ran.status.as_ref().map(|s| bar::title(&s.model)).unwrap_or_default();
+            let mut next = column![row![
+                act("Chat with it", false, o, pal, Some(Msg::Go(Scene::Chat))),
+                act(if self.open_in { "Open in  ▴" } else { "Open in  ▾" }, self.open_in, o, pal, Some(Msg::OpenIn)),
+                act(if copied { "Key copied" } else { "API" }, copied, o, pal, Some(Msg::CopyKey)),
+                act("Stop", stopping, o, pal, (!self.ran.busy()).then_some(if stopping { Msg::Disarm } else { Msg::Stop })),
+            ].spacing(10)].spacing(10).align_x(Alignment::Center);
+            // Stopping asks first, in plain words.
+            if stopping {
+                next = next.push(
+                    column![
+                        text(format!("Stop {model}?")).font(SANS).size(SMALL).color(rgb(pal.text, o)).width(Length::Fill).align_x(Alignment::Center),
+                        row![act("Yes", true, o, pal, Some(Msg::Stop)), act("Cancel", false, o, pal, Some(Msg::Disarm))].spacing(10),
+                    ]
+                    .spacing(8)
+                    .align_x(Alignment::Center)
+                    .width(520),
+                );
+            }
             if self.open_in {
                 // A session with the running model, in a terminal: Vade's own chat, or a coding agent Vade wires to it.
                 let mut ways = row![].spacing(8);
@@ -5050,32 +5542,43 @@ impl Stage {
         .into()
     }
 
+    /// Setup › Cables: the ring as drawn, Vade's check, what the cabling allows, then one box per
+    /// cable with its two rails (ports, addresses, health, a speed test), and the addresses to set.
     fn cables_view(&self) -> Element<'_, Msg> {
         let pal = self.field.palette().content();
         let rect = self.search_rect();
-        let width = rect.w.min(980.0);
+        let width = (self.size.width - 120.0).clamp(rect.w.min(520.0), 860.0);
         let v = &self.wired;
-        let label = |s: &'static str| text(s).font(MONO).size(SMALL).color(rgb(pal.ink3, 1.0));
+        let label = |s: String| text(s).font(MONO).size(SMALL).color(rgb(pal.ink3, 1.0));
         let small = |s: String| text(s).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0));
-        let mut body = column![].spacing(6).width(width);
+        let mono = |s: String, c: [u8; 3]| text(s).font(MONO).size(SMALL).color(rgb(c, 1.0));
+        let quiet = |t: String, m: Option<Msg>| {
+            let live = m.is_some();
+            button(text(t).font(MONO).size(SMALL)).padding([0, 6]).on_press_maybe(m).style(move |_, status| button::Style {
+                background: None,
+                text_color: rgb(if !live { pal.faint } else if matches!(status, button::Status::Hovered) { pal.sel } else { pal.ink3 }, 1.0),
+                ..button::Style::default()
+            })
+        };
+        let mut body = column![].spacing(22).width(width);
         if v.looking {
             body = body.push(small("asking every Spark what it sees on its fast ports…".into()));
             return container(container(body).width(Length::Fill).align_x(Alignment::Center)).width(Length::Fill).height(rect.h).into();
         }
+        // The Sparks in the order the cables join them, so the ring is drawn as a ring.
+        let mut names: Vec<String> = vec![];
+        let host = |i: usize| v.ports.get(i).map(|p| p.host.clone()).unwrap_or_default();
+        let mut at = v.links.first().map(|(i, _)| host(*i)).unwrap_or_default();
+        while !at.is_empty() && !names.contains(&at) {
+            names.push(at.clone());
+            at = v.links.iter().filter_map(|(i, j)| if host(*i) == at { Some(host(*j)) } else if host(*j) == at { Some(host(*i)) } else { None }).find(|h| !names.contains(h)).unwrap_or_default();
+        }
+        for p in &v.ports {
+            if !names.contains(&p.host) {
+                names.push(p.host.clone());
+            }
+        }
         if !v.links.is_empty() {
-            // The Sparks in the order the cables join them, so the ring is drawn as a ring.
-            let mut names: Vec<String> = vec![];
-            let host = |i: usize| v.ports.get(i).map(|p| p.host.clone()).unwrap_or_default();
-            let mut at = v.links.first().map(|(i, _)| host(*i)).unwrap_or_default();
-            while !at.is_empty() && !names.contains(&at) {
-                names.push(at.clone());
-                at = v.links.iter().filter_map(|(i, j)| if host(*i) == at { Some(host(*j)) } else if host(*j) == at { Some(host(*i)) } else { None }).find(|h| !names.contains(h)).unwrap_or_default();
-            }
-            for p in &v.ports {
-                if !names.contains(&p.host) {
-                    names.push(p.host.clone());
-                }
-            }
             let cables: Vec<map::Cable> = v
                 .links
                 .iter()
@@ -5092,125 +5595,176 @@ impl Stage {
                 })
                 .collect();
             let lit = self.ran.status.as_ref().is_some_and(|s| s.ready);
-            body = body.push(container(canvas(map::RingMap { pal, sparks: names, cables, serving: lit, active: lit && (self.ran.status.as_ref().is_some_and(|s| s.active > 0) || self.talked.busy), time: self.field.time() }).width(Length::Fixed(width.min(720.0))).height(300)).width(Length::Fill).align_x(Alignment::Center));
-            body = body.push(small("Each line is one fast cable's rail between two Sparks, with its speed. Two lines side by side: both rails of one cable. A line marked \"check\" has ends that do not match; the list below says why.".into()));
+            body = body.push(column![
+                container(canvas(map::RingMap { pal, sparks: names.clone(), cables, serving: lit, active: lit && (self.ran.status.as_ref().is_some_and(|s| s.active > 0) || self.talked.busy), time: self.field.time() }).width(Length::Fixed(width.min(720.0))).height(280)).width(Length::Fill).align_x(Alignment::Center),
+                container(small("Each line is one rail of a fast cable, with its speed; a cable has two. A line marked \u{201c}check\u{201d} needs a look: its box below says why.".into())).width(Length::Fill).align_x(Alignment::Center),
+            ].spacing(6));
         }
         if let Some(e) = &v.error {
             body = body.push(small(e.clone()));
         }
-        // Vade's own check of the cabling, in its words: what it needs for models over several Sparks.
-        if let Some(vc) = &self.vade_cable {
-            body = body.push(label("VADE'S CABLE CHECK"));
-            body = body.push(match vc.lock().unwrap().clone() {
-                None => small("Vade checks the cables (ports, which port sees which, a ping over each rail)…".into()),
-                Some(Ok(c)) if c.ok => text(format!("All right · {} links · in this order: {}", c.links, c.order.join(" → "))).font(MONO).size(SMALL).color(rgb(pal.ink3, 1.0)),
-                Some(Ok(c)) => text(format!("Not right: {}", if c.faults.is_empty() { "Vade did not say why".to_string() } else { c.faults.join(" · ") })).font(MONO).size(SMALL).color(rgb(pal.sel, 1.0)),
-                Some(Err(e)) => small(e),
-            });
-        }
+
+        // The check: Vade's own words, and the rails that have what it asks for.
         let fine = v.links.iter().filter(|(i, j)| cables::verdict(&v.ports[*i], &v.ports[*j]).is_ok()).count();
-        body = body.push(label("WHAT GOES WHERE"));
+        let mut check = column![label("CHECK".into())].spacing(8);
+        if let Some(vc) = &self.vade_cable {
+            let said: Element<'_, Msg> = match vc.lock().unwrap().clone() {
+                None => small("Vade checks the cables (ports, which port sees which, a ping over each rail)…".into()).into(),
+                Some(Ok(c)) if c.ok => column![mono(format!("Vade: all right · {} links", c.links), pal.ink3), small(format!("The ring: {}", c.order.join(" → ")))].spacing(4).into(),
+                Some(Ok(c)) => mono(format!("Vade: not right: {}", if c.faults.is_empty() { "it did not say why".to_string() } else { c.faults.join(" · ") }), pal.sel).into(),
+                Some(Err(e)) => small(e).into(),
+            };
+            check = check.push(said);
+        }
         if v.links.is_empty() {
-            body = body.push(small("No Spark sees another on a fast port. A cable shows up here once both ends are plugged in and the link is up.".into()));
+            check = check.push(small("No Spark sees another on a fast port. A cable shows up here once both ends are plugged in and the link is up.".into()));
+        } else {
+            let unplugged = v.ports.iter().filter(|p| !p.up).count();
+            check = check.push(small(format!("{fine} of {} rails have what Vade asks for: an address at both ends in a subnet of their own, MTU 9000, the same speed.{}", v.links.len(), if unplugged > 0 { format!(" {unplugged} fast ports have no link.") } else { String::new() })));
         }
-        let mut table = column![].spacing(8);
-        let live = &self.cable_now;
-        for (k, (i, j)) in v.links.iter().enumerate() {
-            let (a, b) = (&v.ports[*i], &v.ports[*j]);
-            let end = |p: &cables::Port| format!("{} {}{}", p.host, p.name, if p.ip.is_empty() { String::new() } else { format!(" {}", p.ip) });
-            let (state, colour) = match cables::verdict(a, b) {
-                Ok(()) => (format!("{} Gb/s · MTU {} · ok", a.speed / 1000, a.mtu), pal.ink3),
-                Err(why) => (why, pal.text),
-            };
-            // Its health, from both ends: a link slower than its ports can go, errors, drops.
-            let health = |p: &cables::Port| live.health.get(&(p.spark.clone(), p.name.clone())).copied().unwrap_or((0, 0));
-            let (ea, da) = health(a);
-            let (eb, db) = health(b);
-            let mut notes: Vec<String> = vec![];
-            if a.up && a.speed > 0 && a.speed < 200_000 {
-                notes.push(format!("runs at {} Gb/s, not 200: reseat or swap the cable", a.speed / 1000));
-            }
-            if ea + eb > 0 {
-                notes.push(format!("{} errors", ea + eb));
-            }
-            // Each port counts its first link after the Spark starts (down, then up): only more is a drop.
-            let drops = (da.saturating_sub(2) + db.saturating_sub(2)) / 2;
-            if drops > 0 {
-                notes.push(format!("the link dropped {drops} time{} since start", if drops == 1 { "" } else { "s" }));
-            }
-            let now = match live_rate(live, a) {
-                Some(r) if r > 1e6 => format!("now {:.2} GB/s", r / 1e9),
-                Some(_) => "quiet now".to_string(),
-                None => "…".to_string(),
-            };
-            let key = cables::test_key(a, b);
-            let testing = live.testing.as_deref() == Some(key.as_str());
-            let tested = live.tests.get(&key).map(|t| format!("test: {t}"));
-            let health_line = if notes.is_empty() { "healthy".to_string() } else { notes.join(" · ") };
-            let second = row![
-                text(now).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0)).width(130),
-                text(health_line).font(MONO).size(SMALL).color(rgb(if notes.is_empty() { pal.muted } else { pal.sel }, 1.0)).width(Length::Fill),
-                text(if testing { format!("testing{}", dots(self.field.time())) } else { tested.unwrap_or_default() }).font(MONO).size(SMALL).color(rgb(pal.ink3, 1.0)),
-                act("Test speed", false, 1.0, pal, (live.testing.is_none() && cables::verdict(a, b).is_ok()).then_some(Msg::CableTest(k))),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center);
-            table = table.push(column![
-                row![text(end(a)).font(MONO).size(SMALL).color(rgb(pal.text, 1.0)).width(300), text("↔").font(MONO).size(SMALL).color(rgb(pal.faint, 1.0)), text(end(b)).font(MONO).size(SMALL).color(rgb(pal.text, 1.0)).width(300), text(state).font(MONO).size(SMALL).color(rgb(colour, 1.0))].spacing(10),
-                container(second).padding(iced::Padding { top: 0.0, left: 16.0, right: 0.0, bottom: 0.0 }),
-            ].spacing(3));
-        }
-        body = body.push(table);
-        let unplugged = v.ports.iter().filter(|p| !p.up).count();
-        body = body.push(small(format!("{} of {} cable rails have what Vade asks for (an address at both ends in a subnet of their own, MTU 9000, the same speed).{} A speed test sends 4 GiB over the cable, nothing written to disk.", fine, v.links.len(), if unplugged > 0 { format!(" {unplugged} fast ports have no link.") } else { String::new() })));
+        body = body.push(check);
+
         // What this cabling allows: Vade runs a model on 1, 2, 4 or 8 Sparks, the Sparks of more
         // than one joined by cables.
         if !v.links.is_empty() {
             let (pairs, ring) = cables::allows(v);
             let sparks = self.sparks().len();
-            body = body.push(Space::with_height(8)).push(label("WHAT YOUR CABLING ALLOWS"));
-            let mut said = vec![format!("One Spark: any of the {sparks}.")];
-            if pairs.is_empty() {
-                said.push("Two Sparks: no pair is ready yet (fix the cables listed above first).".into());
-            } else {
-                said.push(format!("Two Sparks: {} (each pair joined by its own cable).", pairs.iter().map(|(a, b)| format!("{a} + {b}")).collect::<Vec<_>>().join(" · ")));
+            let mut allows = column![label("WHAT YOUR CABLING ALLOWS".into())].spacing(6);
+            let ready = |yes: bool| mono(if yes { "yes".into() } else { "not yet".into() }, if yes { pal.ink3 } else { pal.faint });
+            let line = |what: String, yes: bool, how: String| row![mono(what, pal.text).width(130), ready(yes).width(70), small(how).width(Length::Fill)].spacing(10);
+            allows = allows.push(line("One Spark".into(), sparks > 0, format!("any of the {sparks}")));
+            allows = allows.push(line("Two Sparks".into(), !pairs.is_empty(), if pairs.is_empty() { "no pair is ready: see the cables below".into() } else { pairs.iter().map(|(a, b)| format!("{a} + {b}")).collect::<Vec<_>>().join(" · ") }));
+            if sparks >= 4 {
+                let (yes, how) = match ring {
+                    Some(n) if n == 4 || n == 8 => (true, format!("all {n} in one closed ring")),
+                    Some(n) => (false, format!("{n} form a ring, but Vade runs models on 1, 2, 4 or 8 Sparks")),
+                    None => (false, "the cables do not close a ring over all of them".into()),
+                };
+                allows = allows.push(line(format!("{} together", if sparks >= 8 && ring == Some(8) { "Eight" } else { "Four" }), yes, how));
             }
-            said.push(match ring {
-                Some(n) if n == 4 || n == 8 => format!("All {n} together: yes, they form one closed ring."),
-                Some(n) => format!("All {n} together form a ring, but Vade runs models on 1, 2, 4 or 8 Sparks."),
-                None if sparks >= 4 => "Four together: not yet. The cables do not close a ring over all of them.".into(),
-                None => String::new(),
-            });
-            for line in said.into_iter().filter(|l| !l.is_empty()) {
-                body = body.push(small(line));
-            }
+            body = body.push(allows);
         }
+
+        // One box per cable (two Sparks), its rails under it, in the ring's order.
+        if !v.links.is_empty() {
+            let live = &self.cable_now;
+            let at = |h: &str| names.iter().position(|n| n == h).unwrap_or(usize::MAX);
+            let mut groups: Vec<((String, String), Vec<usize>)> = vec![];
+            for (k, (i, j)) in v.links.iter().enumerate() {
+                let (a, b) = (&v.ports[*i], &v.ports[*j]);
+                let pair = if at(&a.host) <= at(&b.host) { (a.host.clone(), b.host.clone()) } else { (b.host.clone(), a.host.clone()) };
+                match groups.iter_mut().find(|(p, _)| *p == pair) {
+                    Some((_, ks)) => ks.push(k),
+                    None => groups.push((pair, vec![k])),
+                }
+            }
+            // Around the ring: the cable that closes it last.
+            groups.sort_by_key(|((x, y), _)| {
+                let (p, q) = (at(x), at(y));
+                if q == p + 1 { p } else { usize::MAX - 1 }
+            });
+            let mut boxes = column![label(format!("THE CABLES · {}", groups.len()))].spacing(10);
+            for ((x, y), ks) in &groups {
+                let rails: Vec<(&cables::Port, &cables::Port, usize)> = ks.iter().map(|k| {
+                    let (i, j) = v.links[*k];
+                    let (a, b) = (&v.ports[i], &v.ports[j]);
+                    if a.host == *x { (a, b, *k) } else { (b, a, *k) }
+                }).collect();
+                let bad = rails.iter().find_map(|(a, b, _)| cables::verdict(a, b).err());
+                let (a0, _, _) = rails[0];
+                let summary = match &bad {
+                    None => (format!("{} Gb/s · MTU {} · ok", a0.speed / 1000, a0.mtu), pal.ink3),
+                    Some(_) => ("check".to_string(), pal.sel),
+                };
+                let mut card = column![row![
+                    text(format!("{x}  ↔  {y}")).font(MONO).size(WORD).color(rgb(pal.text, 1.0)),
+                    Space::with_width(Length::Fill),
+                    mono(summary.0, summary.1),
+                ].align_y(Alignment::Center)].spacing(6);
+                if rails.len() == 1 {
+                    card = card.push(small("Only one rail of this cable has a link: the cable may sit loose, or it is a cable with one rail.".into()));
+                }
+                for (a, b, k) in rails {
+                    let ip = |p: &cables::Port| p.ip.split('/').next().unwrap_or("").to_string();
+                    let end = |p: &cables::Port| if p.ip.is_empty() { p.name.clone() } else { format!("{} {}", p.name, ip(p)) };
+                    // Its health, from both ends: a link slower than its ports can go, errors, drops.
+                    let health = |p: &cables::Port| live.health.get(&(p.spark.clone(), p.name.clone())).copied().unwrap_or((0, 0));
+                    let (ea, da) = health(a);
+                    let (eb, db) = health(b);
+                    let mut trouble: Vec<String> = vec![];
+                    if let Err(why) = cables::verdict(a, b) {
+                        trouble.push(why);
+                    }
+                    if a.up && a.speed > 0 && a.speed < 200_000 {
+                        trouble.push(format!("runs at {} Gb/s, not 200: reseat or swap the cable", a.speed / 1000));
+                    }
+                    if ea + eb > 0 {
+                        trouble.push(format!("{} errors", ea + eb));
+                    }
+                    // Each port counts its first link after the Spark starts (down, then up): only more is a drop.
+                    let drops = (da.saturating_sub(2) + db.saturating_sub(2)) / 2;
+                    if drops > 0 {
+                        trouble.push(format!("dropped {drops} time{} since start", if drops == 1 { "" } else { "s" }));
+                    }
+                    let key = cables::test_key(a, b);
+                    let testing = live.testing.as_deref() == Some(key.as_str());
+                    let mut state: Vec<String> = vec![match live_rate(live, a) {
+                        Some(r) if r > 1e6 => format!("{:.2} GB/s now", r / 1e9),
+                        Some(_) => "quiet".to_string(),
+                        None => "…".to_string(),
+                    }];
+                    if trouble.is_empty() {
+                        state.push("healthy".into());
+                    }
+                    if let Some(t) = live.tests.get(&key) {
+                        state.push(format!("test: {t}"));
+                    }
+                    let ok = cables::verdict(a, b).is_ok();
+                    let test = if testing { mono(format!("testing{}", dots(self.field.time())), pal.ink3).into() } else { Element::from(quiet("Test speed".into(), (live.testing.is_none() && ok).then_some(Msg::CableTest(k)))) };
+                    let mut rail = column![row![
+                        mono(format!("{}  ↔  {}", end(a), end(b)), pal.muted).width(Length::Fill),
+                        mono(state.join(" · "), pal.muted),
+                        test,
+                    ].spacing(12).align_y(Alignment::Center)].spacing(2);
+                    if !trouble.is_empty() {
+                        rail = rail.push(mono(trouble.join(" · "), pal.sel));
+                    }
+                    card = card.push(rail);
+                }
+                boxes = boxes.push(container(card).padding([10, 14]).width(Length::Fill).style(move |_| boxed(pal, false)));
+            }
+            boxes = boxes.push(small("Every cable has two rails (two network cards share one socket). A speed test sends 4 GiB over one rail; nothing is written to disk.".into()));
+            body = body.push(boxes);
+        }
+
         let plan = cables::propose(v, 77);
         if !plan.is_empty() {
-            body = body.push(Space::with_height(8)).push(label("ADDRESSES FOR THE CABLES THAT HAVE NONE"));
-            let mut lines = column![].spacing(2);
+            let mut set = column![label("ADDRESSES FOR THE CABLES THAT HAVE NONE".into())].spacing(8);
+            let mut lines = column![].spacing(3);
             for (spark, ports) in &plan {
                 let host = v.ports.iter().find(|p| p.spark == *spark).map(|p| p.host.clone()).unwrap_or_else(|| spark.clone());
                 for (port, ip) in ports {
-                    lines = lines.push(text(format!("{host}  {port}  {ip}  MTU 9000")).font(MONO).size(SMALL).color(rgb(pal.text, 1.0)));
+                    lines = lines.push(row![mono(host.clone(), pal.text).width(140), mono(port.clone(), pal.muted).width(150), mono(format!("{ip}  MTU 9000"), pal.text)].spacing(10));
                 }
             }
-            body = body.push(lines);
+            set = set.push(lines);
             let lacking: Vec<String> = plan.keys().filter(|s| !v.helper.contains(*s)).map(|s| v.ports.iter().find(|p| p.spark == *s).map(|p| p.host.clone()).unwrap_or_else(|| s.clone())).collect();
-            body = body.push(small("Following Vade's network guide: each rail of each cable gets a /24 of its own, .1 at the port-0 end and .2 at the port-1 end, none of them a subnet any Spark already uses. Setting them writes /etc/netplan/60-orbit-app-ring.yaml on each Spark through the helper and applies it; the Sparks' ordinary network is not touched.".into()));
+            set = set.push(small("Following Vade's network guide: each rail of each cable gets a /24 of its own, .1 at the port-0 end and .2 at the port-1 end, none of them a subnet any Spark already uses. Setting them writes /etc/netplan/60-orbit-app-ring.yaml on each Spark through the helper and applies it; the Sparks' ordinary network is not touched.".into()));
             if lacking.is_empty() {
                 let armed = self.armed.as_deref() == Some("cables");
-                body = body.push(if armed { look::sure("Set these addresses", true, pal, v.doing.is_none().then_some(Msg::CablesSet)) } else { act("Set these addresses", true, 1.0, pal, v.doing.is_none().then_some(Msg::CablesSet)) });
+                set = set.push(if armed { look::sure("Set these addresses", true, pal, v.doing.is_none().then_some(Msg::CablesSet)) } else { act("Set these addresses", true, 1.0, pal, v.doing.is_none().then_some(Msg::CablesSet)) });
             } else {
-                body = body.push(small(format!("Setting them needs the helper on {}: click that Spark and install it first.", lacking.join(", "))));
+                set = set.push(small(format!("Setting them needs the helper on {}: click that Spark and install it first.", lacking.join(", "))));
             }
+            body = body.push(set);
         }
+        let mut end = column![].spacing(8);
         if let Some(line) = v.doing.as_ref().map(|d| format!("{d}…")).or(v.said.clone()) {
-            body = body.push(small(line));
+            end = end.push(small(line));
         }
-        body = body.push(Space::with_height(6)).push(act("Look again", false, 1.0, pal, v.doing.is_none().then_some(Msg::Go(Scene::Cables))));
-        // One page that scrolls as a whole.
-        container(scrollable(container(body).width(Length::Fill).align_x(Alignment::Center)).height(rect.h)).width(Length::Fill).into()
+        body = body.push(end.push(again(v.looking || self.just_asked("cables"), self.field.time(), pal, v.doing.is_none().then_some(Msg::Again))));
+        // One page that scrolls as a whole, with room under its end.
+        container(scrollable(container(column![body, Space::with_height(16)]).width(Length::Fill).align_x(Alignment::Center)).height(rect.h)).width(Length::Fill).into()
     }
 
     fn history_view(&self) -> Element<'_, Msg> {
@@ -5346,11 +5900,11 @@ impl Stage {
                     switch("Bring the model back after a power cut", k.comeback, pal, free.then_some(Msg::Keeper(if k.comeback { "comeback off" } else { "comeback on" }))),
                     Space::with_width(Length::Fill),
                     look::sure("Remove the keeper", armed("remove"), pal, free.then_some(Msg::Keeper("remove"))),
-                    act("Look again", false, 1.0, pal, free.then_some(Msg::Keeper("look"))),
+                    again(k.looking || self.just_asked("keeper"), self.field.time(), pal, free.then_some(Msg::Keeper("look"))),
                 ].spacing(10).align_y(Alignment::Center));
                 keeper = keeper.push(small(if armed("remove") { "Click Remove the keeper again: its service stops; the history it wrote stays.".to_string() } else { format!("It runs on {head}. {back}") }));
             } else {
-                keeper = keeper.push(row![act(if armed("install") { "Click again to install it".to_string() } else { format!("Install the keeper on {head}") }, true, 1.0, pal, (free && !self.reach.is_empty()).then_some(Msg::Keeper("install"))), act("Look again", false, 1.0, pal, free.then_some(Msg::Keeper("look")))].spacing(10));
+                keeper = keeper.push(row![act(if armed("install") { "Click again to install it".to_string() } else { format!("Install the keeper on {head}") }, true, 1.0, pal, (free && !self.reach.is_empty()).then_some(Msg::Keeper("install"))), again(k.looking || self.just_asked("keeper"), self.field.time(), pal, free.then_some(Msg::Keeper("look")))].spacing(10));
                 keeper = keeper.push(small(format!("Not installed. Installing puts three files on {head}: ~/.orbit-app/keeper.sh, the list of Sparks beside it, and ~/.config/systemd/user/orbit-app-keeper.service, then starts it. No root, nothing on the Sparks.")));
             }
             if let Some(line) = k.doing.as_ref().map(|d| format!("{d}…")).or(k.said.clone()) {
@@ -5417,7 +5971,7 @@ impl Stage {
             _ if t.tokens > 0 => format!("{} tokens · {:.1} a second", t.tokens, t.per_second),
             _ => String::new(),
         };
-        let mut input = text_input("Say something", &self.typed).font(MONO).size(WORD).padding([8, 10]).width(Length::Fill).style(field);
+        let mut input = text_input("Say something", &self.typed).id(text_input::Id::new(CHAT_INPUT)).font(MONO).size(WORD).padding([8, 10]).width(Length::Fill).style(field);
         if open {
             input = input.on_input(Msg::Typed).on_submit(Msg::Say);
         }
@@ -5818,7 +6372,7 @@ impl Stage {
         use engine::{Access, State as Vade};
         let pal = self.field.palette().content();
         let rect = self.search_rect();
-        let width = rect.w.min(900.0);
+        let width = (self.size.width - 120.0).clamp(rect.w.min(520.0), 900.0);
         let label = |s: &'static str| text(s).font(MONO).size(SMALL).color(rgb(pal.ink3, 1.0));
         let small = |s: String| text(s).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0)).width(width);
         let v = &self.vade;
@@ -5836,13 +6390,13 @@ impl Stage {
         let line = |kind: Shape, name: String, address: String, state: (String, [u8; 3]), under: String, action: Element<'static, Msg>, on: bool| {
             let content = row![
                 canvas(Icon { kind, pal, shown: 1.0, lit: on, outline: false }).width(62).height(28),
-                column![text(name).font(MONO).size(BODY).color(rgb(pal.text, 1.0)), text(address).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0))].width(200),
+                column![text(name).font(MONO).size(BODY).color(rgb(pal.text, 1.0)), text(address).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0))].width(150),
                 column![text(state.0).font(MONO).size(WORD).color(rgb(state.1, 1.0)), text(under).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0))].width(Length::Fill),
-                container(action).width(170).align_x(Alignment::End),
+                container(action).align_x(Alignment::End),
             ]
             .spacing(14)
             .align_y(Alignment::Center);
-            container(content).width(width).padding([4, 14]).style(move |_| boxed(pal, on))
+            container(content).width(width).padding([8, 14]).style(move |_| boxed(pal, on))
         };
         let action = |state: &Vade, free: bool, key: String, msg: Msg| -> Element<'static, Msg> {
             let armed = self.armed.as_deref() == Some(key.as_str());
@@ -5852,7 +6406,7 @@ impl Stage {
                 _ => Space::new(0, 0).into(),
             }
         };
-        let mut rows = column![].spacing(6);
+        let mut rows = column![].spacing(10);
         // A head that is not a Spark stands first: Vade's commands run there.
         if let (Some(h), Some(state)) = (head, &v.head_state) {
             let under = if v.head_system.is_empty() { "runs the rack".to_string() } else { format!("runs the rack · {}", v.head_system) };
@@ -5865,10 +6419,11 @@ impl Stage {
                 (_, true) => "runs the rack".to_string(),
                 (Access::None, _) => String::new(),
                 (Access::Checking, _) => "asking the head…".to_string(),
-                (Access::Yes(as_what), _) => format!("the head reaches it as {as_what}"),
+                // The address stands beside it already: the user is what is new.
+                (Access::Yes(as_what), _) => format!("the head logs in as {}", as_what.split('@').next().unwrap_or(as_what)),
                 (Access::No(why), _) => format!("the head cannot reach it: {why}"),
             };
-            let under = if n.busy > 0 { format!("{reach} · its graphics card is in use") } else { reach };
+            let under = if n.busy > 0 { format!("{reach} · graphics card in use") } else { reach };
             let on = n.state == Vade::Current && (is_head || matches!(n.access, Access::Yes(_)));
             let act_here = action(&n.state, n.busy == 0, format!("install {}", n.device.address), Msg::Install(n.device.address.clone()));
             rows = rows.push(line(Shape::Spark, n.device.name.clone(), n.device.address.clone(), say(&n.state, &n.vade), under, act_here, on));
@@ -5876,7 +6431,7 @@ impl Stage {
         let unreached = v.nodes.iter().filter(|n| matches!(n.access, Access::No(_))).count();
         let working = |s: &Vade| matches!(s, Vade::Checking | Vade::Working(_));
         let busy = v.nodes.iter().any(|n| working(&n.state) || n.access == Access::Checking) || v.head_state.as_ref().is_some_and(working) || v.granting.is_some();
-        let mut body = column![container(rows).width(width)].spacing(7).align_x(Alignment::Center).width(Length::Fill);
+        let mut body = column![container(rows).width(width)].spacing(14).padding(iced::Padding { top: 6.0, ..iced::Padding::ZERO }).align_x(Alignment::Center).width(Length::Fill);
         body = body.push(small(format!("On a Spark, install and update run Vade's own installer ({}). It needs no sudo, but it does need an idle graphics card.", engine::INSTALLER)));
         if head.is_some() && !v.head_is_spark() && v.head_state.as_ref().is_some_and(|s| matches!(s, Vade::Missing | Vade::Old)) {
             body = body.push(small(if v.head_takes_build() {
@@ -5908,7 +6463,7 @@ impl Stage {
         let have = |s: &Vade| matches!(s, Vade::Current | Vade::Old);
         let ready = !v.nodes.is_empty() && v.head_state.as_ref().is_none_or(have) && v.nodes.iter().all(|n| have(&n.state) && (matches!(n.access, Access::Yes(_)) || head.is_some_and(|h| h.address == n.device.address)));
         body = body.push(Space::with_height(4));
-        body = body.push(row![act("Back", false, 1.0, pal, Some(Msg::Back)), act("Look again", false, 1.0, pal, (!busy).then_some(Msg::LookAgain)), act("Go on", true, 1.0, pal, (ready && !busy).then_some(Msg::GoOn))].spacing(10));
+        body = body.push(row![act("Back", false, 1.0, pal, Some(Msg::Back)), again(self.vade_looking(), self.field.time(), pal, (!busy).then_some(Msg::LookAgain)), act("Go on", true, 1.0, pal, (ready && !busy).then_some(Msg::GoOn))].spacing(10));
         if let Some(note) = &self.note {
             body = body.push(small(note.clone()));
         }
@@ -5938,6 +6493,7 @@ impl Stage {
             Scene::History => self.history_view(),
             Scene::Cables => self.cables_view(),
             Scene::Theme => self.theme_view(),
+            Scene::Network => self.network_view(),
             Scene::Uninstall => self.uninstall_view(),
         };
         // On a declared rack the bar of words stands at the top, always in the same place; under it
@@ -6124,7 +6680,7 @@ impl Stage {
             hover::Target::Remote => {
                 let (on, url) = if self.remote.is_some() { (self.remoted.on, self.remoted.url()) } else { self.rack.as_ref().map(|r| (!r.remote.is_off(), r.remote.url.clone())).unwrap_or_default() };
                 let short = url.trim_start_matches("http://").trim_end_matches("/v1").to_string();
-                let rows = if on { vec![("address".to_string(), short), ("from".into(), if self.rack.as_ref().is_some_and(|r| r.network == "tailscale") { "your tailnet".into() } else { "your home network".into() })] } else { vec![] };
+                let rows = if on { vec![("address".to_string(), short), ("from".into(), if self.rack.as_ref().is_some_and(|r| r.network == "tailscale") { "your tailnet".into() } else { "the local network".into() })] } else { vec![] };
                 Some(hover::Card { title: if on { "Remote access is on".into() } else { "Remote access is off".into() }, under: if on { "other computers use the model with the key".into() } else { String::new() }, rows, foot: "Click to open it.".into() })
             }
             hover::Target::Day(i) => {
@@ -6210,7 +6766,7 @@ impl Stage {
         if let Some(note) = &self.note {
             list = list.push(text(note.as_str()).font(SANS).size(SMALL).color(rgb(pal.text, 1.0)));
         }
-        list = list.push(act("Look again", false, 1.0, pal, Some(Msg::UpdatesLook)));
+        list = list.push(again(updates::looking() || self.just_asked("updates"), self.field.time(), pal, Some(Msg::UpdatesLook)));
         let w = 380.0;
         let boxed = container(list).padding([12, 14]).width(w).style(move |_| container::Style {
             background: Some(Background::Color(rgb(pal.bg, 0.98))),
@@ -6325,7 +6881,7 @@ const HELP: &str = "Orbit: your Sparks, run with Vade. (`orbit` and `orbit-app` 
   orbit version                 which Orbit this is, and the newest release
   orbit update                  install the newest Orbit (fetched through the head if this computer cannot)
   orbit uninstall               remove Orbit: its parts on the rack's devices first, then everything here
-                                (--here: this computer only); the app has the same under Setup → Uninstall
+                                (--here: this computer only); the app has the same under Setup → Devices → Remove Orbit
   orbit help                    this list
 ";
 
@@ -6430,7 +6986,7 @@ fn main() -> iced::Result {
         // Another computer keeps the way to a rack's remote access, for `orbit code` there.
         Some("connect") => std::process::exit(remote::connect_cmd(args.get(1).map_or("", String::as_str), args.get(2).map_or("", String::as_str))),
         Some("unlock" | "--unlock") => std::process::exit(unlock::unlock_cmd()),
-        // Orbit taken out again: the rack's devices first, then this computer (Setup → Uninstall in the app).
+        // Orbit taken out again: the rack's devices first, then this computer (Setup → Devices → Remove Orbit in the app).
         Some("uninstall" | "--uninstall") => std::process::exit(uninstall::cli(&args[1..])),
         Some("--power") => std::process::exit(bar::power_cmd(args.get(1).map_or("", String::as_str), args.get(2).map_or("", String::as_str))),
         Some("--shell") => std::process::exit(bar::shell_cmd(args.get(1).map_or("", String::as_str))),

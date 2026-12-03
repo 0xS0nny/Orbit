@@ -181,8 +181,8 @@ pub fn open_firewall(shared: &Shared, head: &Device, password: String) {
         return;
     }
     let (h, listen) = (head.clone(), head.address.clone());
-    job(shared, head, "Opening the firewall for the home network", move || {
-        output(&mut on_head(&h, &format!("sudo -S -p '' ufw allow proto tcp from {net} to {listen} port {PORT} comment orbit-remote-access 2>&1 && echo \"The home network can reach port {PORT} now.\"")), Some(format!("{password}\n").as_bytes()))
+    job(shared, head, "Opening the firewall for the local network", move || {
+        output(&mut on_head(&h, &format!("sudo -S -p '' ufw allow proto tcp from {net} to {listen} port {PORT} comment orbit-remote-access 2>&1 && echo \"The local network can reach port {PORT} now.\"")), Some(format!("{password}\n").as_bytes()))
             .map_err(|e| if e.contains("incorrect password") || e.contains("try again") { "sudo did not accept that password.".to_string() } else { e })
     });
 }

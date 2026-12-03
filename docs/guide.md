@@ -21,7 +21,7 @@ against glibc 2.31 when it is there); unpack it and run `./install.sh` (no sudo)
 **First start.** A welcome, then a search of the local network (one ping per address, the neighbour table,
 the first line of each SSH server, a name look-up; nothing is logged in to). You tick what belongs to the
 rack, say what each device is, which one runs the rack (the *head*: a Spark, or another computer), and
-whether you reach it over the local network or Tailscale.
+whether you reach it over **Local** (the rack's local network) or **Tailscale** too.
 
 **Preparing.** For each Spark, storage box and other computer the app shows the SSH key's fingerprint, asks
 for your login once, adds its own key there and looks the device over. Then Vade: its own installer on each
@@ -36,7 +36,7 @@ Spark, and the head's own access to the Sparks, which Vade needs.
 | Models | Vade's models and where each is held; weights downloaded with Vade's own `vade pull`, copied from storage or from another Spark over the cables; Vade's plan before a start; start on the Sparks you choose (pairs that are cabled together) and stop; logs, benchmark, verify; the coding agents ("Open in"), in a terminal. Jobs run side by side; each has its own card with progress and log |
 | Chat | Talk to the model that runs |
 | History | Tokens and energy of the last 24 hours and in all, written down by the keeper on the head; whether a model comes back after a power cut |
-| Setup | Devices (keys, logins, updates for each, Orbit on other computers), Vade (its version everywhere, install and update), Cables (live traffic, health, a speed test, `vade cable`, addresses for cables that have none), Scan devices, Uninstall |
+| Setup | Devices (keys, logins, updates for each, Orbit on other computers), Vade (its version everywhere, install and update), Cables (live traffic, health, a speed test, `vade cable`, addresses for cables that have none), Scan devices; at the foot of Devices, Remove Orbit from the rack |
 
 ## On the desktop
 
@@ -65,11 +65,29 @@ user service `orbit-app-gateway`, no root). It passes requests to Vade's engine 
 the rack's key (`Authorization: Bearer KEY` or `x-api-key: KEY`), so any OpenAI- or Anthropic-style
 tool can use the model; it keeps running while the app is closed or this computer is off.
 
-- **Tailscale:** it listens on the head's Tailscale address, port 18181: reachable from anywhere in your
-  tailnet. This app then also reaches the rack from away: the head by its Tailscale address, the other
-  devices through the head (at home it goes straight, as before).
-- **Home network:** it listens on the head's home address; a head with ufw needs the port opened once
+- **Local:** it listens on the head's local address; a head with ufw needs the port opened once
   (the panel does it with your sudo password).
+- **Tailscale:** it listens on the head's Tailscale address, port 18181: reachable from anywhere in your
+  tailnet.
+
+This is set on the head, for every tool. How this computer itself reaches the rack is its own choice, in
+Setup › Network.
+
+## Network
+
+**Setup › Network** shows how this computer reaches the rack right now, what it sees of **Local** (its own
+connection, Wi-Fi or a cable, and how fast each device answers a ping) and of **Tailscale** (this computer
+and the head in your tailnet, a direct path or Tailscale's relay, how fast the head answers), and the choice
+(the pointer on one says what it does):
+
+- **Automatic:** Local while this computer is in the rack's local network, Tailscale when it is not.
+- **Local:** only in the rack's local network.
+- **Tailscale:** always, also in the local network.
+
+Over Tailscale only the head is reached by its Tailscale address; the other devices are reached through
+it. The choice is kept on this computer only (`way` in `rack.toml`): nothing changes on the head or the
+other devices, which reach each other as before. A choice that cannot work right now (Tailscale not
+connected here, the head not in your tailnet, this computer not in the local network) is not offered.
 
 "New key" makes the old key stop working at once.
 
@@ -129,7 +147,7 @@ head and you give it access to the Sparks. A password is used for the logins you
 
 ## Uninstall
 
-Setup → **Uninstall** (or `orbit open uninstall`; in a terminal `orbit uninstall`) takes Orbit out again and
+Setup → Devices → **Remove Orbit from the rack…** at the foot of the page (or `orbit open uninstall`; in a terminal `orbit uninstall`) takes Orbit out again and
 leaves nothing of its own behind. It says first what goes where and what stays, and acts on a second click.
 
 1. **The rack's devices** ("From the rack's devices too", on when a rack is set up), the head last, as the way
@@ -177,7 +195,7 @@ In a second profile (`ORBIT_APP_HOME`), step 2 removes only that profile's files
 | `--welcome` | Show the welcome although a rack is declared |
 | `--scan` | The network search in the terminal, no window |
 | `--bench [W H SCALE]`, `--still FILE` | The cost of the background, and one picture of it |
-| `--find`, `--declare`, `--prepare`, `--engine`, `--run`, `--plan`, `--cables`, `--device ADDRESS`, `--chat TEXT`, `--history`, `--wires`, `--words`, `--show WORD` | Go to a screen or do one reading thing by itself; used for screenshots |
+| `--find`, `--declare`, `--prepare`, `--engine`, `--run`, `--plan`, `--cables`, `--device ADDRESS`, `--chat TEXT`, `--history`, `--page models|devices|network|cables|theme|vade|uninstall`, `--wires`, `--words`, `--show WORD` | Go to a screen or do one reading thing by itself; used for screenshots |
 
 ## Not built yet
 

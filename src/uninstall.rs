@@ -185,6 +185,26 @@ pub fn parts(d: &Device, head: bool) -> String {
     p.join(" · ")
 }
 
+/// What goes from a device, in a few words (`parts` says it in full).
+pub fn brief(d: &Device, head: bool) -> String {
+    if d.kind == "switch" {
+        return if !d.user.is_empty() { "the app's key".into() } else { "nothing".into() };
+    }
+    if !d.this && d.user.is_empty() && d.own.is_empty() {
+        return "nothing".into();
+    }
+    let mut p: Vec<&str> = if d.this { vec!["Orbit's folder"] } else { vec!["the app's key", "Orbit's folder"] };
+    p.push(if d.kind == "spark" { "the helper" } else { "the power rule" });
+    if head {
+        p.extend(["keeper", "gateway", "history", "remote access"]);
+    }
+    p.join(" · ")
+}
+
+/// What goes from this computer and what stays, in a few words.
+pub const HERE_BRIEF: &str = "the app, its settings and key, the menu bar widget";
+pub const STAYS_BRIEF: &str = "Vade and what it runs · your models · the cabling · the head's own access to the others";
+
 /// What stays everywhere, whatever is chosen.
 pub const STAYS: [&str; 5] = [
     "Vade: ~/.vade, ~/.config/vade and what Vade runs. A running model keeps running (Vade's own `vade down` stops it).",
@@ -356,7 +376,7 @@ fn ask(question: &str, hidden: bool) -> String {
     line.trim_end_matches(['\r', '\n']).to_string()
 }
 
-/// `orbit uninstall [--here] [--yes]`: the same as Setup → Uninstall, in the terminal.
+/// `orbit uninstall [--here] [--yes]`: the same as Setup → Devices → Remove Orbit, in the terminal.
 pub fn cli(args: &[String]) -> i32 {
     use std::io::IsTerminal;
     let here_only = args.iter().any(|a| a == "--here");
@@ -514,7 +534,7 @@ mod tests {
     #[test]
     fn the_head_comes_last() {
         let dev = |a: &str, k: &str| Device { name: a.into(), address: a.into(), mac: String::new(), kind: k.into(), this: false, user: "u".into(), ssh: String::new(), models: String::new(), own: String::new(), drawing: String::new() };
-        let r = Rack { network: "local".into(), head: "h".into(), energy: Default::default(), head_tailscale: String::new(), remote: Default::default(), device: vec![dev("h", "spark"), dev("sw", "switch"), dev("a", "spark"), dev("n", "storage")] };
+        let r = Rack { network: "local".into(), way: String::new(), head: "h".into(), energy: Default::default(), head_tailscale: String::new(), remote: Default::default(), device: vec![dev("h", "spark"), dev("sw", "switch"), dev("a", "spark"), dev("n", "storage")] };
         let names: Vec<String> = order(&r).into_iter().map(|d| d.address).collect();
         assert_eq!(names, ["a", "n", "sw", "h"]);
         assert!(parts(&r.device[0], true).contains("keeper") && parts(&r.device[1], false).contains("imported"));
