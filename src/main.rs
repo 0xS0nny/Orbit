@@ -2356,8 +2356,10 @@ impl Stage {
         }
         self.note = None;
         self.armed = None;
-        self.run = self.ctx().map(|c| run::check(&c));
-        self.ran = run::View { checking: true, ..run::View::default() };
+        // What runs stays shown while it is asked anew (after a start, Vade is looked at again).
+        let kept = self.ran.status.clone().map(|s| (s, self.ran.setup.clone()));
+        self.run = self.ctx().map(|c| run::check(&c, kept.clone()));
+        self.ran = run::View { checking: true, status: kept.as_ref().map(|k| k.0.clone()), setup: kept.map(|k| k.1).unwrap_or_default(), ..run::View::default() };
         self.count = self.counts().into_iter().max().unwrap_or(0);
     }
 
@@ -4938,7 +4940,7 @@ impl Stage {
         let status = self.ran.status.clone();
         let on = status.as_ref().is_some_and(|s| !s.model.is_empty() && s.phase != "stopped");
         let named = |d: &rack::Device| if d.name.is_empty() { d.address.clone() } else { d.name.clone() };
-        let mut f = bar::Facts { locked: self.locked_door.as_ref().and_then(|_| self.head()).map(|h| if h.name.is_empty() { h.address } else { h.name }), away: self.head().filter(|h| self.not_answering(h)).map(|h| if h.name.is_empty() { h.address } else { h.name }), known: self.run.is_some() && status.is_some(), writing: if self.talked.busy { self.talked.per_second } else { 0.0 }, answering: status.as_ref().map_or(0, |s| s.active), ..bar::Facts::default() };
+        let mut f = bar::Facts { locked: self.locked_door.as_ref().and_then(|_| self.head()).map(|h| if h.name.is_empty() { h.address } else { h.name }), away: self.head().filter(|h| self.not_answering(h)).map(|h| if h.name.is_empty() { h.address } else { h.name }), known: status.is_some(), writing: if self.talked.busy { self.talked.per_second } else { 0.0 }, answering: status.as_ref().map_or(0, |s| s.active), ..bar::Facts::default() };
         if let Some(s) = status {
             (f.model, f.ready, f.phase) = (s.model, s.ready, s.phase);
             // The app's own stop, before Vade says so itself.
@@ -4958,7 +4960,15 @@ impl Stage {
             // Away when it does not answer; a reading that is late (the app waits a moment after a
             // refusal, a busy Spark) does not make a Spark that answers look switched off.
             let away = self.not_answering(d) || self.out_of_reach(d) || (reading.is_none() && !d.this && self.there.get(&d.address) != Some(&true));
-            f.sparks.push(bar::Spark { name: named(d), address: d.address.clone(), power: !away && (self.helpers.contains(&d.address) || self.cared.installed() && self.device == d.address), state: if away { "away" } else if serves { "serving" } else { "idle" }, reading: if away { None } else { reading } });
+            // Serving once the model is ready; before that it loads, or stops.
+            let state = match () {
+                _ if away => "away",
+                _ if serves && f.phase.contains("stop") => "stopping",
+                _ if serves && f.ready => "serving",
+                _ if serves => "loading",
+                _ => "idle",
+            };
+            f.sparks.push(bar::Spark { name: named(d), address: d.address.clone(), power: !away && (self.helpers.contains(&d.address) || self.cared.installed() && self.device == d.address), state, reading: if away { None } else { reading } });
         }
         f
     }

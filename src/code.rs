@@ -141,7 +141,7 @@ pub fn run(agent: &str, more: &[String]) -> i32 {
                 eprintln!("No device runs the rack.");
                 return 1;
             };
-            let status = crate::engine::on_head(&head, &format!("timeout 8 vade status --json 2>/dev/null | tr -d '\\n'; echo; curl -s -m 1 http://127.0.0.1:{}/orbit/live >/dev/null && echo door", crate::remote::PORT));
+            let status = crate::engine::on_head(&head, &format!("{}; printf '%s' \"$S\" | tr -d '\\n'; echo; curl -s -m 1 http://127.0.0.1:{}/orbit/live >/dev/null && echo door", crate::run::ASK_STATUS, crate::remote::PORT));
             let said = crate::prep::output(&mut { status }, None).unwrap_or_default();
             let v: serde_json::Value = serde_json::from_str(said.lines().next().unwrap_or("").trim()).unwrap_or_default();
             // Through Orbit's door on the head when it is there: the tokens are counted live.
