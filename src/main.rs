@@ -247,6 +247,8 @@ enum Msg {
     OpenIn,
     PickSpark(String),
     Clip(String),
+    /// The rack's API key, copied from the row under the model that runs.
+    CopyKey,
     Price(String),
     OtherWatts(String),
     Currency(&'static str),
@@ -466,6 +468,8 @@ struct Stage {
     remoted: remote::Remote,
     remote_open: bool,
     remote_key_shown: bool,
+    /// When the API key was copied: its button says so for a moment.
+    key_copied: Option<f32>,
     /// What the last restart / power off / allow on a device's page said, and whether it was allowed then.
     powering: Arc<Mutex<(Option<(String, String)>, Option<(String, bool)>)>>,
     powered_said: Option<String>,
@@ -758,6 +762,7 @@ impl Stage {
             hush: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             uninstall_rack: true,
             uninstall_details: false,
+            key_copied: None,
             chat_focus: false,
             asked: None,
             uninstall: None,
@@ -3372,6 +3377,18 @@ impl Stage {
             }
             Msg::OpenIn => self.open_in = !self.open_in,
             Msg::Clip(text) => return iced::clipboard::write(text),
+            Msg::CopyKey => {
+                let key = self.api_key();
+                if key.is_empty() {
+                    // Remote access is off: there is no key to copy yet; its panel says how.
+                    if !self.remote_open {
+                        self.remote_do("open");
+                    }
+                } else {
+                    self.key_copied = Some(self.field.time());
+                    return iced::clipboard::write(key);
+                }
+            }
             // Which Sparks run the model: picked one by one, as many as the chosen number.
             Msg::PickSpark(ip) => {
                 self.armed = None;
@@ -4849,6 +4866,15 @@ impl Stage {
     }
 
     /// Something is being asked or done somewhere: the line under the words moves.
+    /// The key other computers use the rack's model with (remote access); empty while it is off.
+    fn api_key(&self) -> String {
+        if self.remote.is_some() {
+            if self.remoted.on { self.remoted.key.clone() } else { String::new() }
+        } else {
+            self.rack.as_ref().map(|r| r.remote.key.clone()).unwrap_or_default()
+        }
+    }
+
     /// A "Look again" was pressed just now: it turns for a moment at least.
     fn just_asked(&self, key: &str) -> bool {
         self.asked.is_some_and(|(k, at)| k == key && self.field.time() - at < 0.9)
@@ -5335,13 +5361,13 @@ impl Stage {
             None if self.vade.nodes.iter().any(|n| matches!(n.state, Vade::Failed(_))) => "The rack is not prepared yet.".to_string(),
             None => format!("Asking the rack{}", dots(self.field.time())),
         };
-        let endpoint = self.ran.status.as_ref().filter(|s| s.ready).map(|s| s.endpoint.clone()).unwrap_or_default();
         // The Sparks' graphics cards together, and their memory.
         // Only Sparks that answer count: an old reading of one that is off is not added in.
         let answering: Vec<&live::Reading> = self.rack.as_ref().map(|r| r.device.iter().filter(|d| !self.not_answering(d) && !self.out_of_reach(d)).filter_map(|d| self.lived.get(&d.address)).collect()).unwrap_or_default();
         let (watts, used, total) = answering.iter().fold((0.0, 0.0, 0.0), |a, r| (a.0 + r.watts, a.1 + r.used, a.2 + r.total));
         let sum = if answering.is_empty() { String::new() } else { format!("{watts:.0} W on the graphics cards · {used:.0} of {total:.0} GB memory in use") };
-        let under = [endpoint, sum].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        // The engine's own address is the head's (localhost there): the key below is what other computers use.
+        let under = sum;
         // One thing to do next, said as a button: finish the setup, start a model, or talk to the one that runs.
         // A device that is off or coming back is not a step of the setup: it is asked again by itself.
         let waited = |d: &rack::Device| self.not_answering(d) || self.came_back.contains_key(&d.address) || self.unlocked.is_some() || (self.failed_for_silence(&d.address) && self.there.get(&d.address) != Some(&true));
@@ -5356,7 +5382,7 @@ impl Stage {
             .align_x(Alignment::Center)
             .into()
         } else if serving {
-            let mut next = column![row![act("Chat with it", true, o, pal, Some(Msg::Go(Scene::Chat))), act(if self.open_in { "Open in  ▴" } else { "Open in  ▾" }, false, o, pal, Some(Msg::OpenIn)), act("Stop or measure it", false, o, pal, Some(Msg::Go(Scene::Run)))].spacing(10)].spacing(10).align_x(Alignment::Center);
+            let mut next = column![row![act("Chat with it", true, o, pal, Some(Msg::Go(Scene::Chat))), act(if self.open_in { "Open in  ▴" } else { "Open in  ▾" }, false, o, pal, Some(Msg::OpenIn)), act("Stop or measure it", false, o, pal, Some(Msg::Go(Scene::Run))), act(if self.key_copied.is_some_and(|t| self.field.time() - t < 1.6) { "Key copied" } else { "API" }, false, o, pal, Some(Msg::CopyKey))].spacing(10)].spacing(10).align_x(Alignment::Center);
             if self.open_in {
                 // A session with the running model, in a terminal: Vade's own chat, or a coding agent Vade wires to it.
                 let mut ways = row![].spacing(8);
