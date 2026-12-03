@@ -60,7 +60,7 @@ pub struct Scan {
 }
 
 /// Network cards of DGX Sparks start with this.
-const SPARK_MAC: &str = "4c:bb:47";
+pub(crate) const SPARK_MAC: &str = "4c:bb:47";
 /// Makers of storage boxes, by the start of their network cards' addresses.
 const STORAGE_MACS: [(&str, &str); 6] = [("6c:1f:f7", "UGREEN"), ("00:11:32", "Synology"), ("90:09:d0", "Synology"), ("24:5e:be", "QNAP"), ("00:08:9b", "QNAP"), ("00:50:43", "QNAP")];
 

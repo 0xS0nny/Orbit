@@ -44,6 +44,8 @@ pub struct Jack {
     pub rate: String,
     /// Network cards on it that are not devices of the rack (the rest of the network).
     pub others: usize,
+    /// Of those, DGX Sparks (by their network card): a Spark plugged in that is not in the rack yet.
+    pub new_sparks: usize,
     /// Where it sits on the switch's front, as a share of its width (a switch whose front the
     /// app knows), and whether a cable with a link is in it.
     pub at: Option<f32>,
@@ -69,6 +71,21 @@ pub struct Map<M> {
     pub switch_news: usize,
     /// The switch does not answer on the network.
     pub switch_off: bool,
+}
+
+/// How wide a line of the monospaced font is at a size (its letters are 0.6 of the size wide).
+fn wide(s: &str, size: f32) -> f32 {
+    s.chars().count() as f32 * size * 0.6
+}
+
+/// Words in the room there is: whole, else their last word (`MikroTik CRS312` → `CRS312`), else smaller.
+fn fit(s: &str, room: f32, size: f32) -> (String, f32) {
+    if wide(s, size) <= room {
+        return (s.to_string(), size);
+    }
+    let last = s.rsplit(' ').next().unwrap_or(s);
+    let size = if wide(last, size) <= room { size } else { (room / wide(last, 1.0)).clamp(7.0, size) };
+    (last.to_string(), size)
 }
 
 const UNIT_W: f32 = 132.0;
@@ -186,13 +203,22 @@ impl<M> canvas::Program<M> for Map<M> {
             let known_front = jacks.iter().any(|j| j.at.is_some());
             let (said, said_color) = if self.switch_off { ("switch · not answering", ALERT) } else { ("switch", p.muted) };
             if known_front {
-                // Its name on the free right end of the front, where the maker's mark is.
-                write(&mut f, sw, Text { content: name.clone(), position: Point::new(r.x + r.width * 0.83, r.y + 7.0), color: rgb(p.text, a), size: 12.0.into(), font: MONO, ..Text::default() });
-                write(&mut f, sw, Text { content: said.into(), position: Point::new(r.x + r.width * 0.83, r.y + 22.0), color: rgb(said_color, a), size: 10.5.into(), font: MONO, ..Text::default() });
+                // Its name on the free right end of the front, where the maker's mark is: in the room
+                // that is left there, which a narrow window makes small.
+                let x = r.x + r.width * 0.83;
+                let room = r.x + r.width - 8.0 - x;
+                let (name, name_size) = fit(name, room, 12.0);
+                let (said, said_size) = fit(if self.switch_off && wide(said, 10.5) > room { "not answering" } else { said }, room, 10.5);
+                write(&mut f, sw, Text { content: name, position: Point::new(x, r.y + 7.0), color: rgb(p.text, a), size: name_size.into(), font: MONO, ..Text::default() });
+                write(&mut f, sw, Text { content: said, position: Point::new(x, r.y + 22.0), color: rgb(said_color, a), size: said_size.into(), font: MONO, ..Text::default() });
             } else {
                 write(&mut f, sw, Text { content: name.clone(), position: Point::new(r.x + 14.0, r.y + 7.0), color: rgb(p.text, a), size: 12.5.into(), font: MONO, ..Text::default() });
                 write(&mut f, sw, Text { content: said.into(), position: Point::new(r.x + 14.0, r.y + 22.0), color: rgb(said_color, a), size: 11.0.into(), font: MONO, ..Text::default() });
             }
+            // Under jacks close together (a narrow window) the rates get smaller, all alike, so that
+            // neighbours do not run into each other.
+            let labelled: Vec<(f32, f32)> = jacks.iter().zip(&l.jacks).filter(|(j, _)| j.linked).map(|(j, at)| (at.x, wide(&j.rate.replace("bps", ""), 1.0))).collect();
+            let rate_size = labelled.windows(2).map(|w| ((w[1].0 - w[0].0).abs() - 3.0) / ((w[0].1 + w[1].1) / 2.0)).fold(9.5f32, f32::min).max(6.5);
             for (k, (jack, at)) in jacks.iter().zip(&l.jacks).enumerate() {
                 let used = self.units.iter().any(|u| u.jack == Some(k));
                 let (w, h) = if known_front { (13.0, 12.0) } else { (18.0, 14.0) };
@@ -201,13 +227,18 @@ impl<M> canvas::Program<M> for Map<M> {
                 f.stroke(&Path::rounded_rectangle(Point::new(at.x - w / 2.0, at.y - h / 2.0), Size::new(w, h), 2.0.into()), Stroke::default().with_color(rgb(if used { p.ink3 } else if jack.linked { p.muted } else { p.ink1 }, a)).with_width(1.0));
                 if jack.linked {
                     f.fill(&Path::circle(Point::new(at.x + w / 2.0 - 3.0, at.y - h / 2.0 + 3.0), 1.3), rgb(p.ink3, a));
-                    words(&mut f, &jack.rate.replace("bps", ""), Point::new(at.x, r.y + r.height + 3.0), 9.5, rgb(p.muted, a));
+                    words(&mut f, &jack.rate.replace("bps", ""), Point::new(at.x, r.y + r.height + 3.0), rate_size, rgb(p.muted, a));
                 }
                 if !known_front {
                     words(&mut f, &jack.name, Point::new(at.x, r.y + r.height + 14.0), 10.0, rgb(p.faint, a));
                 }
-                // A jack that leads out of the rack: the rest of the network.
-                if !used && jack.linked && jack.others > 0 {
+                // A Spark on the switch that is not part of the rack yet: said on its jack.
+                if !used && jack.linked && jack.new_sparks > 0 {
+                    let out = Point::new(at.x, r.y - 26.0);
+                    rule(&mut f, sw, Point::new(at.x, at.y - h / 2.0), out, rgb(p.ink3, a), 1.2);
+                    words(&mut f, if jack.new_sparks == 1 { "new Spark" } else { "new Sparks" }, Point::new(at.x, out.y - 14.0), 10.5, rgb(p.sel, a));
+                } else if !used && jack.linked && jack.others > 0 {
+                    // A jack that leads out of the rack: the rest of the network.
                     let out = Point::new(at.x, r.y - 26.0);
                     rule(&mut f, sw, Point::new(at.x, at.y - h / 2.0), out, rgb(p.ink1, a), 1.2);
                     words(&mut f, "network", Point::new(at.x, out.y - 14.0), 10.5, rgb(p.muted, a));
@@ -431,5 +462,18 @@ impl<M> canvas::Program<M> for RingMap {
         }
         out.push(f.into_geometry());
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_name_fits_its_room() {
+        assert_eq!(fit("MikroTik CRS312", 200.0, 12.0), ("MikroTik CRS312".to_string(), 12.0));
+        assert_eq!(fit("MikroTik CRS312", 60.0, 12.0), ("CRS312".to_string(), 12.0));
+        let (s, z) = fit("MikroTik CRS312", 30.0, 12.0);
+        assert!(s == "CRS312" && wide(&s, z) <= 30.0 + 0.01);
     }
 }

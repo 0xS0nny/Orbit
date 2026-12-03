@@ -416,6 +416,8 @@ struct Stage {
     zoom: f32,
     /// When the size last changed: it is said in the middle of the window for a moment.
     zoom_said: Option<Instant>,
+    /// The last step up was refused: the window is too narrow for a larger size.
+    zoom_full: bool,
     drawn: Option<(Size, [u8; 3], [u8; 3])>,
     /// Whether the app takes the desktop theme's colours, and when it looked at the theme last.
     follow_theme: bool,
@@ -641,6 +643,7 @@ impl Stage {
             drawn: None,
             zoom: std::fs::read_to_string(rack::folder().join("zoom")).ok().and_then(|z| z.trim().parse().ok()).filter(|z: &f32| (ZOOMS[0]..=ZOOMS[ZOOMS.len() - 1]).contains(z)).unwrap_or(1.0),
             zoom_said: None,
+            zoom_full: false,
             follow_theme: rack::folder().join("follow-theme").exists(),
             theme_at: Instant::now() - Duration::from_secs(10),
             open_in: false,
@@ -1285,7 +1288,10 @@ impl Stage {
         let pal = self.field.palette().content();
         let devices = self.rack.as_ref().map(|r| r.device.as_slice()).unwrap_or_default();
         let plan = self.plan.lock().unwrap().clone();
-        let known = |mac: &str| devices.iter().any(|d| !d.mac.is_empty() && d.mac.eq_ignore_ascii_case(mac));
+        // A network card of the rack: a device's own, or one of a Spark's fast ports (as the cables look found them).
+        let known = |mac: &str| devices.iter().any(|d| !d.mac.is_empty() && d.mac.eq_ignore_ascii_case(mac)) || self.wired.ports.iter().any(|p| !p.mac.is_empty() && p.mac.eq_ignore_ascii_case(mac));
+        // Sparks the switch sees that the rack does not have yet (a Spark just plugged in).
+        let new_sparks = |macs: &[String]| macs.iter().filter(|m| !known(m) && m.to_lowercase().starts_with(scan::SPARK_MAC)).count();
         let switch = devices.iter().find(|d| d.kind == "switch");
         let news = self.news();
         // A CRS312 is drawn as its front really is: ether1-4, ether5-8, combo1-4, then the management port.
@@ -1297,9 +1303,9 @@ impl Stage {
         };
         let port = |name: &str| plan.as_ref().and_then(|sw| sw.ports.iter().find(|p| p.name == name));
         let jacks: Vec<map::Jack> = if front.is_empty() {
-            plan.iter().flat_map(|sw| sw.ports.iter()).map(|p| map::Jack { name: p.name.clone(), rate: p.rate.clone(), others: p.macs.iter().filter(|m| !known(m)).count(), at: None, linked: true }).collect()
+            plan.iter().flat_map(|sw| sw.ports.iter()).map(|p| map::Jack { name: p.name.clone(), rate: p.rate.clone(), others: p.macs.iter().filter(|m| !known(m)).count(), new_sparks: new_sparks(&p.macs), at: None, linked: true }).collect()
         } else {
-            front.iter().map(|(name, at)| map::Jack { name: name.clone(), rate: port(name).map(|p| p.rate.clone()).unwrap_or_default(), others: port(name).map_or(0, |p| p.macs.iter().filter(|m| !known(m)).count()), at: Some(*at), linked: port(name).is_some() }).collect()
+            front.iter().map(|(name, at)| map::Jack { name: name.clone(), rate: port(name).map(|p| p.rate.clone()).unwrap_or_default(), others: port(name).map_or(0, |p| p.macs.iter().filter(|m| !known(m)).count()), new_sparks: port(name).map_or(0, |p| new_sparks(&p.macs)), at: Some(*at), linked: port(name).is_some() }).collect()
         };
         let mut units: Vec<map::Unit> = devices
             .iter()
@@ -2012,9 +2018,10 @@ impl Stage {
         updates::look_devices_now();
     }
 
-    /// The switch's jacks for the map, asked once a minute at most (it reads only).
+    /// The switch's jacks for the map, asked every 20 seconds at most while the rack page shows
+    /// (a cable plugged in or out, a new device on a jack). It reads only.
     fn read_switch(&mut self) {
-        if self.plan_at.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+        if self.plan_at.is_some_and(|t| t.elapsed() < Duration::from_secs(20)) {
             return;
         }
         let switch = self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.kind == "switch" && (!d.own.is_empty() || !d.user.is_empty() || !d.ssh.is_empty())).cloned());
@@ -2530,6 +2537,9 @@ impl Stage {
                     self.locked_door = door;
                 }
                 self.follow_presence();
+                if self.scene == Scene::Home && self.rack.is_some() {
+                    self.read_switch();
+                }
                 if let Some(s) = self.ran.status.as_ref().filter(|s| s.ready) {
                     let s = s.clone();
                     self.meter.feed(&s);
@@ -3007,7 +3017,7 @@ impl Stage {
                 let was = self.zoom;
                 self.zoom = match step {
                     0 => 1.0,
-                    s if s > 0 => ZOOMS.iter().copied().find(|z| *z > was + 0.01).unwrap_or(was),
+                    s if s > 0 => ZOOMS.iter().copied().find(|z| *z > was + 0.01).filter(|z| self.size.width * was / z >= ZOOM_ROOM).unwrap_or(was),
                     _ => ZOOMS.iter().rev().copied().find(|z| *z < was - 0.01).unwrap_or(was),
                 };
                 if (self.zoom - was).abs() > f32::EPSILON {
@@ -3016,6 +3026,7 @@ impl Stage {
                     self.fit();
                     let _ = std::fs::create_dir_all(rack::folder()).and_then(|_| std::fs::write(rack::folder().join("zoom"), format!("{:.2}", self.zoom)));
                 }
+                self.zoom_full = step > 0 && (self.zoom - was).abs() < f32::EPSILON && was < ZOOMS[ZOOMS.len() - 1];
                 self.zoom_said = Some(Instant::now());
             }
             // Kept as a small file beside the rack file: it is this computer's own choice.
@@ -4557,12 +4568,12 @@ impl Stage {
             row![
                 act("−", false, 1.0, pal, (self.zoom > ZOOMS[0] + 0.01).then_some(Msg::Zoom(-1))),
                 text(format!("{:.0} %", self.zoom * 100.0)).font(MONO).size(WORD).color(rgb(pal.text, 1.0)).width(64).align_x(Alignment::Center),
-                act("+", false, 1.0, pal, (self.zoom < ZOOMS[ZOOMS.len() - 1] - 0.01).then_some(Msg::Zoom(1))),
+                act("+", false, 1.0, pal, ZOOMS.iter().find(|z| **z > self.zoom + 0.01).is_some_and(|z| self.size.width * self.zoom / z >= ZOOM_ROOM).then_some(Msg::Zoom(1))),
                 act("100 %", false, 1.0, pal, ((self.zoom - 1.0).abs() > 0.01).then_some(Msg::Zoom(0))),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
-            small("Everything larger or smaller: text, drawings, buttons. Anywhere in the app: Ctrl + and Ctrl − change it, Ctrl 0 goes back to 100 %. It is this computer's own choice."),
+            small("Everything larger or smaller: text, drawings, buttons. Anywhere in the app: Ctrl + and Ctrl − change it, Ctrl 0 goes back to 100 %. A narrow window allows less than a wide one. It is this computer's own choice."),
         ]
         .spacing(8)
         .width(rect.w.min(720.0));
@@ -5779,7 +5790,8 @@ impl Stage {
         // The size just changed: said in the middle for a moment, then it fades.
         if let Some(t) = self.zoom_said.filter(|t| t.elapsed() < Duration::from_millis(1400)) {
             let a = (1.0 - (t.elapsed().as_secs_f32() - 0.9).max(0.0) / 0.5).clamp(0.0, 1.0);
-            let pill = container(text(format!("{:.0} %", self.zoom * 100.0)).font(MONO).size(LEAD).color(rgb(pal.sel, a)))
+            let said = if self.zoom_full { format!("{:.0} % · the largest for this window's width", self.zoom * 100.0) } else { format!("{:.0} %", self.zoom * 100.0) };
+            let pill = container(text(said).font(MONO).size(if self.zoom_full { WORD } else { LEAD }).color(rgb(pal.sel, a)))
                 .padding([10, 22])
                 .style(move |_| container::Style { background: Some(Background::Color(rgb(pal.ink1, 0.85 * a))), border: Border { color: rgb(pal.faint, a), width: 1.0, radius: 14.0.into() }, ..container::Style::default() });
             layers = layers.push(container(pill).width(Length::Fill).height(Length::Fill).align_x(Alignment::Center).align_y(Alignment::Center));
@@ -6097,6 +6109,9 @@ const HELP: &str = "Orbit: your Sparks, run with Vade. (`orbit` and `orbit-app` 
 
 /// The sizes the app steps through (Ctrl + / Ctrl −, and Setup › Theme).
 const ZOOMS: [f32; 9] = [0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.4, 1.6];
+/// The narrowest the window may become in the app's own units by a larger size: below it the rack's
+/// devices and the line of words run into each other.
+const ZOOM_ROOM: f32 = 760.0;
 
 /// A look at a device that failed because it did not answer (off, starting, or not on the network),
 /// as against one that found something wrong there.
