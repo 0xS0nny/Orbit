@@ -1802,6 +1802,11 @@ impl Stage {
     /// none). The setup may name a Spark by an alias of the head's (`spark-a1b2`) or as the app
     /// reaches it (`user@address`): both are the same Spark.
     fn in_setup(&self, address: &str) -> bool {
+        // A start from here: the Sparks it starts are the setup, whatever Vade's saved one still
+        // says (it names the Sparks of the run before until the start has written the new one).
+        if !self.starting.is_empty() && self.ran.running_jobs().any(|j| j.kind == "start") {
+            return self.starting.contains(&address.to_string());
+        }
         let setup = &self.ran.setup;
         setup.is_empty()
             || self.reach.iter().any(|r| r.device.address == address && setup.contains(&r.name))
@@ -3524,6 +3529,14 @@ impl Stage {
                 if planned {
                     self.starting = self.runners().iter().map(|r| r.device.address.clone()).collect();
                     self.go("start");
+                    // What is shown takes the new Sparks at once; Vade's own setup replaces it at the next look.
+                    if let Some(shared) = &self.run {
+                        let mut v = shared.lock().unwrap();
+                        if v.running_jobs().any(|j| j.kind == "start") {
+                            v.setup = self.starting.clone();
+                            self.ran.setup = self.starting.clone();
+                        }
+                    }
                 } else {
                     self.want_start = true;
                     return self.update(Msg::Plan);
@@ -4856,6 +4869,10 @@ impl Stage {
         let mut f = bar::Facts { locked: self.locked_door.as_ref().and_then(|_| self.head()).map(|h| if h.name.is_empty() { h.address } else { h.name }), away: self.head().filter(|h| self.not_answering(h)).map(|h| if h.name.is_empty() { h.address } else { h.name }), known: self.run.is_some() && status.is_some(), writing: if self.talked.busy { self.talked.per_second } else { 0.0 }, answering: status.as_ref().map_or(0, |s| s.active), ..bar::Facts::default() };
         if let Some(s) = status {
             (f.model, f.ready, f.phase) = (s.model, s.ready, s.phase);
+            // The app's own stop, before Vade says so itself.
+            if self.ran.running_jobs().any(|j| j.kind == "stop") {
+                f.phase = "stopping".to_string();
+            }
         }
         for d in &rack.device {
             if d.kind != "spark" {
@@ -5413,8 +5430,8 @@ impl Stage {
             if stopping {
                 next = next.push(
                     column![
-                        text(format!("Stop {model}? It stops answering: in Chat, in the terminal, and on other computers that use it. You can start it again under Models.")).font(SANS).size(SMALL).color(rgb(pal.text, o)).width(Length::Fill).align_x(Alignment::Center),
-                        row![act("Yes, stop it", true, o, pal, Some(Msg::Stop)), act("Cancel", false, o, pal, Some(Msg::Disarm))].spacing(10),
+                        text(format!("Stop {model}?")).font(SANS).size(SMALL).color(rgb(pal.text, o)).width(Length::Fill).align_x(Alignment::Center),
+                        row![act("Yes", true, o, pal, Some(Msg::Stop)), act("Cancel", false, o, pal, Some(Msg::Disarm))].spacing(10),
                     ]
                     .spacing(8)
                     .align_x(Alignment::Center)
