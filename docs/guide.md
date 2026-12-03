@@ -77,7 +77,8 @@ Setup › Network.
 
 **Setup › Network** shows how this computer reaches the rack right now, what it sees of **Local** (its own
 connection, Wi-Fi or a cable, and how fast each device answers a ping) and of **Tailscale** (this computer
-and the head in your tailnet, a direct path or Tailscale's relay, how fast the head answers), and the choice:
+and the head in your tailnet, a direct path or Tailscale's relay, how fast the head answers), and the choice
+(the pointer on one says what it does):
 
 - **Automatic:** Local while this computer is in the rack's local network, Tailscale when it is not.
 - **Local:** only in the rack's local network.
