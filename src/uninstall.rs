@@ -376,7 +376,7 @@ fn ask(question: &str, hidden: bool) -> String {
     line.trim_end_matches(['\r', '\n']).to_string()
 }
 
-/// `orbit uninstall [--here] [--yes]`: the same as Setup → Uninstall, in the terminal.
+/// `orbit uninstall [--here] [--yes]`: the same as Setup → Devices → Remove Orbit, in the terminal.
 pub fn cli(args: &[String]) -> i32 {
     use std::io::IsTerminal;
     let here_only = args.iter().any(|a| a == "--here");
