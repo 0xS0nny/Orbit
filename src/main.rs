@@ -1806,6 +1806,9 @@ impl Stage {
         setup.is_empty()
             || self.reach.iter().any(|r| r.device.address == address && setup.contains(&r.name))
             || self.vade.head_names.get(address).is_some_and(|n| setup.contains(n))
+            // By the rack's own name for it (`spark-8350`), which is Vade's too: known from the start,
+            // before the look at Vade on the rack has finished.
+            || self.rack.as_ref().is_some_and(|r| r.device.iter().any(|d| d.address == address && !d.name.is_empty() && setup.contains(&d.name)))
             || setup.iter().any(|n| n == address || n.rsplit_once('@').is_some_and(|(_, at)| at == address))
     }
 
