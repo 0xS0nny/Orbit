@@ -76,7 +76,7 @@ pub struct View {
     pub grant_error: Option<String>,
     /// What the installs said, line by line, newest last.
     pub log: Vec<String>,
-    /// The head's own names for the Sparks in its Vade setup (an alias like `spark-e221` in its
+    /// The head's own names for the Sparks in its Vade setup (an alias like `spark-a1b2` in its
     /// SSH config), by the address each stands for.
     pub head_names: BTreeMap<String, String>,
 }

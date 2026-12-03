@@ -36,8 +36,8 @@ pub struct Tail {
     /// This computer in the tailnet: its name and address.
     pub name: String,
     pub address: String,
-    /// The head in the tailnet: found, online, its name (`magen.tail….ts.net`), the path to it
-    /// (`direct 192.168.178.43:41641` or `relay fra`), and a ping's round trip over Tailscale.
+    /// The head in the tailnet: found, online, its name (`head.tail….ts.net`), the path to it
+    /// (`direct 192.168.1.20:41641` or `relay fra`), and a ping's round trip over Tailscale.
     pub head_found: bool,
     pub head_online: bool,
     pub head_name: String,

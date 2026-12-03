@@ -1775,7 +1775,7 @@ impl Stage {
     }
 
     /// Whether a Spark is one of those the head's Vade setup names (all of them when it names
-    /// none). The setup may name a Spark by an alias of the head's (`spark-e221`) or as the app
+    /// none). The setup may name a Spark by an alias of the head's (`spark-a1b2`) or as the app
     /// reaches it (`user@address`): both are the same Spark.
     fn in_setup(&self, address: &str) -> bool {
         let setup = &self.ran.setup;
