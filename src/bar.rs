@@ -28,7 +28,7 @@ pub struct Spark {
     /// Its address, and whether the helper is there to restart or power it off.
     pub address: String,
     pub power: bool,
-    /// "serving", "idle" or "away".
+    /// "serving", "loading" (its model is not ready yet), "stopping", "idle" or "away".
     pub state: &'static str,
     pub reading: Option<crate::live::Reading>,
 }
@@ -143,7 +143,7 @@ fn record(f: &Facts, at_ms: u64, iso: &str) -> Value {
     let share = |x: f32| (f64::from(x).clamp(0.0, 1.0) * 100.0).round() / 100.0;
     let read: Vec<&crate::live::Reading> = f.sparks.iter().filter_map(|s| s.reading.as_ref()).collect();
     let on = running(f);
-    let n = f.sparks.iter().filter(|s| s.state == "serving").count().max(1);
+    let n = f.sparks.iter().filter(|s| matches!(s.state, "serving" | "loading")).count().max(1);
     // The panel writes this line beside the name without shortening it: it has to be short by itself.
     let tier = if on {
         format!("{}{} · {n} Spark{}", title(&f.model), if f.ready { "" } else { " loading" }, if n == 1 { "" } else { "s" })
@@ -242,7 +242,7 @@ pub fn status_cmd() {
         return;
     };
     // The app is not open: one question to the head, nothing about each Spark.
-    let said = rack.device.iter().find(|d| d.address == rack.head).map(|head| output(&mut on_head(head, "timeout 8 vade status --json 2>/dev/null"), None));
+    let said = rack.device.iter().find(|d| d.address == rack.head).map(|head| output(&mut on_head(head, &crate::run::status_cmd()), None));
     let v: Option<Value> = said.as_ref().and_then(|s| s.as_ref().ok()).and_then(|t| serde_json::from_str(t.trim()).ok());
     let mut f = Facts { known: true, ..Facts::default() };
     if let Some(v) = &v {
