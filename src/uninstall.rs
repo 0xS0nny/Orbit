@@ -514,7 +514,7 @@ mod tests {
     #[test]
     fn the_head_comes_last() {
         let dev = |a: &str, k: &str| Device { name: a.into(), address: a.into(), mac: String::new(), kind: k.into(), this: false, user: "u".into(), ssh: String::new(), models: String::new(), own: String::new(), drawing: String::new() };
-        let r = Rack { network: "local".into(), head: "h".into(), energy: Default::default(), head_tailscale: String::new(), remote: Default::default(), device: vec![dev("h", "spark"), dev("sw", "switch"), dev("a", "spark"), dev("n", "storage")] };
+        let r = Rack { network: "local".into(), way: String::new(), head: "h".into(), energy: Default::default(), head_tailscale: String::new(), remote: Default::default(), device: vec![dev("h", "spark"), dev("sw", "switch"), dev("a", "spark"), dev("n", "storage")] };
         let names: Vec<String> = order(&r).into_iter().map(|d| d.address).collect();
         assert_eq!(names, ["a", "n", "sw", "h"]);
         assert!(parts(&r.device[0], true).contains("keeper") && parts(&r.device[1], false).contains("imported"));
