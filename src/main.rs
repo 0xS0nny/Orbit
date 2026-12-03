@@ -390,8 +390,8 @@ struct Stage {
     /// Setup › Network: what was seen of Local and Tailscale, and when it was last asked.
     route: net::Shared,
     route_at: Instant,
-    /// `--network`: Setup › Network was opened by itself once (for pictures).
-    network_opened: bool,
+    /// `--page NAME`: that Setup page was opened by itself once (for pictures).
+    page_opened: bool,
     way_hover: Option<&'static str>,
     wires: Option<cables::Shared>,
     wired: cables::View,
@@ -631,7 +631,7 @@ impl Stage {
             net: Arc::new(Mutex::new(None)),
             route: net::Shared::default(),
             route_at: Instant::now(),
-            network_opened: false,
+            page_opened: false,
             way_hover: None,
             wires: None,
             wired: cables::View::default(),
@@ -2503,8 +2503,19 @@ impl Stage {
                 if self.scene == Scene::Home && self.keep.is_none() && self.run.is_some() && !self.ran.checking && std::env::args().any(|a| a == "--history") {
                     self.history();
                 }
-                if self.scene == Scene::Home && self.run.is_some() && !self.ran.checking && std::env::args().any(|a| a == "--network") && !std::mem::replace(&mut self.network_opened, true) {
-                    return self.update(Msg::Go(Scene::Network));
+                if self.scene == Scene::Home && self.run.is_some() && !self.ran.checking && !self.page_opened {
+                    let args: Vec<String> = std::env::args().collect();
+                    let page = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).and_then(|p| match p.as_str() {
+                        "network" => Some(Scene::Network),
+                        "cables" => Some(Scene::Cables),
+                        "theme" => Some(Scene::Theme),
+                        "vade" => Some(Scene::Engine),
+                        _ => None,
+                    });
+                    if let Some(page) = page {
+                        self.page_opened = true;
+                        return self.update(Msg::Go(page));
+                    }
                 }
                 if self.scene == Scene::Home && self.wires.is_none() && self.run.is_some() && !self.ran.checking && std::env::args().any(|a| a == "--wires") {
                     self.cables();
@@ -4974,7 +4985,7 @@ impl Stage {
             }
             None => column![mono(if asked { "This computer is not in the rack's local network now.".to_string() } else { "asking…".to_string() }, pal.text)],
         };
-        let mut devices = column![].spacing(2);
+        let mut devices = column![].spacing(6);
         for d in &l.devices {
             devices = devices.push(row![
                 text(d.name.clone()).font(MONO).size(SMALL).color(rgb(pal.text, 1.0)).width(Length::Fill),
@@ -4982,10 +4993,10 @@ impl Stage {
                 text(ms(d.ms)).font(MONO).size(SMALL).color(rgb(if d.ms.is_some() { pal.ink3 } else { pal.faint }, 1.0)).width(72),
             ].spacing(8));
         }
-        let local = column![label("LOCAL"), card, Space::with_height(4), devices].spacing(6).width(Length::FillPortion(6));
+        let local = column![label("LOCAL"), card, Space::with_height(6), devices].spacing(10).width(Length::FillPortion(6));
 
         // Tailscale: this computer, then the head.
-        let mut tail = column![label("TAILSCALE")].spacing(6).width(Length::FillPortion(5));
+        let mut tail = column![label("TAILSCALE")].spacing(10).width(Length::FillPortion(5));
         if !l.tail.installed || !l.tail.running {
             tail = tail.push(mono(if !asked { "asking…".to_string() } else if !l.tail.installed { "Not installed on this computer.".to_string() } else { "Installed, not connected on this computer.".to_string() }, pal.text));
         } else {
@@ -5008,22 +5019,22 @@ impl Stage {
             for x in [&l.tail.head_name, &rack.head_tailscale].into_iter().filter(|x| !x.is_empty()) {
                 it = it.push(mono(x.clone(), pal.muted));
             }
-            tail = tail.push(Space::with_height(4)).push(it.push(mono(state, colour)));
+            tail = tail.push(Space::with_height(6)).push(it.push(mono(state, colour)));
             tail = tail.push(small(format!("Only {head} is reached over Tailscale; it reaches the other devices itself. Direct is about as fast as Local; a relay is slower.")));
         }
 
         let mut body = column![
-            label("RIGHT NOW"),
-            mono(now, pal.text),
-            Space::with_height(12),
-            label("HOW THIS COMPUTER REACHES THE RACK"),
-            choice,
-            small(explained),
-            small(format!("Kept on this computer only: nothing changes on {head} or the other devices.")),
-            Space::with_height(12),
-            row![local, tail].spacing(32),
+            column![label("RIGHT NOW"), mono(now, pal.text)].spacing(10),
+            column![
+                label("HOW THIS COMPUTER REACHES THE RACK"),
+                choice,
+                column![small(explained), small(format!("Kept on this computer only: nothing changes on {head} or the other devices."))].spacing(6),
+            ]
+            .spacing(12),
+            row![local, tail].spacing(48),
         ]
-        .spacing(8)
+        .spacing(30)
+        .padding(iced::Padding { top: 8.0, ..iced::Padding::ZERO })
         .width(width);
         if let Some(n) = &self.note {
             body = body.push(small(n.clone()));
@@ -5293,32 +5304,43 @@ impl Stage {
         .into()
     }
 
+    /// Setup › Cables: the ring as drawn, Vade's check, what the cabling allows, then one box per
+    /// cable with its two rails (ports, addresses, health, a speed test), and the addresses to set.
     fn cables_view(&self) -> Element<'_, Msg> {
         let pal = self.field.palette().content();
         let rect = self.search_rect();
-        let width = rect.w.min(980.0);
+        let width = (self.size.width - 120.0).clamp(rect.w.min(520.0), 860.0);
         let v = &self.wired;
-        let label = |s: &'static str| text(s).font(MONO).size(SMALL).color(rgb(pal.ink3, 1.0));
+        let label = |s: String| text(s).font(MONO).size(SMALL).color(rgb(pal.ink3, 1.0));
         let small = |s: String| text(s).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0));
-        let mut body = column![].spacing(6).width(width);
+        let mono = |s: String, c: [u8; 3]| text(s).font(MONO).size(SMALL).color(rgb(c, 1.0));
+        let quiet = |t: String, m: Option<Msg>| {
+            let live = m.is_some();
+            button(text(t).font(MONO).size(SMALL)).padding([0, 6]).on_press_maybe(m).style(move |_, status| button::Style {
+                background: None,
+                text_color: rgb(if !live { pal.faint } else if matches!(status, button::Status::Hovered) { pal.sel } else { pal.ink3 }, 1.0),
+                ..button::Style::default()
+            })
+        };
+        let mut body = column![].spacing(22).width(width);
         if v.looking {
             body = body.push(small("asking every Spark what it sees on its fast ports…".into()));
             return container(container(body).width(Length::Fill).align_x(Alignment::Center)).width(Length::Fill).height(rect.h).into();
         }
+        // The Sparks in the order the cables join them, so the ring is drawn as a ring.
+        let mut names: Vec<String> = vec![];
+        let host = |i: usize| v.ports.get(i).map(|p| p.host.clone()).unwrap_or_default();
+        let mut at = v.links.first().map(|(i, _)| host(*i)).unwrap_or_default();
+        while !at.is_empty() && !names.contains(&at) {
+            names.push(at.clone());
+            at = v.links.iter().filter_map(|(i, j)| if host(*i) == at { Some(host(*j)) } else if host(*j) == at { Some(host(*i)) } else { None }).find(|h| !names.contains(h)).unwrap_or_default();
+        }
+        for p in &v.ports {
+            if !names.contains(&p.host) {
+                names.push(p.host.clone());
+            }
+        }
         if !v.links.is_empty() {
-            // The Sparks in the order the cables join them, so the ring is drawn as a ring.
-            let mut names: Vec<String> = vec![];
-            let host = |i: usize| v.ports.get(i).map(|p| p.host.clone()).unwrap_or_default();
-            let mut at = v.links.first().map(|(i, _)| host(*i)).unwrap_or_default();
-            while !at.is_empty() && !names.contains(&at) {
-                names.push(at.clone());
-                at = v.links.iter().filter_map(|(i, j)| if host(*i) == at { Some(host(*j)) } else if host(*j) == at { Some(host(*i)) } else { None }).find(|h| !names.contains(h)).unwrap_or_default();
-            }
-            for p in &v.ports {
-                if !names.contains(&p.host) {
-                    names.push(p.host.clone());
-                }
-            }
             let cables: Vec<map::Cable> = v
                 .links
                 .iter()
@@ -5335,125 +5357,176 @@ impl Stage {
                 })
                 .collect();
             let lit = self.ran.status.as_ref().is_some_and(|s| s.ready);
-            body = body.push(container(canvas(map::RingMap { pal, sparks: names, cables, serving: lit, active: lit && (self.ran.status.as_ref().is_some_and(|s| s.active > 0) || self.talked.busy), time: self.field.time() }).width(Length::Fixed(width.min(720.0))).height(300)).width(Length::Fill).align_x(Alignment::Center));
-            body = body.push(small("Each line is one fast cable's rail between two Sparks, with its speed. Two lines side by side: both rails of one cable. A line marked \"check\" has ends that do not match; the list below says why.".into()));
+            body = body.push(column![
+                container(canvas(map::RingMap { pal, sparks: names.clone(), cables, serving: lit, active: lit && (self.ran.status.as_ref().is_some_and(|s| s.active > 0) || self.talked.busy), time: self.field.time() }).width(Length::Fixed(width.min(720.0))).height(280)).width(Length::Fill).align_x(Alignment::Center),
+                container(small("Each line is one rail of a fast cable, with its speed; a cable has two. A line marked \u{201c}check\u{201d} needs a look: its box below says why.".into())).width(Length::Fill).align_x(Alignment::Center),
+            ].spacing(6));
         }
         if let Some(e) = &v.error {
             body = body.push(small(e.clone()));
         }
-        // Vade's own check of the cabling, in its words: what it needs for models over several Sparks.
-        if let Some(vc) = &self.vade_cable {
-            body = body.push(label("VADE'S CABLE CHECK"));
-            body = body.push(match vc.lock().unwrap().clone() {
-                None => small("Vade checks the cables (ports, which port sees which, a ping over each rail)…".into()),
-                Some(Ok(c)) if c.ok => text(format!("All right · {} links · in this order: {}", c.links, c.order.join(" → "))).font(MONO).size(SMALL).color(rgb(pal.ink3, 1.0)),
-                Some(Ok(c)) => text(format!("Not right: {}", if c.faults.is_empty() { "Vade did not say why".to_string() } else { c.faults.join(" · ") })).font(MONO).size(SMALL).color(rgb(pal.sel, 1.0)),
-                Some(Err(e)) => small(e),
-            });
-        }
+
+        // The check: Vade's own words, and the rails that have what it asks for.
         let fine = v.links.iter().filter(|(i, j)| cables::verdict(&v.ports[*i], &v.ports[*j]).is_ok()).count();
-        body = body.push(label("WHAT GOES WHERE"));
+        let mut check = column![label("CHECK".into())].spacing(8);
+        if let Some(vc) = &self.vade_cable {
+            let said: Element<'_, Msg> = match vc.lock().unwrap().clone() {
+                None => small("Vade checks the cables (ports, which port sees which, a ping over each rail)…".into()).into(),
+                Some(Ok(c)) if c.ok => column![mono(format!("Vade: all right · {} links", c.links), pal.ink3), small(format!("The ring: {}", c.order.join(" → ")))].spacing(4).into(),
+                Some(Ok(c)) => mono(format!("Vade: not right: {}", if c.faults.is_empty() { "it did not say why".to_string() } else { c.faults.join(" · ") }), pal.sel).into(),
+                Some(Err(e)) => small(e).into(),
+            };
+            check = check.push(said);
+        }
         if v.links.is_empty() {
-            body = body.push(small("No Spark sees another on a fast port. A cable shows up here once both ends are plugged in and the link is up.".into()));
+            check = check.push(small("No Spark sees another on a fast port. A cable shows up here once both ends are plugged in and the link is up.".into()));
+        } else {
+            let unplugged = v.ports.iter().filter(|p| !p.up).count();
+            check = check.push(small(format!("{fine} of {} rails have what Vade asks for: an address at both ends in a subnet of their own, MTU 9000, the same speed.{}", v.links.len(), if unplugged > 0 { format!(" {unplugged} fast ports have no link.") } else { String::new() })));
         }
-        let mut table = column![].spacing(8);
-        let live = &self.cable_now;
-        for (k, (i, j)) in v.links.iter().enumerate() {
-            let (a, b) = (&v.ports[*i], &v.ports[*j]);
-            let end = |p: &cables::Port| format!("{} {}{}", p.host, p.name, if p.ip.is_empty() { String::new() } else { format!(" {}", p.ip) });
-            let (state, colour) = match cables::verdict(a, b) {
-                Ok(()) => (format!("{} Gb/s · MTU {} · ok", a.speed / 1000, a.mtu), pal.ink3),
-                Err(why) => (why, pal.text),
-            };
-            // Its health, from both ends: a link slower than its ports can go, errors, drops.
-            let health = |p: &cables::Port| live.health.get(&(p.spark.clone(), p.name.clone())).copied().unwrap_or((0, 0));
-            let (ea, da) = health(a);
-            let (eb, db) = health(b);
-            let mut notes: Vec<String> = vec![];
-            if a.up && a.speed > 0 && a.speed < 200_000 {
-                notes.push(format!("runs at {} Gb/s, not 200: reseat or swap the cable", a.speed / 1000));
-            }
-            if ea + eb > 0 {
-                notes.push(format!("{} errors", ea + eb));
-            }
-            // Each port counts its first link after the Spark starts (down, then up): only more is a drop.
-            let drops = (da.saturating_sub(2) + db.saturating_sub(2)) / 2;
-            if drops > 0 {
-                notes.push(format!("the link dropped {drops} time{} since start", if drops == 1 { "" } else { "s" }));
-            }
-            let now = match live_rate(live, a) {
-                Some(r) if r > 1e6 => format!("now {:.2} GB/s", r / 1e9),
-                Some(_) => "quiet now".to_string(),
-                None => "…".to_string(),
-            };
-            let key = cables::test_key(a, b);
-            let testing = live.testing.as_deref() == Some(key.as_str());
-            let tested = live.tests.get(&key).map(|t| format!("test: {t}"));
-            let health_line = if notes.is_empty() { "healthy".to_string() } else { notes.join(" · ") };
-            let second = row![
-                text(now).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0)).width(130),
-                text(health_line).font(MONO).size(SMALL).color(rgb(if notes.is_empty() { pal.muted } else { pal.sel }, 1.0)).width(Length::Fill),
-                text(if testing { format!("testing{}", dots(self.field.time())) } else { tested.unwrap_or_default() }).font(MONO).size(SMALL).color(rgb(pal.ink3, 1.0)),
-                act("Test speed", false, 1.0, pal, (live.testing.is_none() && cables::verdict(a, b).is_ok()).then_some(Msg::CableTest(k))),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center);
-            table = table.push(column![
-                row![text(end(a)).font(MONO).size(SMALL).color(rgb(pal.text, 1.0)).width(300), text("↔").font(MONO).size(SMALL).color(rgb(pal.faint, 1.0)), text(end(b)).font(MONO).size(SMALL).color(rgb(pal.text, 1.0)).width(300), text(state).font(MONO).size(SMALL).color(rgb(colour, 1.0))].spacing(10),
-                container(second).padding(iced::Padding { top: 0.0, left: 16.0, right: 0.0, bottom: 0.0 }),
-            ].spacing(3));
-        }
-        body = body.push(table);
-        let unplugged = v.ports.iter().filter(|p| !p.up).count();
-        body = body.push(small(format!("{} of {} cable rails have what Vade asks for (an address at both ends in a subnet of their own, MTU 9000, the same speed).{} A speed test sends 4 GiB over the cable, nothing written to disk.", fine, v.links.len(), if unplugged > 0 { format!(" {unplugged} fast ports have no link.") } else { String::new() })));
+        body = body.push(check);
+
         // What this cabling allows: Vade runs a model on 1, 2, 4 or 8 Sparks, the Sparks of more
         // than one joined by cables.
         if !v.links.is_empty() {
             let (pairs, ring) = cables::allows(v);
             let sparks = self.sparks().len();
-            body = body.push(Space::with_height(8)).push(label("WHAT YOUR CABLING ALLOWS"));
-            let mut said = vec![format!("One Spark: any of the {sparks}.")];
-            if pairs.is_empty() {
-                said.push("Two Sparks: no pair is ready yet (fix the cables listed above first).".into());
-            } else {
-                said.push(format!("Two Sparks: {} (each pair joined by its own cable).", pairs.iter().map(|(a, b)| format!("{a} + {b}")).collect::<Vec<_>>().join(" · ")));
+            let mut allows = column![label("WHAT YOUR CABLING ALLOWS".into())].spacing(6);
+            let ready = |yes: bool| mono(if yes { "yes".into() } else { "not yet".into() }, if yes { pal.ink3 } else { pal.faint });
+            let line = |what: String, yes: bool, how: String| row![mono(what, pal.text).width(130), ready(yes).width(70), small(how).width(Length::Fill)].spacing(10);
+            allows = allows.push(line("One Spark".into(), sparks > 0, format!("any of the {sparks}")));
+            allows = allows.push(line("Two Sparks".into(), !pairs.is_empty(), if pairs.is_empty() { "no pair is ready: see the cables below".into() } else { pairs.iter().map(|(a, b)| format!("{a} + {b}")).collect::<Vec<_>>().join(" · ") }));
+            if sparks >= 4 {
+                let (yes, how) = match ring {
+                    Some(n) if n == 4 || n == 8 => (true, format!("all {n} in one closed ring")),
+                    Some(n) => (false, format!("{n} form a ring, but Vade runs models on 1, 2, 4 or 8 Sparks")),
+                    None => (false, "the cables do not close a ring over all of them".into()),
+                };
+                allows = allows.push(line(format!("{} together", if sparks >= 8 && ring == Some(8) { "Eight" } else { "Four" }), yes, how));
             }
-            said.push(match ring {
-                Some(n) if n == 4 || n == 8 => format!("All {n} together: yes, they form one closed ring."),
-                Some(n) => format!("All {n} together form a ring, but Vade runs models on 1, 2, 4 or 8 Sparks."),
-                None if sparks >= 4 => "Four together: not yet. The cables do not close a ring over all of them.".into(),
-                None => String::new(),
-            });
-            for line in said.into_iter().filter(|l| !l.is_empty()) {
-                body = body.push(small(line));
-            }
+            body = body.push(allows);
         }
+
+        // One box per cable (two Sparks), its rails under it, in the ring's order.
+        if !v.links.is_empty() {
+            let live = &self.cable_now;
+            let at = |h: &str| names.iter().position(|n| n == h).unwrap_or(usize::MAX);
+            let mut groups: Vec<((String, String), Vec<usize>)> = vec![];
+            for (k, (i, j)) in v.links.iter().enumerate() {
+                let (a, b) = (&v.ports[*i], &v.ports[*j]);
+                let pair = if at(&a.host) <= at(&b.host) { (a.host.clone(), b.host.clone()) } else { (b.host.clone(), a.host.clone()) };
+                match groups.iter_mut().find(|(p, _)| *p == pair) {
+                    Some((_, ks)) => ks.push(k),
+                    None => groups.push((pair, vec![k])),
+                }
+            }
+            // Around the ring: the cable that closes it last.
+            groups.sort_by_key(|((x, y), _)| {
+                let (p, q) = (at(x), at(y));
+                if q == p + 1 { p } else { usize::MAX - 1 }
+            });
+            let mut boxes = column![label(format!("THE CABLES · {}", groups.len()))].spacing(10);
+            for ((x, y), ks) in &groups {
+                let rails: Vec<(&cables::Port, &cables::Port, usize)> = ks.iter().map(|k| {
+                    let (i, j) = v.links[*k];
+                    let (a, b) = (&v.ports[i], &v.ports[j]);
+                    if a.host == *x { (a, b, *k) } else { (b, a, *k) }
+                }).collect();
+                let bad = rails.iter().find_map(|(a, b, _)| cables::verdict(a, b).err());
+                let (a0, _, _) = rails[0];
+                let summary = match &bad {
+                    None => (format!("{} Gb/s · MTU {} · ok", a0.speed / 1000, a0.mtu), pal.ink3),
+                    Some(_) => ("check".to_string(), pal.sel),
+                };
+                let mut card = column![row![
+                    text(format!("{x}  ↔  {y}")).font(MONO).size(WORD).color(rgb(pal.text, 1.0)),
+                    Space::with_width(Length::Fill),
+                    mono(summary.0, summary.1),
+                ].align_y(Alignment::Center)].spacing(6);
+                if rails.len() == 1 {
+                    card = card.push(small("Only one rail of this cable has a link: the cable may sit loose, or it is a cable with one rail.".into()));
+                }
+                for (a, b, k) in rails {
+                    let ip = |p: &cables::Port| p.ip.split('/').next().unwrap_or("").to_string();
+                    let end = |p: &cables::Port| if p.ip.is_empty() { p.name.clone() } else { format!("{} {}", p.name, ip(p)) };
+                    // Its health, from both ends: a link slower than its ports can go, errors, drops.
+                    let health = |p: &cables::Port| live.health.get(&(p.spark.clone(), p.name.clone())).copied().unwrap_or((0, 0));
+                    let (ea, da) = health(a);
+                    let (eb, db) = health(b);
+                    let mut trouble: Vec<String> = vec![];
+                    if let Err(why) = cables::verdict(a, b) {
+                        trouble.push(why);
+                    }
+                    if a.up && a.speed > 0 && a.speed < 200_000 {
+                        trouble.push(format!("runs at {} Gb/s, not 200: reseat or swap the cable", a.speed / 1000));
+                    }
+                    if ea + eb > 0 {
+                        trouble.push(format!("{} errors", ea + eb));
+                    }
+                    // Each port counts its first link after the Spark starts (down, then up): only more is a drop.
+                    let drops = (da.saturating_sub(2) + db.saturating_sub(2)) / 2;
+                    if drops > 0 {
+                        trouble.push(format!("dropped {drops} time{} since start", if drops == 1 { "" } else { "s" }));
+                    }
+                    let key = cables::test_key(a, b);
+                    let testing = live.testing.as_deref() == Some(key.as_str());
+                    let mut state: Vec<String> = vec![match live_rate(live, a) {
+                        Some(r) if r > 1e6 => format!("{:.2} GB/s now", r / 1e9),
+                        Some(_) => "quiet".to_string(),
+                        None => "…".to_string(),
+                    }];
+                    if trouble.is_empty() {
+                        state.push("healthy".into());
+                    }
+                    if let Some(t) = live.tests.get(&key) {
+                        state.push(format!("test: {t}"));
+                    }
+                    let ok = cables::verdict(a, b).is_ok();
+                    let test = if testing { mono(format!("testing{}", dots(self.field.time())), pal.ink3).into() } else { Element::from(quiet("Test speed".into(), (live.testing.is_none() && ok).then_some(Msg::CableTest(k)))) };
+                    let mut rail = column![row![
+                        mono(format!("{}  ↔  {}", end(a), end(b)), pal.muted).width(Length::Fill),
+                        mono(state.join(" · "), pal.muted),
+                        test,
+                    ].spacing(12).align_y(Alignment::Center)].spacing(2);
+                    if !trouble.is_empty() {
+                        rail = rail.push(mono(trouble.join(" · "), pal.sel));
+                    }
+                    card = card.push(rail);
+                }
+                boxes = boxes.push(container(card).padding([10, 14]).width(Length::Fill).style(move |_| boxed(pal, false)));
+            }
+            boxes = boxes.push(small("Every cable has two rails (two network cards share one socket). A speed test sends 4 GiB over one rail; nothing is written to disk.".into()));
+            body = body.push(boxes);
+        }
+
         let plan = cables::propose(v, 77);
         if !plan.is_empty() {
-            body = body.push(Space::with_height(8)).push(label("ADDRESSES FOR THE CABLES THAT HAVE NONE"));
-            let mut lines = column![].spacing(2);
+            let mut set = column![label("ADDRESSES FOR THE CABLES THAT HAVE NONE".into())].spacing(8);
+            let mut lines = column![].spacing(3);
             for (spark, ports) in &plan {
                 let host = v.ports.iter().find(|p| p.spark == *spark).map(|p| p.host.clone()).unwrap_or_else(|| spark.clone());
                 for (port, ip) in ports {
-                    lines = lines.push(text(format!("{host}  {port}  {ip}  MTU 9000")).font(MONO).size(SMALL).color(rgb(pal.text, 1.0)));
+                    lines = lines.push(row![mono(host.clone(), pal.text).width(140), mono(port.clone(), pal.muted).width(150), mono(format!("{ip}  MTU 9000"), pal.text)].spacing(10));
                 }
             }
-            body = body.push(lines);
+            set = set.push(lines);
             let lacking: Vec<String> = plan.keys().filter(|s| !v.helper.contains(*s)).map(|s| v.ports.iter().find(|p| p.spark == *s).map(|p| p.host.clone()).unwrap_or_else(|| s.clone())).collect();
-            body = body.push(small("Following Vade's network guide: each rail of each cable gets a /24 of its own, .1 at the port-0 end and .2 at the port-1 end, none of them a subnet any Spark already uses. Setting them writes /etc/netplan/60-orbit-app-ring.yaml on each Spark through the helper and applies it; the Sparks' ordinary network is not touched.".into()));
+            set = set.push(small("Following Vade's network guide: each rail of each cable gets a /24 of its own, .1 at the port-0 end and .2 at the port-1 end, none of them a subnet any Spark already uses. Setting them writes /etc/netplan/60-orbit-app-ring.yaml on each Spark through the helper and applies it; the Sparks' ordinary network is not touched.".into()));
             if lacking.is_empty() {
                 let armed = self.armed.as_deref() == Some("cables");
-                body = body.push(if armed { look::sure("Set these addresses", true, pal, v.doing.is_none().then_some(Msg::CablesSet)) } else { act("Set these addresses", true, 1.0, pal, v.doing.is_none().then_some(Msg::CablesSet)) });
+                set = set.push(if armed { look::sure("Set these addresses", true, pal, v.doing.is_none().then_some(Msg::CablesSet)) } else { act("Set these addresses", true, 1.0, pal, v.doing.is_none().then_some(Msg::CablesSet)) });
             } else {
-                body = body.push(small(format!("Setting them needs the helper on {}: click that Spark and install it first.", lacking.join(", "))));
+                set = set.push(small(format!("Setting them needs the helper on {}: click that Spark and install it first.", lacking.join(", "))));
             }
+            body = body.push(set);
         }
+        let mut end = column![].spacing(8);
         if let Some(line) = v.doing.as_ref().map(|d| format!("{d}…")).or(v.said.clone()) {
-            body = body.push(small(line));
+            end = end.push(small(line));
         }
-        body = body.push(Space::with_height(6)).push(act("Look again", false, 1.0, pal, v.doing.is_none().then_some(Msg::Go(Scene::Cables))));
-        // One page that scrolls as a whole.
-        container(scrollable(container(body).width(Length::Fill).align_x(Alignment::Center)).height(rect.h)).width(Length::Fill).into()
+        body = body.push(end.push(act("Look again", false, 1.0, pal, v.doing.is_none().then_some(Msg::Go(Scene::Cables)))));
+        // One page that scrolls as a whole, with room under its end.
+        container(scrollable(container(column![body, Space::with_height(16)]).width(Length::Fill).align_x(Alignment::Center)).height(rect.h)).width(Length::Fill).into()
     }
 
     fn history_view(&self) -> Element<'_, Msg> {
@@ -6061,7 +6134,7 @@ impl Stage {
         use engine::{Access, State as Vade};
         let pal = self.field.palette().content();
         let rect = self.search_rect();
-        let width = rect.w.min(900.0);
+        let width = (self.size.width - 120.0).clamp(rect.w.min(520.0), 900.0);
         let label = |s: &'static str| text(s).font(MONO).size(SMALL).color(rgb(pal.ink3, 1.0));
         let small = |s: String| text(s).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0)).width(width);
         let v = &self.vade;
@@ -6079,13 +6152,13 @@ impl Stage {
         let line = |kind: Shape, name: String, address: String, state: (String, [u8; 3]), under: String, action: Element<'static, Msg>, on: bool| {
             let content = row![
                 canvas(Icon { kind, pal, shown: 1.0, lit: on, outline: false }).width(62).height(28),
-                column![text(name).font(MONO).size(BODY).color(rgb(pal.text, 1.0)), text(address).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0))].width(200),
+                column![text(name).font(MONO).size(BODY).color(rgb(pal.text, 1.0)), text(address).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0))].width(150),
                 column![text(state.0).font(MONO).size(WORD).color(rgb(state.1, 1.0)), text(under).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0))].width(Length::Fill),
-                container(action).width(170).align_x(Alignment::End),
+                container(action).align_x(Alignment::End),
             ]
             .spacing(14)
             .align_y(Alignment::Center);
-            container(content).width(width).padding([4, 14]).style(move |_| boxed(pal, on))
+            container(content).width(width).padding([8, 14]).style(move |_| boxed(pal, on))
         };
         let action = |state: &Vade, free: bool, key: String, msg: Msg| -> Element<'static, Msg> {
             let armed = self.armed.as_deref() == Some(key.as_str());
@@ -6095,7 +6168,7 @@ impl Stage {
                 _ => Space::new(0, 0).into(),
             }
         };
-        let mut rows = column![].spacing(6);
+        let mut rows = column![].spacing(10);
         // A head that is not a Spark stands first: Vade's commands run there.
         if let (Some(h), Some(state)) = (head, &v.head_state) {
             let under = if v.head_system.is_empty() { "runs the rack".to_string() } else { format!("runs the rack · {}", v.head_system) };
@@ -6108,10 +6181,11 @@ impl Stage {
                 (_, true) => "runs the rack".to_string(),
                 (Access::None, _) => String::new(),
                 (Access::Checking, _) => "asking the head…".to_string(),
-                (Access::Yes(as_what), _) => format!("the head reaches it as {as_what}"),
+                // The address stands beside it already: the user is what is new.
+                (Access::Yes(as_what), _) => format!("the head logs in as {}", as_what.split('@').next().unwrap_or(as_what)),
                 (Access::No(why), _) => format!("the head cannot reach it: {why}"),
             };
-            let under = if n.busy > 0 { format!("{reach} · its graphics card is in use") } else { reach };
+            let under = if n.busy > 0 { format!("{reach} · graphics card in use") } else { reach };
             let on = n.state == Vade::Current && (is_head || matches!(n.access, Access::Yes(_)));
             let act_here = action(&n.state, n.busy == 0, format!("install {}", n.device.address), Msg::Install(n.device.address.clone()));
             rows = rows.push(line(Shape::Spark, n.device.name.clone(), n.device.address.clone(), say(&n.state, &n.vade), under, act_here, on));
@@ -6119,7 +6193,7 @@ impl Stage {
         let unreached = v.nodes.iter().filter(|n| matches!(n.access, Access::No(_))).count();
         let working = |s: &Vade| matches!(s, Vade::Checking | Vade::Working(_));
         let busy = v.nodes.iter().any(|n| working(&n.state) || n.access == Access::Checking) || v.head_state.as_ref().is_some_and(working) || v.granting.is_some();
-        let mut body = column![container(rows).width(width)].spacing(7).align_x(Alignment::Center).width(Length::Fill);
+        let mut body = column![container(rows).width(width)].spacing(14).padding(iced::Padding { top: 6.0, ..iced::Padding::ZERO }).align_x(Alignment::Center).width(Length::Fill);
         body = body.push(small(format!("On a Spark, install and update run Vade's own installer ({}). It needs no sudo, but it does need an idle graphics card.", engine::INSTALLER)));
         if head.is_some() && !v.head_is_spark() && v.head_state.as_ref().is_some_and(|s| matches!(s, Vade::Missing | Vade::Old)) {
             body = body.push(small(if v.head_takes_build() {

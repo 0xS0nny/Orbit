@@ -195,7 +195,7 @@ In a second profile (`ORBIT_APP_HOME`), step 2 removes only that profile's files
 | `--welcome` | Show the welcome although a rack is declared |
 | `--scan` | The network search in the terminal, no window |
 | `--bench [W H SCALE]`, `--still FILE` | The cost of the background, and one picture of it |
-| `--find`, `--declare`, `--prepare`, `--engine`, `--run`, `--plan`, `--cables`, `--device ADDRESS`, `--chat TEXT`, `--history`, `--network`, `--wires`, `--words`, `--show WORD` | Go to a screen or do one reading thing by itself; used for screenshots |
+| `--find`, `--declare`, `--prepare`, `--engine`, `--run`, `--plan`, `--cables`, `--device ADDRESS`, `--chat TEXT`, `--history`, `--page network|cables|theme|vade`, `--wires`, `--words`, `--show WORD` | Go to a screen or do one reading thing by itself; used for screenshots |
 
 ## Not built yet
 
