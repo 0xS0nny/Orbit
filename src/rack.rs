@@ -140,11 +140,27 @@ fn at_home(rack: &Rack) -> bool {
             }
         }
     }
-    // A Spark (or else any other device) at its home address: an answer, even a refusal, means home.
-    let probe = rack.device.iter().filter(|d| d.address != rack.head && !d.this).min_by_key(|d| d.kind != "spark").map(|d| d.address.clone());
-    let home = probe.and_then(|ip| format!("{ip}:22").parse::<std::net::SocketAddr>().ok()).is_some_and(|at| match std::net::TcpStream::connect_timeout(&at, Duration::from_millis(900)) {
-        Ok(_) => true,
-        Err(e) => e.kind() == std::io::ErrorKind::ConnectionRefused,
+    // Any device of the rack at its home address, all asked at once: an answer, even a refusal,
+    // means home. Not one Spark alone: with the Sparks off this computer would think itself away
+    // and look for everything through a head that may be off too. The head is only pinged (its
+    // firewall may count new SSH connections).
+    let home = std::thread::scope(|s| {
+        let asks: Vec<_> = rack
+            .device
+            .iter()
+            .filter(|d| !d.this)
+            .map(|d| {
+                let (ip, head) = (d.address.clone(), d.address == rack.head);
+                s.spawn(move || {
+                    let ping = std::process::Command::new("ping").args(["-c", "1", "-W", "1", "-n", "-q", &ip]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+                    ping || (!head && format!("{ip}:22").parse::<std::net::SocketAddr>().ok().is_some_and(|at| match std::net::TcpStream::connect_timeout(&at, Duration::from_millis(900)) {
+                        Ok(_) => true,
+                        Err(e) => e.kind() == std::io::ErrorKind::ConnectionRefused,
+                    }))
+                })
+            })
+            .collect();
+        asks.into_iter().any(|a| a.join().unwrap_or(false))
     });
     if let Some(f) = file {
         let _ = std::fs::write(f, if home { "home" } else { "away" });

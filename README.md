@@ -1,6 +1,23 @@
-# Orbit
+<p align="center">
+  <img src="bundle/orbit-app.svg" width="112" height="112" alt="Orbit's icon: a planet with a moon on its orbit">
+</p>
 
-A desktop app for a rack of NVIDIA DGX Sparks that runs on [Vade](https://github.com/wappy-x/Vade).
+<h1 align="center">Orbit</h1>
+
+<p align="center">
+  <b>Your rack of NVIDIA DGX Sparks, from one window.</b><br>
+  Find the devices, start a model across the Sparks, chat with it or open your coding agent on it.<br>
+  Runs on <a href="https://github.com/wappy-x/Vade">Vade</a>.
+</p>
+
+<p align="center">
+  <a href="https://github.com/0xS0nny/orbit/releases/latest">Download</a> ·
+  <a href="#install">Install</a> ·
+  <a href="docs/guide.md">Guide</a> ·
+  <a href="CONTRIBUTING.md">Contribute</a>
+</p>
+
+## What it does
 
 Vade is the engine: it runs a model across one or several Sparks over their fast cables. Orbit is the rest,
 from one window on any Linux computer that can reach the rack:
@@ -21,14 +38,17 @@ its parts out again. See [the guide](docs/guide.md) for what it does, what it ch
 
 ## Install
 
-Download the package for your computer from the [latest release](https://github.com/0xS0nny/orbit/releases/latest)
-(`orbit-app-x86_64.tar.gz` or `orbit-app-aarch64.tar.gz`), then:
+Three steps, no sudo:
 
-```sh
-tar -xzf orbit-app-x86_64.tar.gz
-./orbit-app-x86_64/install.sh
-orbit
-```
+1. **Download** the package for your computer from the [latest release](https://github.com/0xS0nny/orbit/releases/latest):
+   `orbit-app-x86_64.tar.gz` for most PCs and laptops, `orbit-app-aarch64.tar.gz` for ARM (a Spark, a Mac with Linux).
+2. **Install** it:
+   ```sh
+   tar -xzf orbit-app-x86_64.tar.gz
+   ./orbit-app-x86_64/install.sh
+   ```
+3. **Start** it with `orbit` (or from your app launcher). On the first start it searches your network and walks
+   you through the setup with buttons.
 
 It installs into your home (`~/.local/bin`), needs no sudo, and updates itself from the releases here.
 Needs Linux with Wayland or X11 and `ssh`, `ping`, `ip` and `curl`.

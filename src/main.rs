@@ -31,6 +31,7 @@ mod disk;
 mod term;
 mod uninstall;
 mod unlock;
+mod here;
 mod updates;
 
 use devices::{Cables, Icon, Ring, Shape};
@@ -364,6 +365,11 @@ struct Stage {
     /// The chat: the way to the engine, what was said, what is being typed, and the stop switch.
     line: Arc<Mutex<Option<Result<chat::Line, String>>>>,
     talk: chat::Shared,
+    /// Whether the way to the engine worked at the last look, and which model it was for.
+    line_was_ok: bool,
+    talk_for: Option<String>,
+    /// The model that ran at the last look, and whether it was ready.
+    runs_for: Option<(String, bool)>,
     talked: chat::Talk,
     typed: String,
     /// A storage box's two settings as they are being typed: how the head names it, its folder.
@@ -413,6 +419,10 @@ struct Stage {
     /// The background stands still; and how large everything is drawn (1 = as designed).
     still: bool,
     zoom: f32,
+    /// When the size last changed: it is said in the middle of the window for a moment.
+    zoom_said: Option<Instant>,
+    /// The last step up was refused: the window is too narrow for a larger size.
+    zoom_full: bool,
     drawn: Option<(Size, [u8; 3], [u8; 3])>,
     /// Whether the app takes the desktop theme's colours, and when it looked at the theme last.
     follow_theme: bool,
@@ -466,6 +476,16 @@ struct Stage {
     /// The head's unlock door, while its disk waits for the password (see `unlock`).
     locked: Option<Arc<Mutex<Option<String>>>>,
     locked_door: Option<String>,
+    /// When Unlock was pressed (a terminal waits for the password), and when the door stopped
+    /// waiting: the head is starting from then until it answers and the rack has been asked again.
+    unlocking: Option<Instant>,
+    unlocked: Option<Instant>,
+    /// Which devices are there right now (see `here`), and since when one is back after being away.
+    present: Option<here::Shared>,
+    there: BTreeMap<String, bool>,
+    came_back: BTreeMap<String, Instant>,
+    /// When Vade on the rack was last asked again by itself (a device that did not answer came back).
+    rechecked: Instant,
     /// What is being done to a device right now, said on the device itself: the words and until when.
     marks: BTreeMap<String, (String, Instant)>,
     /// System updates installing (or just installed) on Sparks, by address.
@@ -484,6 +504,11 @@ struct Stage {
     get_from: String,
     /// Restarting Sparks whose readings have stopped: back when they come again.
     gone: std::collections::BTreeSet<String>,
+    /// Restarts sent from the updates list, followed until they answered: one that was refused
+    /// takes its "restarting…" back at once and waits for its restart again.
+    restarts: Vec<(String, care::Shared)>,
+    /// The Spark whose page is open was seen installing its system updates.
+    upgrade_seen: bool,
     /// How far the running copy or download has come, as it is drawn (it glides to the real figure),
     /// and the Sparks' memory in use when a start began (a loading model fills it).
     progress: f32,
@@ -492,6 +517,8 @@ struct Stage {
     /// The switch as it was read last for the rack's map, and when.
     plan: Arc<Mutex<Option<switch::Switch>>>,
     plan_at: Option<Instant>,
+    /// The switch port each device was last seen on, by address.
+    last_port: BTreeMap<String, String>,
     /// The price of a kWh, the watts of everything else, and the currency, as they are being typed.
     energy_typed: (String, String, String),
     /// Whether the log of a Spark's last action is open.
@@ -578,6 +605,9 @@ impl Stage {
             looked: Arc::new(Mutex::new(None)),
             line: Arc::new(Mutex::new(None)),
             talk: chat::Shared::default(),
+            line_was_ok: false,
+            talk_for: None,
+            runs_for: None,
             talked: chat::Talk::default(),
             typed: String::new(),
             store: (String::new(), String::new()),
@@ -626,7 +656,9 @@ impl Stage {
             weighed: weights::Search::default(),
             still: rack::folder().join("still").exists(),
             drawn: None,
-            zoom: std::fs::read_to_string(rack::folder().join("zoom")).ok().and_then(|z| z.trim().parse().ok()).filter(|z: &f32| (0.7..=1.6).contains(z)).unwrap_or(1.0),
+            zoom: std::fs::read_to_string(rack::folder().join("zoom")).ok().and_then(|z| z.trim().parse().ok()).filter(|z: &f32| (ZOOMS[0]..=ZOOMS[ZOOMS.len() - 1]).contains(z)).unwrap_or(1.0),
+            zoom_said: None,
+            zoom_full: false,
             follow_theme: rack::folder().join("follow-theme").exists(),
             theme_at: Instant::now() - Duration::from_secs(10),
             open_in: false,
@@ -636,6 +668,8 @@ impl Stage {
             starting: vec![],
             hover: None,
             hover_gone: None,
+            restarts: vec![],
+            upgrade_seen: false,
             hover_scene: Scene::Welcome,
             updates_open: false,
             updates_scene: Scene::Welcome,
@@ -659,6 +693,12 @@ impl Stage {
             shown_tps: 0.0,
             locked: None,
             locked_door: None,
+            unlocking: None,
+            unlocked: None,
+            present: None,
+            there: BTreeMap::new(),
+            came_back: BTreeMap::new(),
+            rechecked: Instant::now(),
             marks: BTreeMap::new(),
             installs: BTreeMap::new(),
             models_looked: Instant::now(),
@@ -674,6 +714,7 @@ impl Stage {
             progress_done: None,
             plan: Arc::new(Mutex::new(None)),
             plan_at: None,
+            last_port: BTreeMap::new(),
             energy_typed: (String::new(), String::new(), "EUR".into()),
             care_log: false,
             sudo: String::new(),
@@ -1265,28 +1306,69 @@ impl Stage {
         let pal = self.field.palette().content();
         let devices = self.rack.as_ref().map(|r| r.device.as_slice()).unwrap_or_default();
         let plan = self.plan.lock().unwrap().clone();
-        let known = |mac: &str| devices.iter().any(|d| !d.mac.is_empty() && d.mac.eq_ignore_ascii_case(mac));
+        // A network card of the rack: a device's own, or one of a Spark's fast ports (as the cables look found them).
+        let known = |mac: &str| devices.iter().any(|d| !d.mac.is_empty() && d.mac.eq_ignore_ascii_case(mac)) || self.wired.ports.iter().any(|p| !p.mac.is_empty() && p.mac.eq_ignore_ascii_case(mac));
+        // Sparks the switch sees that the rack does not have yet (a Spark just plugged in).
+        let new_sparks = |macs: &[String]| macs.iter().filter(|m| !known(m) && m.to_lowercase().starts_with(scan::SPARK_MAC)).count();
         let switch = devices.iter().find(|d| d.kind == "switch");
+        // A switch the rack does not list, but its devices are plugged into (they hear it): drawn by its own name.
+        let switch_name = match switch {
+            Some(d) => Some(if d.name.is_empty() { d.address.clone() } else { d.name.clone() }),
+            None => plan.as_ref().filter(|s| s.heard).map(|s| [&s.name, &s.board].into_iter().find(|n| !n.is_empty()).cloned().unwrap_or_else(|| "Switch".into())),
+        };
         let news = self.news();
         // A CRS312 is drawn as its front really is: ether1-4, ether5-8, combo1-4, then the management port.
-        let front: Vec<(String, f32)> = if plan.as_ref().is_some_and(|sw| sw.board.starts_with("CRS312")) {
+        // The port each device is on: as the switch sees it now, else where it was last seen.
+        let port_of = |d: &rack::Device| -> Option<String> {
+            plan.as_ref().and_then(|sw| sw.ports.iter().find(|p| !d.mac.is_empty() && p.macs.iter().any(|m| m.eq_ignore_ascii_case(&d.mac)))).map(|p| p.name.clone()).or_else(|| self.last_port.get(&d.address).cloned())
+        };
+        let cabled: Vec<&rack::Device> = devices.iter().filter(|d| d.kind != "switch").collect();
+        // The front as it really is, where every device's port is known (else the plain front,
+        // with a jack of its own for each device whose port is not).
+        let front: Vec<(String, f32)> = if plan.as_ref().is_some_and(|sw| sw.mikrotik && sw.board.starts_with("CRS312")) && cabled.iter().all(|d| port_of(d).is_some()) {
             let group = |g: f32, i: f32| 0.075 + g * 0.2 + i * 0.044;
             (1..=4).map(|n| (format!("ether{n}"), group(0.0, n as f32 - 1.0))).chain((5..=8).map(|n| (format!("ether{n}"), group(1.0, n as f32 - 5.0)))).chain((1..=4).map(|n| (format!("combo{n}"), group(2.0, n as f32 - 1.0)))).chain([("ether9".to_string(), 0.765)]).collect()
         } else {
             vec![]
         };
         let port = |name: &str| plan.as_ref().and_then(|sw| sw.ports.iter().find(|p| p.name == name));
+        let off = |d: &rack::Device| self.not_answering(d) || self.out_of_reach(d);
+        // Each device's jack, by address.
+        let mut jack_of: BTreeMap<String, usize> = BTreeMap::new();
         let jacks: Vec<map::Jack> = if front.is_empty() {
-            plan.iter().flat_map(|sw| sw.ports.iter()).map(|p| map::Jack { name: p.name.clone(), rate: p.rate.clone(), others: p.macs.iter().filter(|m| !known(m)).count(), at: None, linked: true }).collect()
+            let mut jacks: Vec<map::Jack> = plan.iter().flat_map(|sw| sw.ports.iter()).map(|p| map::Jack { name: p.name.clone(), rate: p.rate.clone(), others: p.macs.iter().filter(|m| !known(m)).count(), new_sparks: new_sparks(&p.macs), at: None, linked: true }).collect();
+            if switch_name.is_some() {
+                for d in &cabled {
+                    match port_of(d) {
+                        // Its port, dark while nothing answers in it.
+                        Some(name) => match jacks.iter().position(|j| j.name == name) {
+                            Some(k) => _ = jack_of.insert(d.address.clone(), k),
+                            None => {
+                                jacks.push(map::Jack { name, rate: String::new(), others: 0, new_sparks: 0, at: None, linked: false });
+                                jack_of.insert(d.address.clone(), jacks.len() - 1);
+                            }
+                        },
+                        // A device whose port is not known (it does not say, the switch does not
+                        // either): still cabled, to a jack of its own, lit while it answers.
+                        None => {
+                            jacks.push(map::Jack { name: String::new(), rate: String::new(), others: 0, new_sparks: 0, at: None, linked: !off(d) });
+                            jack_of.insert(d.address.clone(), jacks.len() - 1);
+                        }
+                    }
+                }
+            }
+            jacks
         } else {
-            front.iter().map(|(name, at)| map::Jack { name: name.clone(), rate: port(name).map(|p| p.rate.clone()).unwrap_or_default(), others: port(name).map_or(0, |p| p.macs.iter().filter(|m| !known(m)).count()), at: Some(*at), linked: port(name).is_some() }).collect()
+            front.iter().map(|(name, at)| map::Jack { name: name.clone(), rate: port(name).map(|p| p.rate.clone()).unwrap_or_default(), others: port(name).map_or(0, |p| p.macs.iter().filter(|m| !known(m)).count()), new_sparks: port(name).map_or(0, |p| new_sparks(&p.macs)), at: Some(*at), linked: port(name).is_some() }).collect()
         };
         let mut units: Vec<map::Unit> = devices
             .iter()
             .filter(|d| d.kind != "switch")
             .map(|d| {
                 let (state, lit) = self.device_state(d);
-                let r = self.lived.get(&d.address);
+                // A device that is off has no readings and nothing to update: what it said last is not shown.
+                let off = self.not_answering(d) || self.out_of_reach(d);
+                let r = self.lived.get(&d.address).filter(|_| !off);
                 map::Unit {
                     address: d.address.clone(),
                     name: if d.name.is_empty() { d.address.clone() } else { d.name.clone() },
@@ -1298,11 +1380,12 @@ impl Stage {
                     shape: Shape::of(match d.kind.as_str() { "spark" => Kind::Spark, "storage" => Kind::Storage, _ => Kind::Computer }, &d.name, d.this, &d.drawing),
                     state,
                     lit,
+                    off: self.not_answering(d),
                     lines: [r.map(|r| format!("{:.0}/{:.0} GB · {:.0} °C · {:.0} W", r.used, r.total, r.heat, r.watts)).unwrap_or_default(), String::new()],
-                    news: news.get(&d.address).map_or(0, Vec::len),
+                    news: if off { 0 } else { news.get(&d.address).map_or(0, Vec::len) },
                     busy: self.busy_word(d).is_some(),
                     memory: r.filter(|r| r.total > 0.0).map(|r| r.used / r.total),
-                    jack: jacks.iter().position(|j| port(&j.name).is_some_and(|p| !d.mac.is_empty() && p.macs.iter().any(|m| m.eq_ignore_ascii_case(&d.mac)))),
+                    jack: jack_of.get(&d.address).copied().or_else(|| port_of(d).and_then(|name| jacks.iter().position(|j| j.name == name))),
                 }
             })
             .collect();
@@ -1328,7 +1411,7 @@ impl Stage {
         canvas(map::Map {
             pal,
             units,
-            switch: switch.map(|d| (if d.name.is_empty() { d.address.clone() } else { d.name.clone() }, jacks)),
+            switch: switch_name.map(|n| (n, jacks)),
             links,
             serving: self.ran.status.as_ref().is_some_and(|s| s.ready),
             active,
@@ -1337,6 +1420,7 @@ impl Stage {
             click: Msg::Device,
             switch_address: switch.map(|d| d.address.clone()),
             switch_news: switch.and_then(|d| news.get(&d.address)).map_or(0, Vec::len),
+            switch_off: switch.is_some_and(|d| self.not_answering(d)),
         })
         .width(width)
         .height(self.map_height())
@@ -1357,19 +1441,7 @@ impl Stage {
         if self.prep.is_none() && self.rack.as_ref().is_some_and(|r| r.device.iter().any(|d| d.kind == "computer" && !d.this && d.drawing.is_empty() && (!d.user.is_empty() || !d.own.is_empty()))) {
             self.prep = self.rack.as_ref().map(|r| prep::check(&r.device, &self.user));
         }
-        // The switch's jacks for the map, asked once a minute at most (it reads only).
-        if self.plan_at.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
-            let switch = self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.kind == "switch" && (!d.own.is_empty() || !d.user.is_empty() || !d.ssh.is_empty())).cloned());
-            if let (Some(sw), Some(head)) = (switch, self.head()) {
-                self.plan_at = Some(Instant::now());
-                let out = self.plan.clone();
-                std::thread::spawn(move || {
-                    if let Ok(read) = switch::read(&head, &sw) {
-                        *out.lock().unwrap() = Some(read);
-                    }
-                });
-            }
-        }
+        self.read_switch();
         // The readings follow the Sparks the app can log in to: a Spark prepared since gets its own.
         let sparks: Vec<rack::Device> = self.rack.as_ref().map(|r| r.device.iter().filter(|d| d.kind == "spark").cloned().collect()).unwrap_or_default();
         let who: Vec<String> = sparks.iter().filter(|d| !d.user.is_empty() || d.this).map(|d| d.address.clone()).collect();
@@ -1389,6 +1461,8 @@ impl Stage {
             self.waiting_alive.store(false, std::sync::atomic::Ordering::Relaxed);
             self.waiting_alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
             self.waiting = self.rack.as_ref().map(|r| updates::watch(r.device.clone(), self.head(), self.waiting_alive.clone()));
+            // Which devices are there, every few seconds: what is off shows as off, what comes back is asked again.
+            self.present = self.rack.as_ref().map(|r| here::watch(r.device.clone(), self.head(), self.waiting_alive.clone()));
             self.waiting_for = ways;
         }
         // The cables drawn over the Sparks are the app's own finding.
@@ -1402,6 +1476,14 @@ impl Stage {
             self.ran = run::View::default();
         }
         self.zones();
+    }
+
+    /// Which models are where, read anew quietly (what is shown stays until the answer is in).
+    fn models_again(&mut self) {
+        if let (Some(shared), Some(c)) = (&self.run, self.ctx()) {
+            run::again(shared, &c);
+            self.models_looked = Instant::now();
+        }
     }
 
     fn run(&mut self) {
@@ -1675,6 +1757,10 @@ impl Stage {
         };
         let armed = |k: &str| self.armed.as_deref() == Some(k);
         let mut icons = row![].spacing(8).align_y(Alignment::Center);
+        // A device that is off has nothing to restart or power off.
+        if self.not_answering(d) || self.out_of_reach(d) {
+            return icons.into();
+        }
         if d.kind == "spark" && self.care.is_some() && self.cared.installed() {
             let c = &self.cared;
             let free = c.doing.is_none() && !c.looking;
@@ -1767,6 +1853,7 @@ impl Stage {
         for d in &targets {
             let shared = care::look(d);
             care::act(&shared, d, "restart", &["reboot"]);
+            self.restarts.push((d.address.clone(), shared));
             self.marks.insert(d.address.clone(), ("restarting…".to_string(), Instant::now() + Duration::from_secs(600)));
             // It no longer waits for one; the next look says what waits after it is back.
             if let Some(w) = &self.waiting {
@@ -1872,24 +1959,198 @@ impl Stage {
         }
     }
 
-    /// A Spark that restarts is "restarting…" until its readings stop and come back (they are
-    /// asked every four seconds), not for a set time. Then what waits there is looked at at once.
+    /// A device that restarts is "restarting…" until it goes away and comes back, not for a set
+    /// time: a Spark by its readings (asked every four seconds) or the presence look, any other
+    /// device by the presence look (every three). One that powers off is "powering off…" until it
+    /// is gone, then it says it does not answer. Then what waits there is looked at at once.
     fn follow_restarts(&mut self) {
         let now = Instant::now();
-        let restarting: Vec<String> = self.marks.iter().filter(|(ip, (word, until))| word == "restarting…" && now < *until && self.is_spark(ip)).map(|(ip, _)| ip.clone()).collect();
+        let marked: Vec<(String, String)> = self.marks.iter().filter(|(_, (word, until))| (word == "restarting…" || word == "powering off…") && now < *until).map(|(ip, (word, _))| (ip.clone(), word.clone())).collect();
         let mut back = false;
-        for ip in restarting {
-            if !self.lived.contains_key(&ip) {
+        for (ip, word) in marked {
+            let spark = self.is_spark(&ip);
+            let away = self.there.get(&ip) == Some(&false) || (spark && !self.lived.contains_key(&ip));
+            let here = if spark { self.lived.contains_key(&ip) } else { self.there.get(&ip) == Some(&true) };
+            if word == "powering off…" {
+                if away {
+                    self.marks.remove(&ip);
+                }
+            } else if away {
                 self.gone.insert(ip);
-            } else if self.gone.remove(&ip) {
+            } else if here && self.gone.remove(&ip) {
                 self.marks.remove(&ip);
                 back = true;
+                self.read_page_again(&ip);
             }
         }
         self.gone.retain(|ip| self.marks.get(ip).is_some_and(|(_, until)| now < *until));
         if back {
             updates::look_devices_now();
         }
+    }
+
+    /// Which devices are there, as the presence look found it. A device that comes back after
+    /// being away (switched on, restarted, the head unlocked) gets the rack asked again: Vade on it,
+    /// the head's reach, the cables and the switch, what runs and what waits to be updated. While a
+    /// device that did not answer when the rack was asked is there again, it is asked once more:
+    /// soon after it came back (its SSH starts a little after its network), else every 20 seconds.
+    fn follow_presence(&mut self) {
+        let Some(p) = &self.present else { return };
+        let fresh = p.lock().unwrap().clone();
+        let now = Instant::now();
+        let mut returned = vec![];
+        for (ip, yes) in &fresh {
+            if *yes && self.there.get(ip) == Some(&false) {
+                self.came_back.insert(ip.clone(), now);
+                returned.push(ip.clone());
+            } else if !*yes {
+                self.came_back.remove(ip);
+            }
+        }
+        self.there = fresh;
+        for ip in returned {
+            self.read_page_again(&ip);
+        }
+        // Coming back ends once it has answered again, three minutes at most.
+        let answered: Vec<String> = self.came_back.keys().filter(|ip| self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.address == **ip)).is_some_and(|d| self.answered(d))).cloned().collect();
+        for ip in answered {
+            self.came_back.remove(&ip);
+        }
+        self.came_back.retain(|_, t| t.elapsed() < Duration::from_secs(180));
+        let head_answered = self.head().is_some_and(|h| self.answered(&h));
+        if self.unlocked.is_some_and(|t| t.elapsed() > Duration::from_secs(300) || head_answered) {
+            self.unlocked = None;
+        }
+        if self.scene == Scene::Engine || !self.engine_settled() {
+            return;
+        }
+        // Asked again: only what failed for not answering, never an install that failed (its words stay).
+        let stale: Vec<String> = self.unanswered().into_iter().filter(|ip| self.there.get(ip) == Some(&true)).collect();
+        if stale.is_empty() {
+            return;
+        }
+        let soon = stale.iter().any(|ip| self.came_back.contains_key(ip)) || self.unlocked.is_some();
+        // Reach that failed counts only soon after a device came back: a head that has no key there
+        // yet is a step of the setup, not something to ask again and again.
+        let failed = stale.iter().any(|ip| self.failed_for_silence(ip));
+        // Ten seconds apart at least: a head whose firewall counts new SSH connections must not refuse the app.
+        if (soon || failed) && self.rechecked.elapsed() > Duration::from_secs(if soon { 10 } else { 20 }) {
+            self.rechecked = now;
+            self.ask_rack_again();
+        }
+    }
+
+    /// The device whose page is open came back: what its page shows is read again (the helper, its
+    /// folders), not kept from when it was away.
+    fn read_page_again(&mut self, ip: &str) {
+        if self.scene != Scene::Device || self.device != ip {
+            return;
+        }
+        if let (Some(care), Some(d)) = (&self.care, self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.address == ip))) {
+            care::again(care, d);
+        }
+    }
+
+    /// The devices whose look failed because they did not answer, or that the head did not reach.
+    fn unanswered(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.vade.nodes.iter().filter(|n| silent(&n.state) || matches!(n.access, engine::Access::No(_))).map(|n| n.device.address.clone()).collect();
+        if let (Some(h), Some(s)) = (&self.vade.head, &self.vade.head_state)
+            && silent(s)
+        {
+            out.push(h.address.clone());
+        }
+        out
+    }
+
+    fn failed_for_silence(&self, ip: &str) -> bool {
+        self.vade.nodes.iter().any(|n| n.device.address == ip && silent(&n.state)) || (self.vade.head.as_ref().is_some_and(|h| h.address == ip) && self.vade.head_state.as_ref().is_some_and(silent))
+    }
+
+    /// Whether the device has answered the last look at the rack (nothing is still asked, nothing failed for silence).
+    fn answered(&self, d: &rack::Device) -> bool {
+        use engine::{Access, State as Vade};
+        if let Some(n) = self.vade.nodes.iter().find(|n| n.device.address == d.address) {
+            return !matches!(n.state, Vade::Checking) && !silent(&n.state) && !matches!(n.access, Access::Checking | Access::No(_));
+        }
+        if self.vade.head.as_ref().is_some_and(|h| h.address == d.address) {
+            return self.vade.head_state.as_ref().is_some_and(|s| !matches!(s, Vade::Checking) && !silent(s));
+        }
+        // Nothing of Vade's to ask there (storage, the switch): being there is enough.
+        self.there.get(&d.address) != Some(&false)
+    }
+
+    /// The device does not answer on the network (and is not the head waiting for its password).
+    fn not_answering(&self, d: &rack::Device) -> bool {
+        let head = self.rack.as_ref().is_some_and(|r| r.head == d.address);
+        !d.this && self.there.get(&d.address) == Some(&false) && !(head && self.locked_door.is_some())
+    }
+
+    /// Away from home with the head off: what is behind the head cannot be asked at all. Not "off",
+    /// but not "ready" either.
+    fn out_of_reach(&self, d: &rack::Device) -> bool {
+        !d.this && self.present.is_some() && !self.there.contains_key(&d.address) && self.head().is_some_and(|h| h.address != d.address && self.not_answering(&h))
+    }
+
+    /// The devices that are back on the network but have not answered the rack's look again yet.
+    fn coming_back(&self) -> Vec<String> {
+        let head = self.rack.as_ref().map(|r| r.head.clone()).unwrap_or_default();
+        self.rack
+            .as_ref()
+            .map(|r| r.device.iter().filter(|d| (self.came_back.contains_key(&d.address) || (d.address == head && self.unlocked.is_some())) && !self.answered(d)).map(|d| if d.name.is_empty() { d.address.clone() } else { d.name.clone() }).collect())
+            .unwrap_or_default()
+    }
+
+    /// Everything the app knows about the rack's devices is asked anew, the way the first look
+    /// asked it, without leaving the view: Vade, the head's reach, the cables, the switch's jacks
+    /// and what waits to be updated. What runs is asked again once Vade has answered.
+    fn ask_rack_again(&mut self) {
+        let Some(rack) = &self.rack else { return };
+        let shared = engine::check(rack);
+        self.vade = shared.lock().unwrap().clone();
+        self.engine = Some(shared);
+        if !self.ran.busy() {
+            self.run = None;
+        }
+        if self.wired.doing.is_none() {
+            self.wires = Some(cables::look(self.sparks()));
+        }
+        self.plan_at = None;
+        self.read_switch();
+        updates::look_devices_now();
+    }
+
+    /// The switch's jacks for the map, asked every 20 seconds at most while the rack page shows
+    /// (a cable plugged in or out, a new device on a jack). It reads only.
+    /// The switch, read again: a MikroTik the app has a way into is asked itself; any other (or
+    /// none declared) is heard from the devices plugged into it, a little less often.
+    fn read_switch(&mut self) {
+        let heard = self.plan.lock().unwrap().as_ref().is_none_or(|s| s.heard);
+        if self.plan_at.is_some_and(|t| t.elapsed() < Duration::from_secs(if heard { 60 } else { 20 })) {
+            return;
+        }
+        let Some(rack) = &self.rack else { return };
+        let asked = rack.device.iter().find(|d| d.kind == "switch" && (!d.own.is_empty() || !d.user.is_empty() || !d.ssh.is_empty())).cloned();
+        // Only devices that answer are asked: one that is off would only make the others wait.
+        let listeners: Vec<rack::Device> = rack.device.iter().filter(|d| d.kind != "switch" && !self.not_answering(d) && !self.out_of_reach(d)).cloned().collect();
+        let head = self.head();
+        self.plan_at = Some(Instant::now());
+        let out = self.plan.clone();
+        std::thread::spawn(move || {
+            let read = match (&asked, &head) {
+                (Some(sw), Some(head)) => switch::read(head, sw).ok(),
+                _ => None,
+            };
+            if let Some(sw) = read.or_else(|| switch::heard(&listeners)) {
+                *out.lock().unwrap() = Some(sw);
+            }
+        });
+    }
+
+    /// The background drawn for the window as it is: its size in the app's units, at the screen's
+    /// own pixels (the desktop's scale times the app's size).
+    fn fit(&mut self) {
+        self.field.resize(self.size.width, self.size.height, self.scale * self.zoom);
+        self.zones();
     }
 
     fn is_spark(&self, ip: &str) -> bool {
@@ -1911,6 +2172,7 @@ impl Stage {
         self.sudo.clear();
         self.armed = None;
         self.cared = care::Care::default();
+        self.upgrade_seen = false;
         *self.powering.lock().unwrap() = (None, None);
         self.powered_said = None;
         // How it can be restarted or powered off is looked at anew (it may have been allowed since).
@@ -1932,10 +2194,23 @@ impl Stage {
             self.prep = self.rack.as_ref().map(|r| prep::check(&r.device, &self.user));
         }
         self.net = Arc::new(Mutex::new(None));
-        if let (true, Some(head)) = (d.kind == "switch" && (!d.ssh.is_empty() || !d.own.is_empty() || !d.user.is_empty()), self.head()) {
-            let (out, sw) = (self.net.clone(), d.clone());
+        if d.kind == "switch" {
+            // Asked itself where the app has a way in (MikroTik); otherwise, or when that fails, as
+            // the devices plugged into it hear it.
+            let (out, sw, head) = (self.net.clone(), d.clone(), self.head());
+            let asked = !d.ssh.is_empty() || !d.own.is_empty() || !d.user.is_empty();
+            let listeners: Vec<rack::Device> = self.rack.as_ref().map(|r| r.device.iter().filter(|x| x.kind != "switch" && !self.not_answering(x) && !self.out_of_reach(x)).cloned().collect()).unwrap_or_default();
             std::thread::spawn(move || {
-                let said = switch::read(&head, &sw);
+                let read = match (asked, &head) {
+                    (true, Some(head)) => switch::read(head, &sw),
+                    _ => Err(String::new()),
+                };
+                let said = read.or_else(|e| {
+                    switch::heard(&listeners).ok_or_else(|| {
+                        let quiet = "It says nothing about its ports to the devices on it: an unmanaged switch, or one that does not announce itself (LLDP). It is drawn plainly, a jack for every device.";
+                        if e.is_empty() { quiet.to_string() } else { format!("{e} {quiet}") }
+                    })
+                });
                 *out.lock().unwrap() = Some(said);
             });
         }
@@ -2129,6 +2404,34 @@ impl Stage {
                         self.relined |= dead;
                         self.open_line();
                     }
+                    // The way was opened anew and works: what went wrong before is over, and no
+                    // longer said under the chat (an answer that broke off says so in itself).
+                    if state == Some(true) && !self.line_was_ok {
+                        let mut t = self.talk.lock().unwrap();
+                        if !t.busy && t.error.as_deref().is_some_and(|e| e.starts_with("The engine did not answer")) {
+                            t.error = None;
+                        }
+                    }
+                    self.line_was_ok = state == Some(true);
+                }
+                // A model started or stopped, here or anywhere else (Vade by hand, another computer):
+                // which models are where, and the head's setup, are read anew.
+                let now_runs = self.ran.status.as_ref().filter(|s| !s.model.is_empty()).map(|s| (s.model.clone(), s.ready));
+                if now_runs != self.runs_for && !self.ran.checking && !self.ran.busy() {
+                    if self.runs_for.is_some() || now_runs.is_some() {
+                        self.models_again();
+                    }
+                    self.runs_for = now_runs;
+                }
+                // A model started or stopped since: an error from the one before means nothing now.
+                let serving = self.ran.status.as_ref().filter(|s| s.ready).map(|s| s.endpoint.clone());
+                if serving != self.talk_for {
+                    let mut t = self.talk.lock().unwrap();
+                    if !t.busy {
+                        t.error = None;
+                    }
+                    drop(t);
+                    self.talk_for = serving;
                 }
                 if self.scene == Scene::Home && self.keep.is_none() && self.run.is_some() && !self.ran.checking && std::env::args().any(|a| a == "--history") {
                     self.history();
@@ -2297,7 +2600,13 @@ impl Stage {
                     self.cable_now = l.lock().unwrap().clone();
                 }
                 if let Some(dk) = &self.disk {
-                    self.disked = dk.lock().unwrap().clone();
+                    let fresh = dk.lock().unwrap().clone();
+                    // A model deleted from a Spark: which models are where is read anew (the Models page).
+                    let removed = fresh.said != self.disked.said && fresh.said.as_deref().is_some_and(|s| s.ends_with(" is removed."));
+                    self.disked = fresh;
+                    if removed {
+                        self.models_again();
+                    }
                 }
                 if let Some(keep) = &self.keep {
                     let fresh = keep.lock().unwrap().clone();
@@ -2361,8 +2670,41 @@ impl Stage {
                 if self.orbit_done.as_ref().is_some_and(|(_, _, ok, t)| t.elapsed() > Duration::from_secs(if *ok { 60 } else { 600 })) {
                     self.orbit_done = None;
                 }
+                // Restarts from the updates list: a refusal says so at once, and the Spark is offered again.
+                let mut refused = vec![];
+                self.restarts.retain(|(ip, s)| {
+                    let c = s.lock().unwrap();
+                    match c.out.last().map(String::as_str) {
+                        Some("it did not work") => {
+                            refused.push((ip.clone(), c.said.clone().unwrap_or_default()));
+                            false
+                        }
+                        Some("done") => false,
+                        _ => true,
+                    }
+                });
+                for (ip, why) in refused {
+                    self.marks.remove(&ip);
+                    updates::look_devices_now();
+                    let name = self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.address == ip)).map(|d| if d.name.is_empty() { d.address.clone() } else { d.name.clone() }).unwrap_or(ip);
+                    self.passing(Some(format!("{name} did not restart: {why}")));
+                }
                 if let Some(care) = &self.care {
                     self.cared = care.lock().unwrap().clone();
+                    // What was asked on the page did not work: the device says so, not "restarting…" for minutes.
+                    if self.cared.doing.is_none() && self.cared.out.last().is_some_and(|l| l == "it did not work") && self.marks.get(&self.device).is_some_and(|(w, _)| ["restarting…", "powering off…", "installing updates…"].contains(&w.as_str())) {
+                        self.marks.remove(&self.device);
+                    }
+                    // System updates: "installing updates…" until the helper no longer says it upgrades.
+                    if self.cared.updating() {
+                        self.upgrade_seen = true;
+                    } else if self.upgrade_seen && !self.cared.looking {
+                        self.upgrade_seen = false;
+                        if self.marks.get(&self.device).is_some_and(|(w, _)| w == "installing updates…") {
+                            self.marks.remove(&self.device);
+                            updates::look_devices_now();
+                        }
+                    }
                     if self.scene == Scene::Device && self.cared.updating() && !self.cared.looking && self.care_read.elapsed() > Duration::from_secs(5) {
                         self.care_read = Instant::now();
                         if let Some(d) = self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.address == self.device)) {
@@ -2375,7 +2717,19 @@ impl Stage {
                     self.follow_restarts();
                 }
                 if let Some(l) = &self.locked {
-                    self.locked_door = l.lock().unwrap().clone();
+                    let door = l.lock().unwrap().clone();
+                    // The door stopped waiting: the password was taken, the head is starting.
+                    if self.locked_door.is_some() && door.is_none() {
+                        self.unlocked = Some(Instant::now());
+                    }
+                    if door.is_none() {
+                        self.unlocking = None;
+                    }
+                    self.locked_door = door;
+                }
+                self.follow_presence();
+                if self.scene == Scene::Home && self.rack.is_some() {
+                    self.read_switch();
                 }
                 if let Some(s) = self.ran.status.as_ref().filter(|s| s.ready) {
                     let s = s.clone();
@@ -2415,8 +2769,18 @@ impl Stage {
                         if yes { self.powered.insert(ip) } else { self.powered.remove(&ip) };
                     }
                 }
-                // A switch found only as "MikroTik" gets its model in the name once it has said it.
-                let board = self.plan.lock().unwrap().as_ref().map(|s| s.board.clone()).unwrap_or_default();
+                // A switch found only as "MikroTik" gets its model in the name once it has said it
+                // (as a MikroTik: another maker's model never gets that name).
+                let plan = self.plan.lock().unwrap().clone();
+                let board = plan.as_ref().filter(|s| s.mikrotik).map(|s| s.board.clone()).unwrap_or_default();
+                // The port each device was last seen on: a device that is off keeps its cable there.
+                if let (Some(sw), Some(rack)) = (&plan, &self.rack) {
+                    for d in rack.device.iter().filter(|d| !d.mac.is_empty()) {
+                        if let Some(p) = sw.ports.iter().find(|p| p.macs.iter().any(|m| m.eq_ignore_ascii_case(&d.mac))) {
+                            self.last_port.insert(d.address.clone(), p.name.clone());
+                        }
+                    }
+                }
                 if let (Some(named), Some(rack)) = (rack::switch_name(&board), &mut self.rack) {
                     if let Some(d) = rack.device.iter_mut().find(|d| d.kind == "switch" && d.name == "MikroTik") {
                         d.name = named;
@@ -2472,19 +2836,16 @@ impl Stage {
             Msg::Opened(id, size) => {
                 self.window = Some(id);
                 self.size = size;
-                self.field.resize(size.width, size.height, self.scale);
-                self.zones();
+                self.fit();
                 return window::get_scale_factor(id).map(Msg::Scale);
             }
             Msg::Resized(size) => {
                 self.size = size;
-                self.field.resize(size.width, size.height, self.scale);
-                self.zones();
+                self.fit();
             }
             Msg::Scale(scale) => {
                 self.scale = scale;
-                self.field.resize(self.size.width, self.size.height, scale);
-                self.zones();
+                self.fit();
             }
             Msg::Focus(on) => {
                 self.focused = on;
@@ -2840,6 +3201,9 @@ impl Stage {
             Msg::Unlock => {
                 if let Some(door) = &self.locked_door {
                     self.note = unlock::open(door).err();
+                    if self.note.is_none() {
+                        self.unlocking = Some(Instant::now());
+                    }
                 }
             }
             Msg::Background(style) => {
@@ -2850,8 +3214,21 @@ impl Stage {
                 let _ = std::fs::remove_file(rack::folder().join("matrix"));
             }
             Msg::Zoom(step) => {
-                self.zoom = if step == 0 { 1.0 } else { (self.zoom + step as f32 * 0.1).clamp(0.7, 1.6) };
-                let _ = std::fs::write(rack::folder().join("zoom"), format!("{:.1}", self.zoom));
+                // The next size up or down the steps (from one between two, the nearer one), or 100 %.
+                let was = self.zoom;
+                self.zoom = match step {
+                    0 => 1.0,
+                    s if s > 0 => ZOOMS.iter().copied().find(|z| *z > was + 0.01).filter(|z| self.size.width * was / z >= ZOOM_ROOM).unwrap_or(was),
+                    _ => ZOOMS.iter().rev().copied().find(|z| *z < was - 0.01).unwrap_or(was),
+                };
+                if (self.zoom - was).abs() > f32::EPSILON {
+                    // The window keeps its size on the screen: in the app's own units it grows or shrinks.
+                    self.size = Size::new(self.size.width * was / self.zoom, self.size.height * was / self.zoom);
+                    self.fit();
+                    let _ = std::fs::create_dir_all(rack::folder()).and_then(|_| std::fs::write(rack::folder().join("zoom"), format!("{:.2}", self.zoom)));
+                }
+                self.zoom_full = step > 0 && (self.zoom - was).abs() < f32::EPSILON && was < ZOOMS[ZOOMS.len() - 1];
+                self.zoom_said = Some(Instant::now());
             }
             // Kept as a small file beside the rack file: it is this computer's own choice.
             Msg::Theme(on) => {
@@ -4104,6 +4481,15 @@ impl Stage {
                 return Some(word.clone());
             }
         }
+        // The head took its disk password: starting until it answers on the network, then coming
+        // back until the rack has been asked again. Any device back on the network likewise.
+        let head = self.rack.as_ref().is_some_and(|r| r.head == d.address);
+        if head && self.unlocked.is_some() && self.there.get(&d.address) != Some(&true) {
+            return Some("starting…".into());
+        }
+        if (self.came_back.contains_key(&d.address) || (head && self.unlocked.is_some())) && !self.answered(d) {
+            return Some("coming back…".into());
+        }
         if self.vade.nodes.iter().any(|n| n.device.address == d.address && matches!(n.state, engine::State::Working(_))) {
             return Some("installing Vade…".into());
         }
@@ -4142,10 +4528,17 @@ impl Stage {
     fn device_state(&self, d: &rack::Device) -> (String, bool) {
         use engine::{Access, State as Vade};
         if self.locked_door.is_some() && self.rack.as_ref().is_some_and(|r| r.head == d.address) {
-            return ("is waiting for its disk password".into(), false);
+            // Short words: they stand under the drawing, between its neighbours.
+            return (if self.unlocking.is_some() { "unlocking…" } else { "disk locked" }.into(), false);
         }
         if let Some(word) = self.busy_word(d) {
             return (word, false);
+        }
+        if self.not_answering(d) {
+            return ("not answering".into(), false);
+        }
+        if self.out_of_reach(d) {
+            return ("out of reach".into(), false);
         }
         let v = &self.vade;
         let head = self.rack.as_ref().is_some_and(|r| r.head == d.address);
@@ -4155,6 +4548,8 @@ impl Stage {
                 (Vade::Checking, _) | (_, Access::Checking) => ("looking…".to_string(), false),
                 (Vade::Failed(_), _) => ("not prepared".to_string(), false),
                 (Vade::Missing, _) => ("no Vade".to_string(), false),
+                // The head is off or locked: it cannot reach anything, and that is not this Spark's fault.
+                (_, Access::No(_)) if self.locked_door.is_some() || self.unlocked.is_some() || self.head().is_some_and(|h| self.not_answering(&h)) => ("waits for the head".to_string(), false),
                 (_, Access::No(_)) => ("the head cannot reach it".to_string(), false),
                 _ if serving && self.reach.iter().take(self.ran.setup.len().max(1)).any(|r| r.device.address == d.address) => ("serving".to_string(), true),
                 _ if head => ("runs the rack".to_string(), true),
@@ -4218,7 +4613,8 @@ impl Stage {
             };
             let mut col = column![canvas(Icon { kind: Shape::of(kind, &d.name, d.this, &d.drawing), pal, shown: o, lit, outline: !large }).width(w).height(h), text(name).font(MONO).size(if large { WORD } else { SMALL }).color(rgb(if on { pal.ink3 } else { pal.text }, o))].spacing(3).align_x(Alignment::Center).width(slot);
             if large {
-                col = col.push(text(state).font(MONO).size(SMALL).color(rgb(if lit { pal.ink3 } else { pal.muted }, o)));
+                let off = self.not_answering(d);
+                col = col.push(text(state).font(MONO).size(SMALL).color(rgb(if off { look::ALERT } else if lit { pal.ink3 } else { pal.muted }, o)));
                 // What it is doing right now, where the app can read it.
                 let (memory, card) = self.lived.get(&d.address).map(|r| (format!("{:.0} of {:.0} GB", r.used, r.total), format!("{:.0} % · {:.0} °C · {:.0} W", r.load, r.heat, r.watts))).unwrap_or_default();
                 col = col.push(text(memory).font(MONO).size(11.5).color(rgb(pal.muted, o)));
@@ -4247,7 +4643,7 @@ impl Stage {
     /// them (a CRS312 by its real front: ether1-4, 5-8, combo1-4, the management port).
     fn jack_order(&self) -> Vec<String> {
         let Some(sw) = self.plan.lock().unwrap().clone() else { return vec![] };
-        let names: Vec<String> = if sw.board.starts_with("CRS312") {
+        let names: Vec<String> = if sw.mikrotik && sw.board.starts_with("CRS312") {
             (1..=8).map(|n| format!("ether{n}")).chain((1..=4).map(|n| format!("combo{n}"))).chain(["ether9".to_string()]).collect()
         } else {
             sw.ports.iter().map(|p| p.name.clone()).collect()
@@ -4269,20 +4665,22 @@ impl Stage {
         let status = self.ran.status.clone();
         let on = status.as_ref().is_some_and(|s| !s.model.is_empty() && s.phase != "stopped");
         let named = |d: &rack::Device| if d.name.is_empty() { d.address.clone() } else { d.name.clone() };
-        let mut f = bar::Facts { locked: self.locked_door.as_ref().and_then(|_| self.head()).map(|h| if h.name.is_empty() { h.address } else { h.name }), known: self.run.is_some() && status.is_some(), writing: if self.talked.busy { self.talked.per_second } else { 0.0 }, answering: status.as_ref().map_or(0, |s| s.active), ..bar::Facts::default() };
+        let mut f = bar::Facts { locked: self.locked_door.as_ref().and_then(|_| self.head()).map(|h| if h.name.is_empty() { h.address } else { h.name }), away: self.head().filter(|h| self.not_answering(h)).map(|h| if h.name.is_empty() { h.address } else { h.name }), known: self.run.is_some() && status.is_some(), writing: if self.talked.busy { self.talked.per_second } else { 0.0 }, answering: status.as_ref().map_or(0, |s| s.active), ..bar::Facts::default() };
         if let Some(s) = status {
             (f.model, f.ready, f.phase) = (s.model, s.ready, s.phase);
         }
         for d in &rack.device {
             if d.kind != "spark" {
-                f.others.push((named(d), d.kind.clone(), d.address.clone(), self.powered.contains(&d.address) && !d.this));
+                let state = if self.not_answering(d) || self.out_of_reach(d) { "away" } else if self.there.get(&d.address) == Some(&true) || d.this { "here" } else { "" };
+                f.others.push((named(d), d.kind.clone(), d.address.clone(), self.powered.contains(&d.address) && !d.this && state != "away", state));
                 continue;
             }
             let reading = self.lived.get(&d.address).cloned();
             // Vade's setup names the Sparks a model runs on, by the head's names for them.
             let known = self.reach.iter().find(|r| r.device.address == d.address).map(|r| r.name.clone());
             let serves = on && (self.ran.setup.is_empty() || known.is_some_and(|n| self.ran.setup.contains(&n)));
-            f.sparks.push(bar::Spark { name: named(d), address: d.address.clone(), power: self.helpers.contains(&d.address) || self.cared.installed() && self.device == d.address, state: if reading.is_none() { "away" } else if serves { "serving" } else { "idle" }, reading });
+            let away = reading.is_none() || self.not_answering(d) || self.out_of_reach(d);
+            f.sparks.push(bar::Spark { name: named(d), address: d.address.clone(), power: !away && (self.helpers.contains(&d.address) || self.cared.installed() && self.device == d.address), state: if away { "away" } else if serves { "serving" } else { "idle" }, reading: if away { None } else { reading } });
         }
         f
     }
@@ -4375,8 +4773,15 @@ impl Stage {
             small("On: the background moves. Off: it stands still, which also saves processor time."),
             Space::with_height(10),
             label("SIZE"),
-            row![act("−", false, 1.0, pal, Some(Msg::Zoom(-1))), text(format!("{:.0} %", self.zoom * 100.0)).font(MONO).size(WORD).color(rgb(pal.text, 1.0)), act("+", false, 1.0, pal, Some(Msg::Zoom(1))), act("100 %", false, 1.0, pal, Some(Msg::Zoom(0)))].spacing(10).align_y(Alignment::Center),
-            small("Everything larger or smaller: text, drawings, buttons."),
+            row![
+                act("−", false, 1.0, pal, (self.zoom > ZOOMS[0] + 0.01).then_some(Msg::Zoom(-1))),
+                text(format!("{:.0} %", self.zoom * 100.0)).font(MONO).size(WORD).color(rgb(pal.text, 1.0)).width(64).align_x(Alignment::Center),
+                act("+", false, 1.0, pal, ZOOMS.iter().find(|z| **z > self.zoom + 0.01).is_some_and(|z| self.size.width * self.zoom / z >= ZOOM_ROOM).then_some(Msg::Zoom(1))),
+                act("100 %", false, 1.0, pal, ((self.zoom - 1.0).abs() > 0.01).then_some(Msg::Zoom(0))),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            small("Everything larger or smaller: text, drawings, buttons. Anywhere in the app: Ctrl + and Ctrl − change it, Ctrl 0 goes back to 100 %. A narrow window allows less than a wide one. It is this computer's own choice."),
         ]
         .spacing(8)
         .width(rect.w.min(720.0));
@@ -4560,9 +4965,29 @@ impl Stage {
         let pal = self.field.palette().content();
         let starting = self.ran.running_jobs().any(|j| j.kind == "start");
         let head_name = self.head().map(|h| if h.name.is_empty() { h.address } else { h.name }).unwrap_or_default();
+        let head_off = self.head().is_some_and(|h| self.not_answering(&h));
+        // The rack's devices that do not answer, and those coming back: said by name, a few at most.
+        let named = |list: Vec<String>| match list.len() {
+            0 => String::new(),
+            1 => list[0].clone(),
+            2 => format!("{} and {}", list[0], list[1]),
+            n => format!("{}, {} and {} more", list[0], list[1], n - 2),
+        };
+        let silent: Vec<String> = self.rack.as_ref().map(|r| r.device.iter().filter(|d| self.not_answering(d)).map(|d| if d.name.is_empty() { d.address.clone() } else { d.name.clone() }).collect()).unwrap_or_default();
+        let all_off = self.rack.as_ref().is_some_and(|r| r.device.iter().filter(|d| !d.this).count() > 0 && r.device.iter().filter(|d| !d.this).all(|d| self.not_answering(d)));
+        let sparks_off = self.rack.as_ref().is_some_and(|r| r.device.iter().any(|d| d.kind == "spark" && !d.this) && r.device.iter().filter(|d| d.kind == "spark" && !d.this).all(|d| self.not_answering(d)));
+        let back = self.coming_back();
+        let serving_now = self.ran.status.as_ref().is_some_and(|s| s.ready);
         let what = match &self.ran.status {
             // The head restarted and its disk waits for the password: nothing else can happen first.
+            _ if self.locked_door.is_some() && self.unlocking.is_some() => format!("Type {head_name}'s disk password in the terminal{}", dots(self.field.time())),
             _ if self.locked_door.is_some() => format!("{head_name} is waiting for its disk password"),
+            // After the password: the head starts, then the rack is asked again.
+            _ if self.unlocked.is_some() && !back.is_empty() && self.there.get(&self.head().map(|h| h.address).unwrap_or_default()) != Some(&true) => format!("{head_name} is starting{}", dots(self.field.time())),
+            _ if all_off => "The rack is off.".to_string(),
+            _ if head_off => format!("{head_name} does not answer"),
+            _ if sparks_off => "The Sparks are off.".to_string(),
+            _ if !back.is_empty() && !serving_now => format!("{} {} coming back{}", named(back.clone()), if back.len() == 1 { "is" } else { "are" }, dots(self.field.time())),
             Some(s) if s.ready && s.active > 0 => format!("{} is answering", bar::title(&s.model)),
             Some(s) if s.ready => format!("{} is running", bar::title(&s.model)),
             // A start from here: loading until the engine itself answers as ready.
@@ -4571,16 +4996,21 @@ impl Stage {
             Some(s) if self.ran.running() => format!("{} is getting ready{}", bar::title(&s.model), dots(self.field.time())),
             Some(s) if !s.model.is_empty() && !matches!(s.phase.as_str(), "" | "stopped") => format!("{} is loading{}", bar::title(&s.model), dots(self.field.time())),
             Some(_) => "Nothing is running.".to_string(),
+            None if !silent.is_empty() => format!("{} {} not answering", named(silent.clone()), if silent.len() == 1 { "is" } else { "are" }),
             None if self.vade.nodes.iter().any(|n| matches!(n.state, Vade::Failed(_))) => "The rack is not prepared yet.".to_string(),
             None => format!("Asking the rack{}", dots(self.field.time())),
         };
         let endpoint = self.ran.status.as_ref().filter(|s| s.ready).map(|s| s.endpoint.clone()).unwrap_or_default();
         // The Sparks' graphics cards together, and their memory.
-        let (watts, used, total) = self.lived.values().fold((0.0, 0.0, 0.0), |a, r| (a.0 + r.watts, a.1 + r.used, a.2 + r.total));
-        let sum = if self.lived.is_empty() { String::new() } else { format!("{watts:.0} W on the graphics cards · {used:.0} of {total:.0} GB memory in use") };
+        // Only Sparks that answer count: an old reading of one that is off is not added in.
+        let answering: Vec<&live::Reading> = self.rack.as_ref().map(|r| r.device.iter().filter(|d| !self.not_answering(d) && !self.out_of_reach(d)).filter_map(|d| self.lived.get(&d.address)).collect()).unwrap_or_default();
+        let (watts, used, total) = answering.iter().fold((0.0, 0.0, 0.0), |a, r| (a.0 + r.watts, a.1 + r.used, a.2 + r.total));
+        let sum = if answering.is_empty() { String::new() } else { format!("{watts:.0} W on the graphics cards · {used:.0} of {total:.0} GB memory in use") };
         let under = [endpoint, sum].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
         // One thing to do next, said as a button: finish the setup, start a model, or talk to the one that runs.
-        let unprepared = self.vade.nodes.iter().any(|n| matches!(n.state, Vade::Failed(_) | Vade::Missing) || matches!(n.access, engine::Access::No(_)));
+        // A device that is off or coming back is not a step of the setup: it is asked again by itself.
+        let waited = |d: &rack::Device| self.not_answering(d) || self.came_back.contains_key(&d.address) || self.unlocked.is_some() || (self.failed_for_silence(&d.address) && self.there.get(&d.address) != Some(&true));
+        let unprepared = self.vade.nodes.iter().any(|n| !waited(&n.device) && (matches!(n.state, Vade::Failed(_) | Vade::Missing) || matches!(n.access, engine::Access::No(_))));
         let serving = self.ran.status.as_ref().is_some_and(|s| s.ready);
         let next: Element<'_, Msg> = if self.locked_door.is_some() {
             column![
@@ -4603,7 +5033,7 @@ impl Stage {
             next.into()
         } else if unprepared {
             act("Finish the setup", true, o, pal, Some(Msg::Go(Scene::Prepare)))
-        } else if self.ran.status.is_some() && !self.ran.running() {
+        } else if self.ran.status.is_some() && !self.ran.running() && !sparks_off && !all_off && !head_off {
             act("Start a model", true, o, pal, Some(Msg::Go(Scene::Run)))
         } else {
             Space::new(0, 38).into()
@@ -5130,12 +5560,18 @@ impl Stage {
         if d.kind == "switch" {
             let small = |s: String| text(s).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0));
             let net = self.net.lock().unwrap().clone();
-            if net.is_some() || !d.ssh.is_empty() || !d.own.is_empty() || !d.user.is_empty() {
+            {
                 body = body.push(Space::with_height(16)).push(text("PORTS").font(MONO).size(SMALL).color(rgb(pal.ink3, 1.0)));
             }
             match &net {
                 Some(Ok(sw)) => {
-                    body = body.push(text(format!("{} · RouterOS {} · up {}", sw.board, sw.version, sw.uptime)).font(MONO).size(WORD).color(rgb(pal.text, 1.0)));
+                    let about = if sw.heard {
+                        // Heard from its neighbours: only the ports a device of the rack is on.
+                        format!("{} · as the devices on it hear it", [&sw.board, &sw.name].into_iter().find(|n| !n.is_empty()).cloned().unwrap_or_else(|| "a switch".into()))
+                    } else {
+                        format!("{} · RouterOS {} · up {}", sw.board, sw.version, sw.uptime)
+                    };
+                    body = body.push(text(about).font(MONO).size(WORD).color(rgb(pal.text, 1.0)));
                     let devices = self.rack.as_ref().map(|r| r.device.as_slice()).unwrap_or_default();
                     let mut table = column![].spacing(3);
                     for port in &sw.ports {
@@ -5152,8 +5588,7 @@ impl Stage {
                     body = body.push(table);
                 }
                 Some(Err(e)) => body = body.push(small(e.clone())),
-                None if !d.ssh.is_empty() || !d.own.is_empty() || !d.user.is_empty() => body = body.push(small("asking it…".into())),
-                None => {}
+                None => body = body.push(small("asking it…".into())),
             }
         }
         if d.kind == "spark" && self.care.is_some() {
@@ -5335,7 +5770,12 @@ impl Stage {
             let has = d.this || !d.own.is_empty() || !d.user.is_empty();
             body = body.push(text(way).font(MONO).size(WORD).color(rgb(if has { pal.text } else { pal.muted }, 1.0)));
             if has {
-                body = body.push(Space::with_height(4)).push(act("Open a terminal on it", false, 1.0, pal, Some(Msg::Shell)));
+                // A device that is off has no terminal to open.
+                if self.not_answering(d) || self.out_of_reach(d) {
+                    body = body.push(small("It does not answer now: a terminal can be opened on it once it is back.".to_string()));
+                } else {
+                    body = body.push(Space::with_height(4)).push(act("Open a terminal on it", false, 1.0, pal, Some(Msg::Shell)));
+                }
             } else {
                 let working = prep.is_some_and(|p| matches!(p.state, State::Checking | State::Working(_)));
                 body = body.push(small(if d.kind == "switch" { "Type its login: the app copies its own key to the switch and imports it for that login (MikroTik RouterOS). Note: RouterOS then accepts only keys for that login over SSH, unless told otherwise. Or use the access this computer already has: then nothing is changed on the switch.".to_string() } else { "Type its login: the app adds its own key there. The password is used once and is not kept. Or use the access this computer already has.".to_string() }));
@@ -5532,6 +5972,8 @@ impl Stage {
             Some(h) => image(h.clone()).width(Length::Fixed(self.size.width)).height(Length::Fixed(self.size.height)).content_fit(ContentFit::Fill).filter_method(image::FilterMethod::Nearest).opacity(1.0 - self.field.sliding()).into(),
             None => Space::new(0, 0).into(),
         };
+        // A low window has no room under the page for it: there it would run into the page's own buttons.
+        let foot: Element<'_, Msg> = if self.size.height >= 640.0 || self.show_cost { foot.into() } else { Space::new(0, 0).into() };
         let mut layers = stack![back, old, foot, copy];
         // The model that serves, live, in the upper left corner: out of the way, always there.
         if staged {
@@ -5566,6 +6008,15 @@ impl Stage {
                 let live = if s.door { live } else { live.on_press(Msg::Remote("door")) };
                 layers = layers.push(container(live).padding(iced::Padding { top: anchor.y, left: anchor.x, right: 0.0, bottom: 0.0 }).width(Length::Fill).height(Length::Fill));
             }
+        }
+        // The size just changed: said in the middle for a moment, then it fades.
+        if let Some(t) = self.zoom_said.filter(|t| t.elapsed() < Duration::from_millis(1400)) {
+            let a = (1.0 - (t.elapsed().as_secs_f32() - 0.9).max(0.0) / 0.5).clamp(0.0, 1.0);
+            let said = if self.zoom_full { format!("{:.0} % · the largest for this window's width", self.zoom * 100.0) } else { format!("{:.0} %", self.zoom * 100.0) };
+            let pill = container(text(said).font(MONO).size(if self.zoom_full { WORD } else { LEAD }).color(rgb(pal.sel, a)))
+                .padding([10, 22])
+                .style(move |_| container::Style { background: Some(Background::Color(rgb(pal.ink1, 0.85 * a))), border: Border { color: rgb(pal.faint, a), width: 1.0, radius: 14.0.into() }, ..container::Style::default() });
+            layers = layers.push(container(pill).width(Length::Fill).height(Length::Fill).align_x(Alignment::Center).align_y(Alignment::Center));
         }
         if staged {
             // Remote access: a round button in the upper right corner, left of the updates mark.
@@ -5785,6 +6236,12 @@ impl Stage {
             // Enter that a text field took (its own "send") is not also the screen's step.
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Enter), .. }) if status == iced::event::Status::Ignored => Some(Msg::Enter),
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Character(c), modifiers, .. }) if modifiers.control() && c.as_str() == "r" => Some(Msg::Again),
+            // The size, as in a browser: Ctrl + and Ctrl − (also Ctrl = on keyboards where + needs Shift), Ctrl 0 for 100 %.
+            Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Character(c), modifiers, .. }) if modifiers.control() && matches!(c.as_str(), "+" | "=" | "-" | "0") => Some(Msg::Zoom(match c.as_str() {
+                "-" => -1,
+                "0" => 0,
+                _ => 1,
+            })),
             _ => None,
         });
         // Twenty pictures a second in front (the current is slow; the old app used fifteen);
@@ -5871,6 +6328,18 @@ const HELP: &str = "Orbit: your Sparks, run with Vade. (`orbit` and `orbit-app` 
                                 (--here: this computer only); the app has the same under Setup → Uninstall
   orbit help                    this list
 ";
+
+/// The sizes the app steps through (Ctrl + / Ctrl −, and Setup › Theme).
+const ZOOMS: [f32; 9] = [0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.4, 1.6];
+/// The narrowest the window may become in the app's own units by a larger size: below it the rack's
+/// devices and the line of words run into each other.
+const ZOOM_ROOM: f32 = 760.0;
+
+/// A look at a device that failed because it did not answer (off, starting, or not on the network),
+/// as against one that found something wrong there.
+fn silent(s: &engine::State) -> bool {
+    matches!(s, engine::State::Failed(why) if why.starts_with("The app cannot"))
+}
 
 fn main() -> iced::Result {
     let mut args: Vec<String> = std::env::args().skip(1).collect();

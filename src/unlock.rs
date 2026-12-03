@@ -65,7 +65,8 @@ pub fn waiting() -> Option<String> {
     doors().into_iter().find(|d| address(d).is_some_and(waits))
 }
 
-/// Looks every 15 seconds while `alive` is on: the door that waits, or none.
+/// Looks every 3 seconds while `alive` is on: the door that waits, or none. A door is not the
+/// head's own SSH (no firewall counts it), and the moment the password is taken should show at once.
 pub fn watch(alive: Arc<AtomicBool>) -> Arc<Mutex<Option<String>>> {
     let out = Arc::new(Mutex::new(None));
     let shared = out.clone();
@@ -75,7 +76,7 @@ pub fn watch(alive: Arc<AtomicBool>) -> Arc<Mutex<Option<String>>> {
         }
         while alive.load(Ordering::Relaxed) {
             *shared.lock().unwrap() = waiting();
-            for _ in 0..15 {
+            for _ in 0..3 {
                 std::thread::sleep(Duration::from_secs(1));
                 if !alive.load(Ordering::Relaxed) {
                     return;
