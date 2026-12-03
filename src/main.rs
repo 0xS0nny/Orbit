@@ -555,6 +555,8 @@ struct Stage {
     hush: Arc<std::sync::atomic::AtomicBool>,
     /// Uninstall: whether the rack's devices are cleaned too, and how far it has come.
     uninstall_rack: bool,
+    /// Uninstall: the full list of what goes and what stays is open.
+    uninstall_details: bool,
     uninstall: Option<uninstall::Shared>,
     uninstalled: uninstall::Progress,
 }
@@ -749,6 +751,7 @@ impl Stage {
             relined: false,
             hush: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             uninstall_rack: true,
+            uninstall_details: false,
             uninstall: None,
             uninstalled: uninstall::Progress::default(),
         }
@@ -2510,6 +2513,7 @@ impl Stage {
                         "cables" => Some(Scene::Cables),
                         "theme" => Some(Scene::Theme),
                         "vade" => Some(Scene::Engine),
+                        "uninstall" => Some(Scene::Uninstall),
                         _ => None,
                     });
                     if let Some(page) = page {
@@ -3510,6 +3514,9 @@ impl Stage {
                 self.stir();
             }
             Msg::Uninstall("rack") => self.uninstall_rack = !self.uninstall_rack,
+            Msg::Uninstall("all") => self.uninstall_rack = true,
+            Msg::Uninstall("here") => self.uninstall_rack = false,
+            Msg::Uninstall("details") => self.uninstall_details = !self.uninstall_details,
             Msg::Uninstall("go") => {
                 if self.armed.as_deref() != Some("uninstall") {
                     self.armed = Some("uninstall".into());
@@ -5074,7 +5081,7 @@ impl Stage {
     fn uninstall_view(&self) -> Element<'_, Msg> {
         let pal = self.field.palette().content();
         let rect = self.search_rect();
-        let width = rect.w.min(820.0);
+        let width = (self.size.width - 120.0).clamp(rect.w.min(520.0), 760.0);
         let label = |t: String| text(t).font(MONO).size(SMALL).color(rgb(pal.ink3, 1.0));
         let small = |t: String| text(t).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0)).width(Length::Fill);
         let quiet = |label: &'static str, msg: Msg| button(text(label).font(MONO).size(SMALL)).padding([0, 4]).on_press(msg).style(move |_, status| button::Style { background: None, text_color: rgb(if matches!(status, button::Status::Hovered) { pal.sel } else { pal.ink3 }, 1.0), ..button::Style::default() });
@@ -5085,10 +5092,9 @@ impl Stage {
             scrollable::Style { container: container::Style::default(), vertical_rail: rail, horizontal_rail: rail, gap: None }
         };
         let bar = || scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4).margin(2));
-        let line = |who: String, what: String| row![text(who).font(MONO).size(WORD).color(rgb(pal.text, 1.0)).width(170), text(what).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0)).width(Length::Fill)].spacing(12);
         let mut body = column![
             label("UNINSTALL".into()),
-            text("Removes Orbit and leaves nothing of its own behind: first on the rack's devices, while the app's key still opens them, then on this computer. Then the window closes.").font(SANS).size(BODY).color(rgb(pal.text, 1.0)).width(Length::Fill),
+            text("Takes away everything Orbit added, then closes the window. Vade, your models and the cabling stay.").font(SANS).size(BODY).color(rgb(pal.text, 1.0)).width(Length::Fill),
         ]
         .spacing(8)
         .width(width);
@@ -5119,85 +5125,97 @@ impl Stage {
             }
             return container(scrollable(container(body).width(Length::Fill).align_x(Alignment::Center)).direction(bar()).style(thin).height(rect.h)).width(Length::Fill).into();
         }
-        // On the rack: each device and what goes from it, the head last.
-        if let Some(r) = self.rack.as_ref() {
-            body = body.push(Space::with_height(6)).push(label("ON THE RACK".into()));
-            body = body.push(switch("From the rack's devices too", self.uninstall_rack, pal, Some(Msg::Uninstall("rack"))));
-            if self.uninstall_rack {
-                let mut devices: Vec<&rack::Device> = r.device.iter().collect();
-                devices.sort_by_key(|d| if d.address == r.head { 2 } else if d.kind == "switch" { 1 } else { 0 });
-                // Devices that lose the same things share one row (in the order they are done).
-                let mut groups: Vec<(Vec<String>, String)> = vec![];
-                for d in devices {
-                    let head = d.address == r.head;
-                    let who = format!("{}{}", if d.name.is_empty() { &d.address } else { &d.name }, if head { " · head" } else { "" });
-                    let what = uninstall::parts(d, head);
-                    match groups.last_mut() {
-                        Some((names, w)) if *w == what && !head => names.push(who),
-                        _ => groups.push((vec![who], what)),
-                    }
+        // Before: from where, what goes (in short, the rest on request), the password, the button.
+        let details = self.uninstall_details;
+        if self.rack.is_some() {
+            let pick = |on: bool, name: &'static str, msg: Msg| word(format!("{} {name}", if on { "(•)" } else { "( )" }), on, 1.0, pal, msg);
+            body = body.push(column![
+                label("FROM WHERE".into()),
+                row![pick(self.uninstall_rack, "The rack and this computer", Msg::Uninstall("all")), pick(!self.uninstall_rack, "Only this computer", Msg::Uninstall("here"))].spacing(28),
+                small(if self.uninstall_rack { "The rack's devices first, while the app's key still opens them, then this computer.".into() } else { "The rack's devices keep Orbit's parts and the app's key; only this computer is cleaned.".into() }),
+            ].spacing(10));
+        }
+        // What goes: one line a device (devices that lose the same share one), this computer last.
+        let mut rows: Vec<(String, String, String)> = vec![];
+        if let Some(r) = rack {
+            let mut devices: Vec<&rack::Device> = r.device.iter().filter(|d| !d.this).collect();
+            devices.sort_by_key(|d| if d.address == r.head { 2 } else if d.kind == "switch" { 1 } else { 0 });
+            for d in devices {
+                let head = d.address == r.head;
+                let who = format!("{}{}", if d.name.is_empty() { &d.address } else { &d.name }, if head { " · head" } else { "" });
+                let (short, full) = (uninstall::brief(d, head), uninstall::parts(d, head));
+                match rows.last_mut() {
+                    Some((names, s, f)) if *s == short && *f == full && !head => names.push_str(&format!("\n{who}")),
+                    _ => rows.push((who, short, full)),
                 }
-                for (names, what) in groups {
-                    let one: Element<'_, Msg> = if names.len() == 1 {
-                        line(names[0].clone(), what).into()
-                    } else {
-                        column![text(names.join(" · ")).font(MONO).size(WORD).color(rgb(pal.text, 1.0)), row![Space::with_width(182), text(what).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0)).width(Length::Fill)]].spacing(2).into()
-                    };
-                    body = body.push(one);
-                }
-                body = body.push(small("Root-owned parts need your sudo password there, as installing the helper did: used once, not kept, tried on every device. If you leave it empty, or a device is off or refuses, they are listed afterwards with the commands to finish by hand; the others go on.".into()));
-                let field = move |_: &Theme, status: text_input::Status| text_input::Style {
-                    background: Background::Color(rgb(pal.bg, 0.72)),
-                    border: Border { color: rgb(if matches!(status, text_input::Status::Focused) { pal.ink3 } else { pal.ink1 }, 1.0), width: 1.0, radius: RADIUS.into() },
-                    icon: rgb(pal.muted, 1.0),
-                    placeholder: rgb(pal.faint, 1.0),
-                    value: rgb(pal.text, 1.0),
-                    selection: rgb(pal.ink2, 1.0),
-                };
-                body = body.push(text_input("sudo password (optional)", &self.sudo).secure(true).on_input(Msg::Sudo).font(MONO).size(WORD).padding([7, 10]).width(320).style(field));
+            }
+        }
+        let here_full = if bar::private() { format!("only this second profile's files ({}); the program and the desktop's parts stay", rack::folder().display()) } else { uninstall::HERE_GOES.join(" · ") };
+        rows.push(("this computer".into(), if bar::private() { "this profile's files".into() } else { uninstall::HERE_BRIEF.into() }, here_full));
+        let mut goes = column![row![label("WHAT GOES".into()), Space::with_width(Length::Fill), quiet(if details { "details ▴" } else { "details ▾" }, Msg::Uninstall("details"))].align_y(Alignment::Center)].spacing(8);
+        let mut table = column![].spacing(if details { 12 } else { 6 });
+        for (who, short, full) in rows {
+            let names = text(who).font(MONO).size(SMALL).color(rgb(pal.text, 1.0)).width(Length::FillPortion(2));
+            table = table.push(if details {
+                Element::from(column![names, text(full).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0)).width(Length::Fill)].spacing(3))
             } else {
-                body = body.push(small("Off: the devices keep Orbit's parts and the app's key line; only this computer is cleaned.".into()));
+                Element::from(row![names, text(short).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0)).width(Length::FillPortion(3))].spacing(16))
+            });
+        }
+        goes = goes.push(container(table).padding([12, 14]).width(Length::Fill).style(move |_| boxed(pal, false)));
+        // What stays.
+        let mut stays = column![label("STAYS".into())].spacing(8);
+        if details {
+            let mut list: Vec<String> = uninstall::STAYS.iter().map(|s| s.to_string()).collect();
+            if rack.is_some() {
+                list.push("Linger on the head (your services there run without a login): switched off only where Orbit wrote down that it switched it on, and no other service of yours needs it.".into());
             }
-        }
-        // What stands in the way, or what to know before the second click.
-        let blocker = self.uninstall_blocker();
-        body = body.push(Space::with_height(8));
-        if let Some(b) = &blocker {
-            body = body.push(text(format!("Not now: {b}. Uninstall waits until it has finished; Orbit stops nothing for it.")).font(SANS).size(SMALL).color(rgb(pal.sel, 1.0)).width(Length::Fill));
-        } else if self.ran.status.as_ref().is_some_and(|s| s.ready) {
-            body = body.push(text("A model is being served. Orbit stops nothing: it keeps running under Vade (stop it first under Models if you want it gone). What Orbit added for it ends: remote access and the live count.").font(SANS).size(SMALL).color(rgb(pal.text, 1.0)).width(Length::Fill));
-        }
-        let armed = self.armed.as_deref() == Some("uninstall");
-        body = body.push(look::sure(if rack.is_some() { "Uninstall Orbit from the rack and this computer" } else { "Uninstall Orbit from this computer" }, armed, pal, blocker.is_none().then_some(Msg::Uninstall("go"))));
-        if armed {
-            body = body.push(text("Click again: this cannot be undone. The window closes at the end; a desktop notice says when everything is gone.").font(SANS).size(SMALL).color(rgb(pal.text, 1.0)).width(Length::Fill));
-        }
-        // What goes from this computer and what stays, side by side, under the button (so that the
-        // button is in view on a usual window).
-        let mut here = column![label("ON THIS COMPUTER".into())].spacing(6).width(Length::FillPortion(2));
-        if bar::private() {
-            here = here.push(small(format!("·  only this second profile's files ({}); the program and the desktop's parts stay", rack::folder().display())));
+            for s in list {
+                stays = stays.push(small(format!("·  {s}")));
+            }
         } else {
-            for g in uninstall::HERE_GOES {
-                here = here.push(small(format!("·  {g}")));
-            }
-        }
-        let mut stays = column![label("STAYS".into())].spacing(6).width(Length::FillPortion(3));
-        for s in uninstall::STAYS {
-            stays = stays.push(small(format!("·  {s}")));
-        }
-        if rack.is_some() {
-            stays = stays.push(small("·  Linger on the head (your services there run without a login): switched off only where Orbit wrote down that it switched it on, and no other service of yours needs it.".into()));
+            stays = stays.push(text(uninstall::STAYS_BRIEF).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0)));
         }
         let others: Vec<String> = self.orbits.keys().filter_map(|ip| self.rack.as_ref()?.device.iter().find(|d| &d.address == ip)).map(|d| if d.name.is_empty() { d.address.clone() } else { d.name.clone() }).collect();
         if !others.is_empty() {
-            stays = stays.push(small(format!("·  Orbit as installed on {}: uninstall it there (orbit uninstall --here), as it is that computer's own.", others.join(", "))));
+            stays = stays.push(small(format!("Orbit on {} is that computer's own: uninstall it there.", others.join(", "))));
         }
-        body = body.push(Space::with_height(10)).push(row![here, stays].spacing(24));
-        body = body.push(small("The same from a terminal: orbit uninstall   (orbit uninstall --here: this computer only).".into()));
+        body = body.push(column![goes, stays].spacing(18));
+        // The password, for what root owns on the devices.
+        if rack.is_some() {
+            let field = move |_: &Theme, status: text_input::Status| text_input::Style {
+                background: Background::Color(rgb(pal.bg, 0.72)),
+                border: Border { color: rgb(if matches!(status, text_input::Status::Focused) { pal.ink3 } else { pal.ink1 }, 1.0), width: 1.0, radius: RADIUS.into() },
+                icon: rgb(pal.muted, 1.0),
+                placeholder: rgb(pal.faint, 1.0),
+                value: rgb(pal.text, 1.0),
+                selection: rgb(pal.ink2, 1.0),
+            };
+            body = body.push(column![
+                label("YOUR SUDO PASSWORD ON THE DEVICES".into()),
+                text_input("optional", &self.sudo).secure(true).on_input(Msg::Sudo).font(MONO).size(WORD).padding([7, 10]).width(320).style(field),
+                small("For the parts root owns (the helper, the rules). Used once, not kept. Without it, or where a device is off, Orbit shows the commands to finish by hand.".into()),
+            ].spacing(8));
+        }
+        // What stands in the way, or what to know before the second click; then the button.
+        let blocker = self.uninstall_blocker();
+        let mut go = column![].spacing(8);
+        if let Some(b) = &blocker {
+            go = go.push(text(format!("Not now: {b}. Uninstall waits until it has finished.")).font(SANS).size(SMALL).color(rgb(pal.sel, 1.0)).width(Length::Fill));
+        } else if self.ran.status.as_ref().is_some_and(|s| s.ready) {
+            go = go.push(small("A model is running: it keeps running under Vade. Stop it under Models first if you want it gone.".into()));
+        }
+        let armed = self.armed.as_deref() == Some("uninstall");
+        go = go.push(look::sure(if rack.is_some() { "Uninstall Orbit from the rack and this computer" } else { "Uninstall Orbit from this computer" }, armed, pal, blocker.is_none().then_some(Msg::Uninstall("go"))));
+        if armed {
+            go = go.push(text("Click again: this cannot be undone. The window closes at the end; a desktop notice says when everything is gone.").font(SANS).size(SMALL).color(rgb(pal.text, 1.0)).width(Length::Fill));
+        }
+        go = go.push(small("From a terminal: orbit uninstall (or orbit uninstall --here for this computer only).".into()));
+        body = body.push(go);
         if let Some(n) = &self.note {
             body = body.push(small(n.clone()));
         }
+        let body = body.spacing(16);
         container(scrollable(container(body).width(Length::Fill).align_x(Alignment::Center)).direction(bar()).style(thin).height(rect.h)).width(Length::Fill).into()
     }
 
