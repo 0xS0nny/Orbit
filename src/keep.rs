@@ -136,8 +136,23 @@ fn move_old(head: &Device) {
     });
 }
 
+/// An installed keeper runs this Orbit's script: one written by an older Orbit is replaced, and
+/// the keeper started again with it.
+fn renew(head: &Device) {
+    const INSTALLED: &str = r#"[ -f ~/.config/systemd/user/orbit-app-keeper.service ] && cat ~/.orbit-app/keeper.sh 2>/dev/null; true"#;
+    let Ok(now) = output(&mut on_head(head, INSTALLED), None) else { return };
+    if now.trim().is_empty() || now == SCRIPT {
+        return;
+    }
+    if output(&mut on_head(head, "cat > ~/.orbit-app/keeper.sh.new && mv ~/.orbit-app/keeper.sh.new ~/.orbit-app/keeper.sh"), Some(SCRIPT.as_bytes())).is_ok() {
+        let _ = output(&mut on_head(head, "systemctl --user restart orbit-app-keeper.service 2>&1; true"), None);
+        crate::note::note("the keeper on the head runs this Orbit's script now");
+    }
+}
+
 fn read(shared: &Shared, head: &Device) {
     move_old(head);
+    renew(head);
     let said = output(&mut on_head(head, ASK), None).unwrap_or_default();
     let mut parts = said.splitn(3, "==\n");
     let (top, history, days) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));

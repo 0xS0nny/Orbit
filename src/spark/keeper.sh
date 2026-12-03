@@ -21,7 +21,13 @@ on() {
 once() {
   local now status ready model endpoint out=0 in=0 watts=0 m s w
   now=$(date +%s)
-  status=$(vade status --json 2>/dev/null)
+  # The app's own start or stop runs: Vade is not asked now (with copies, its status takes each
+  # Spark's lock, and the start would find one locked), and nothing is started by this either.
+  local f p busy=
+  for f in "$D/start.pid" "$D/stop.pid"; do p=$(cat "$f" 2>/dev/null) && kill -0 "$p" 2>/dev/null && busy=1; done
+  if [ -n "$busy" ]; then status=; else status=$(vade status --json 2>/dev/null); fi
+  # A Spark busy with another of Vade's operations: asked once more, as Vade advises.
+  case "$status" in *"Retry shortly"*) sleep 2; status=$(vade status --json 2>/dev/null);; esac
   ready=0; echo "$status" | grep -q '"ready":true' && ready=1
   model=$(echo "$status" | sed -n 's/.*"model":"\([^"]*\)".*/\1/p' | head -1)
   endpoint=$(echo "$status" | sed -n 's/.*"endpoint":"\([^"]*\)".*/\1/p' | head -1)
@@ -38,7 +44,7 @@ once() {
   echo "$now $ready ${model:--} ${out:-0} ${in:-0} $watts" >> "$D/history"
 
   # Coming back after a power cut.
-  [ -s "$D/wanted" ] && [ "$ready" = 0 ] || return 0
+  [ -z "$busy" ] && [ -s "$D/wanted" ] && [ "$ready" = 0 ] || return 0
   echo "$status" | grep -q '"phase":"\(starting\|loading\|running\|ready\)"' && return 0
   # Half an hour from when the system started, not from power-on: a wait at the disk's password
   # prompt (before the system starts) does not count.
