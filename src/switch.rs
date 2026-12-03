@@ -1,5 +1,9 @@
-//! The switch, read through the head: its ports with their speeds, and which device of the
-//! rack is on which port. MikroTik RouterOS is the one kind read so far. It reads only.
+//! The switch: its ports with their speeds, and which device of the rack is on which port. It reads only.
+//!
+//! A MikroTik (RouterOS) is asked itself, through the head or the app's own way in. Any other
+//! switch, or one the app has no way into, is found from the other side: most managed switches
+//! announce themselves on every port (LLDP), and a device that listens (`lldpd`, as on a Spark)
+//! knows the switch's name and the port it is plugged into. The speed is the device's own card's.
 
 use crate::engine::{on_head, safe};
 use crate::prep::{self, output};
@@ -17,6 +21,10 @@ pub struct Port {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Switch {
+    /// Its own name, as it announces it (LLDP); empty when read from RouterOS.
+    pub name: String,
+    /// Found from its neighbours' side (LLDP), not asked itself.
+    pub heard: bool,
     pub board: String,
     pub version: String,
     pub uptime: String,
@@ -69,9 +77,137 @@ pub fn read(head: &Device, switch: &Device) -> Result<Switch, String> {
     if sw.ports.is_empty() { Err("It answered, but not with ports: only MikroTik RouterOS is supported so far.".into()) } else { Ok(sw) }
 }
 
+/// What a device that listens for its neighbours says, and its own cards: `lldpctl` and /sys.
+const HEAR: &str = r#"lldpctl -f keyvalue 2>/dev/null; for i in /sys/class/net/*; do n=${i##*/}; echo "card.$n.mac=$(cat $i/address 2>/dev/null)"; echo "card.$n.speed=$(cat $i/speed 2>/dev/null)"; done"#;
+
+/// One switch port a device is on, as that device hears it.
+#[derive(Clone, Debug, PartialEq)]
+struct Heard {
+    /// The switch: its own address on the wire (to tell switches apart), name, description.
+    chassis: String,
+    name: String,
+    descr: String,
+    port: String,
+    /// The card of the device on that port, and its speed in Mb/s.
+    mac: String,
+    speed: u32,
+}
+
+fn hear(text: &str) -> Vec<Heard> {
+    let card = |c: &str, k: &str| text.lines().find_map(|l| l.strip_prefix(&format!("card.{c}.{k}="))).unwrap_or("").trim().to_string();
+    // One neighbour after another, each starting with its `lldp.<card>.via=` line: a card can
+    // hear several (a Spark hears the others over its fast cables, too).
+    let mut neighbours: Vec<(String, BTreeMap<String, String>)> = vec![];
+    for line in text.lines() {
+        let Some((key, value)) = line.strip_prefix("lldp.").and_then(|l| l.split_once('=')) else { continue };
+        let Some((c, field)) = key.split_once('.') else { continue };
+        if field == "via" || neighbours.last().is_none_or(|(last, _)| last != c) {
+            neighbours.push((c.to_string(), BTreeMap::new()));
+        }
+        if let Some((_, fields)) = neighbours.last_mut() {
+            fields.entry(field.to_string()).or_insert_with(|| value.trim().to_string());
+        }
+    }
+    neighbours
+        .into_iter()
+        .filter_map(|(c, f)| {
+            let at = |k: &str| f.get(k).cloned().unwrap_or_default();
+            let port = [at("port.ifname"), at("port.id"), at("port.descr")].into_iter().find(|p| !p.is_empty())?;
+            Some(Heard { chassis: at("chassis.mac").to_lowercase(), name: at("chassis.name"), descr: at("chassis.descr"), port, mac: card(&c, "mac").to_lowercase(), speed: card(&c, "speed").parse().unwrap_or(0) })
+        })
+        .filter(|h| !h.chassis.is_empty() && !h.mac.is_empty())
+        .collect()
+}
+
+/// A speed as switches write it: `10Gbps`, `2.5Gbps`, `100Mbps`.
+fn rate(mbps: u32) -> String {
+    match mbps {
+        0 => String::new(),
+        m if m >= 1000 && m % 1000 == 0 => format!("{}Gbps", m / 1000),
+        m if m >= 1000 => format!("{}Gbps", m as f32 / 1000.0),
+        m => format!("{m}Mbps"),
+    }
+}
+
+/// The model in a switch's description: a MikroTik says it last (`… CRS312-4C+8XG`), others
+/// are kept short.
+fn model(descr: &str) -> String {
+    if descr.starts_with("MikroTik") {
+        return descr.split_whitespace().last().unwrap_or("").to_string();
+    }
+    let first = descr.split([',', '\n']).next().unwrap_or("").trim();
+    first.chars().take(40).collect()
+}
+
+/// The switch the rack's devices are plugged into, from what they hear: the one most of their
+/// own cards (the rack's addresses) are on, with every port a device of the rack is on.
+fn gather(heard: &[Heard], rack_macs: &[String]) -> Option<Switch> {
+    let on_rack = |h: &Heard| rack_macs.iter().any(|m| m.eq_ignore_ascii_case(&h.mac));
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for h in heard.iter().filter(|h| on_rack(h)) {
+        *counts.entry(h.chassis.as_str()).or_default() += 1;
+    }
+    let chassis = counts.into_iter().max_by_key(|(_, n)| *n)?.0.to_string();
+    let mine: Vec<&Heard> = heard.iter().filter(|h| h.chassis == chassis).collect();
+    let first = mine.first()?;
+    let mut ports: Vec<Port> = vec![];
+    for h in &mine {
+        match ports.iter_mut().find(|p| p.name == h.port) {
+            Some(p) => p.macs.push(h.mac.clone()),
+            None => ports.push(Port { name: h.port.clone(), rate: rate(h.speed), macs: vec![h.mac.clone()] }),
+        }
+    }
+    // In the switch's own order: ether2 before ether10.
+    let key = |n: &str| {
+        let digits: String = n.chars().rev().take_while(|c| c.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
+        (n[..n.len() - digits.len()].to_string(), digits.parse::<u32>().unwrap_or(0))
+    };
+    ports.sort_by_key(|p| key(&p.name));
+    Some(Switch { name: first.name.clone(), heard: true, board: model(&first.descr), ports, ..Switch::default() })
+}
+
+/// The switch as the rack's devices hear it: each device the app can log in to is asked at once
+/// (a Spark listens; others may not, and then say nothing). `None` when none hears one.
+pub fn heard(devices: &[Device]) -> Option<Switch> {
+    let rack_macs: Vec<String> = devices.iter().filter(|d| !d.mac.is_empty()).map(|d| d.mac.to_lowercase()).collect();
+    let all: Vec<Heard> = std::thread::scope(|s| {
+        let asks: Vec<_> = devices
+            .iter()
+            .filter(|d| d.kind != "switch" && (d.this || !d.user.is_empty()))
+            .map(|d| s.spawn(move || output(&mut on_head(d, &format!("timeout 8 sh -c '{}'", HEAR.replace('\'', r"'\''"))), None).map(|t| hear(&t)).unwrap_or_default()))
+            .collect();
+        asks.into_iter().flat_map(|a| a.join().unwrap_or_default()).collect()
+    });
+    gather(&all, &rack_macs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_switch_is_heard_from_its_neighbours() {
+        let spark = |card: &str, mac: &str, port: &str| format!("lldp.{card}.via=LLDP\nlldp.{card}.chassis.mac=02:00:00:00:00:01\nlldp.{card}.chassis.name=CRS312\nlldp.{card}.chassis.descr=MikroTik RouterOS 7.25.2 2026-11-20 11:11:10 CRS312-4C+8XG\nlldp.{card}.port.ifname={port}\nlldp.{card}.port.descr=bridge/{port}\ncard.{card}.mac={mac}\ncard.{card}.speed=10000\ncard.lo.mac=00:00:00:00:00:00\ncard.lo.speed=\n");
+        // The fast card hears two other Sparks: two neighbours on one card, each read whole.
+        let fast = "lldp.np0.via=LLDP\nlldp.np0.chassis.mac=4c:bb:47:00:00:0a\nlldp.np0.chassis.name=spark-a\nlldp.np0.port.ifname=np0\nlldp.np0.via=LLDP\nlldp.np0.chassis.mac=4c:bb:47:00:00:0b\nlldp.np0.chassis.name=spark-b\nlldp.np0.port.ifname=np1\ncard.np0.mac=4c:bb:47:00:00:0c\ncard.np0.speed=200000\n";
+        let two = hear(fast);
+        assert_eq!(two.iter().map(|h| (h.name.as_str(), h.port.as_str(), h.speed)).collect::<Vec<_>>(), vec![("spark-a", "np0", 200000), ("spark-b", "np1", 200000)]);
+        let a = hear(&spark("enP7s7", "4c:bb:47:00:00:01", "ether2"));
+        assert_eq!(a, vec![Heard { chassis: "02:00:00:00:00:01".into(), name: "CRS312".into(), descr: "MikroTik RouterOS 7.25.2 2026-11-20 11:11:10 CRS312-4C+8XG".into(), port: "ether2".into(), mac: "4c:bb:47:00:00:01".into(), speed: 10000 }]);
+        let mut all = a;
+        all.extend(hear(&spark("enP7s7", "4c:bb:47:00:00:02", "ether10")));
+        all.extend(hear(&spark("eno1", "00:11:22:33:44:55", "ether1")));
+        // Another switch, heard on a card that is not the rack's address: not the rack's switch.
+        all.push(Heard { chassis: "aa:aa:aa:aa:aa:aa".into(), name: "other".into(), descr: String::new(), port: "1".into(), mac: "4c:bb:47:00:00:09".into(), speed: 200000 });
+        let sw = gather(&all, &["4c:bb:47:00:00:01".into(), "4C:BB:47:00:00:02".into()]).unwrap();
+        assert_eq!((sw.name.as_str(), sw.board.as_str(), sw.heard), ("CRS312", "CRS312-4C+8XG", true));
+        assert_eq!(sw.ports.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["ether1", "ether2", "ether10"]);
+        assert_eq!((sw.ports[1].rate.as_str(), sw.ports[1].macs.clone()), ("10Gbps", vec!["4c:bb:47:00:00:01".to_string()]));
+        assert!(gather(&all, &["ff:ff:ff:ff:ff:ff".into()]).is_none());
+        assert_eq!((rate(2500), rate(200000), rate(100), rate(0)), ("2.5Gbps".to_string(), "200Gbps".to_string(), "100Mbps".to_string(), String::new()));
+        assert_eq!(model("Cisco IOS Software, C2960 Software (C2960-LANBASEK9-M)"), "Cisco IOS Software");
+        assert!(std::process::Command::new("sh").args(["-n", "-c", HEAR]).status().unwrap().success());
+    }
 
     #[test]
     fn a_mikrotiks_answer_is_read() {
@@ -82,5 +218,13 @@ mod tests {
         assert_eq!(sw.ports[1], Port { name: "combo3".into(), rate: "2.5Gbps".into(), macs: vec!["00:1d:63:00:00:02".into()] });
         assert_eq!(sw.ports[2].macs, vec!["4c:bb:47:00:00:01"]);
         assert!(sw.ports[0].macs.is_empty());
+    }
+
+    /// Against the real rack in `ORBIT_APP_HOME`: `cargo test heard_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn heard_live() {
+        let rack = crate::rack::load().expect("a rack");
+        println!("{:#?}", heard(&rack.device));
     }
 }

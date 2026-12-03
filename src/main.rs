@@ -1300,6 +1300,11 @@ impl Stage {
         // Sparks the switch sees that the rack does not have yet (a Spark just plugged in).
         let new_sparks = |macs: &[String]| macs.iter().filter(|m| !known(m) && m.to_lowercase().starts_with(scan::SPARK_MAC)).count();
         let switch = devices.iter().find(|d| d.kind == "switch");
+        // A switch the rack does not list, but its devices are plugged into (they hear it): drawn by its own name.
+        let switch_name = match switch {
+            Some(d) => Some(if d.name.is_empty() { d.address.clone() } else { d.name.clone() }),
+            None => plan.as_ref().filter(|s| s.heard).map(|s| [&s.name, &s.board].into_iter().find(|n| !n.is_empty()).cloned().unwrap_or_else(|| "Switch".into())),
+        };
         let news = self.news();
         // A CRS312 is drawn as its front really is: ether1-4, ether5-8, combo1-4, then the management port.
         let front: Vec<(String, f32)> = if plan.as_ref().is_some_and(|sw| sw.board.starts_with("CRS312")) {
@@ -1309,7 +1314,7 @@ impl Stage {
             vec![]
         };
         let port = |name: &str| plan.as_ref().and_then(|sw| sw.ports.iter().find(|p| p.name == name));
-        let jacks: Vec<map::Jack> = if front.is_empty() {
+        let mut jacks: Vec<map::Jack> = if front.is_empty() {
             plan.iter().flat_map(|sw| sw.ports.iter()).map(|p| map::Jack { name: p.name.clone(), rate: p.rate.clone(), others: p.macs.iter().filter(|m| !known(m)).count(), new_sparks: new_sparks(&p.macs), at: None, linked: true }).collect()
         } else {
             front.iter().map(|(name, at)| map::Jack { name: name.clone(), rate: port(name).map(|p| p.rate.clone()).unwrap_or_default(), others: port(name).map_or(0, |p| p.macs.iter().filter(|m| !known(m)).count()), new_sparks: port(name).map_or(0, |p| new_sparks(&p.macs)), at: Some(*at), linked: port(name).is_some() }).collect()
@@ -1342,6 +1347,14 @@ impl Stage {
                 }
             })
             .collect();
+        // A switch that says nothing about itself (unmanaged, or no way into it): a plain one, a
+        // jack for every device of the rack, lit while the device answers.
+        if switch_name.is_some() && plan.is_none() {
+            for (k, u) in units.iter_mut().enumerate() {
+                jacks.push(map::Jack { name: String::new(), rate: String::new(), others: 0, new_sparks: 0, at: None, linked: !u.off });
+                u.jack = Some(k);
+            }
+        }
         // In the order of the jacks, so no cable crosses another; what has no jack keeps its place after.
         units.sort_by_key(|u| u.jack.unwrap_or(usize::MAX));
         let place = |spark: &str| units.iter().position(|u| u.address == spark);
@@ -1364,7 +1377,7 @@ impl Stage {
         canvas(map::Map {
             pal,
             units,
-            switch: switch.map(|d| (if d.name.is_empty() { d.address.clone() } else { d.name.clone() }, jacks)),
+            switch: switch_name.map(|n| (n, jacks)),
             links,
             serving: self.ran.status.as_ref().is_some_and(|s| s.ready),
             active,
@@ -2066,20 +2079,29 @@ impl Stage {
 
     /// The switch's jacks for the map, asked every 20 seconds at most while the rack page shows
     /// (a cable plugged in or out, a new device on a jack). It reads only.
+    /// The switch, read again: a MikroTik the app has a way into is asked itself; any other (or
+    /// none declared) is heard from the devices plugged into it, a little less often.
     fn read_switch(&mut self) {
-        if self.plan_at.is_some_and(|t| t.elapsed() < Duration::from_secs(20)) {
+        let heard = self.plan.lock().unwrap().as_ref().is_none_or(|s| s.heard);
+        if self.plan_at.is_some_and(|t| t.elapsed() < Duration::from_secs(if heard { 60 } else { 20 })) {
             return;
         }
-        let switch = self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.kind == "switch" && (!d.own.is_empty() || !d.user.is_empty() || !d.ssh.is_empty())).cloned());
-        if let (Some(sw), Some(head)) = (switch, self.head()) {
-            self.plan_at = Some(Instant::now());
-            let out = self.plan.clone();
-            std::thread::spawn(move || {
-                if let Ok(read) = switch::read(&head, &sw) {
-                    *out.lock().unwrap() = Some(read);
-                }
-            });
-        }
+        let Some(rack) = &self.rack else { return };
+        let asked = rack.device.iter().find(|d| d.kind == "switch" && (!d.own.is_empty() || !d.user.is_empty() || !d.ssh.is_empty())).cloned();
+        // Only devices that answer are asked: one that is off would only make the others wait.
+        let listeners: Vec<rack::Device> = rack.device.iter().filter(|d| d.kind != "switch" && !self.not_answering(d) && !self.out_of_reach(d)).cloned().collect();
+        let head = self.head();
+        self.plan_at = Some(Instant::now());
+        let out = self.plan.clone();
+        std::thread::spawn(move || {
+            let read = match (&asked, &head) {
+                (Some(sw), Some(head)) => switch::read(head, sw).ok(),
+                _ => None,
+            };
+            if let Some(sw) = read.or_else(|| switch::heard(&listeners)) {
+                *out.lock().unwrap() = Some(sw);
+            }
+        });
     }
 
     /// The background drawn for the window as it is: its size in the app's units, at the screen's
@@ -2130,10 +2152,23 @@ impl Stage {
             self.prep = self.rack.as_ref().map(|r| prep::check(&r.device, &self.user));
         }
         self.net = Arc::new(Mutex::new(None));
-        if let (true, Some(head)) = (d.kind == "switch" && (!d.ssh.is_empty() || !d.own.is_empty() || !d.user.is_empty()), self.head()) {
-            let (out, sw) = (self.net.clone(), d.clone());
+        if d.kind == "switch" {
+            // Asked itself where the app has a way in (MikroTik); otherwise, or when that fails, as
+            // the devices plugged into it hear it.
+            let (out, sw, head) = (self.net.clone(), d.clone(), self.head());
+            let asked = !d.ssh.is_empty() || !d.own.is_empty() || !d.user.is_empty();
+            let listeners: Vec<rack::Device> = self.rack.as_ref().map(|r| r.device.iter().filter(|x| x.kind != "switch" && !self.not_answering(x) && !self.out_of_reach(x)).cloned().collect()).unwrap_or_default();
             std::thread::spawn(move || {
-                let said = switch::read(&head, &sw);
+                let read = match (asked, &head) {
+                    (true, Some(head)) => switch::read(head, &sw),
+                    _ => Err(String::new()),
+                };
+                let said = read.or_else(|e| {
+                    switch::heard(&listeners).ok_or_else(|| {
+                        let quiet = "It says nothing about its ports to the devices on it: an unmanaged switch, or one that does not announce itself (LLDP). It is drawn plainly, a jack for every device.";
+                        if e.is_empty() { quiet.to_string() } else { format!("{e} {quiet}") }
+                    })
+                });
                 *out.lock().unwrap() = Some(said);
             });
         }
@@ -5439,12 +5474,18 @@ impl Stage {
         if d.kind == "switch" {
             let small = |s: String| text(s).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0));
             let net = self.net.lock().unwrap().clone();
-            if net.is_some() || !d.ssh.is_empty() || !d.own.is_empty() || !d.user.is_empty() {
+            {
                 body = body.push(Space::with_height(16)).push(text("PORTS").font(MONO).size(SMALL).color(rgb(pal.ink3, 1.0)));
             }
             match &net {
                 Some(Ok(sw)) => {
-                    body = body.push(text(format!("{} · RouterOS {} · up {}", sw.board, sw.version, sw.uptime)).font(MONO).size(WORD).color(rgb(pal.text, 1.0)));
+                    let about = if sw.heard {
+                        // Heard from its neighbours: only the ports a device of the rack is on.
+                        format!("{} · as the devices on it hear it", [&sw.board, &sw.name].into_iter().find(|n| !n.is_empty()).cloned().unwrap_or_else(|| "a switch".into()))
+                    } else {
+                        format!("{} · RouterOS {} · up {}", sw.board, sw.version, sw.uptime)
+                    };
+                    body = body.push(text(about).font(MONO).size(WORD).color(rgb(pal.text, 1.0)));
                     let devices = self.rack.as_ref().map(|r| r.device.as_slice()).unwrap_or_default();
                     let mut table = column![].spacing(3);
                     for port in &sw.ports {
@@ -5461,8 +5502,7 @@ impl Stage {
                     body = body.push(table);
                 }
                 Some(Err(e)) => body = body.push(small(e.clone())),
-                None if !d.ssh.is_empty() || !d.own.is_empty() || !d.user.is_empty() => body = body.push(small("asking it…".into())),
-                None => {}
+                None => body = body.push(small("asking it…".into())),
             }
         }
         if d.kind == "spark" && self.care.is_some() {
@@ -5846,6 +5886,8 @@ impl Stage {
             Some(h) => image(h.clone()).width(Length::Fixed(self.size.width)).height(Length::Fixed(self.size.height)).content_fit(ContentFit::Fill).filter_method(image::FilterMethod::Nearest).opacity(1.0 - self.field.sliding()).into(),
             None => Space::new(0, 0).into(),
         };
+        // A low window has no room under the page for it: there it would run into the page's own buttons.
+        let foot: Element<'_, Msg> = if self.size.height >= 640.0 || self.show_cost { foot.into() } else { Space::new(0, 0).into() };
         let mut layers = stack![back, old, foot, copy];
         // The model that serves, live, in the upper left corner: out of the way, always there.
         if staged {
