@@ -176,12 +176,16 @@ pub fn again<'a, M: Clone + 'a>(looking: bool, time: f32, pal: Palette, msg: Opt
 
 /// Something with a few words beside it while the pointer rests on it.
 pub fn tip<'a, M: 'a>(content: Element<'a, M>, words: String, pal: Palette) -> Element<'a, M> {
+    tip_at(content, words, pal, iced::widget::tooltip::Position::Left)
+}
+
+pub fn tip_at<'a, M: 'a>(content: Element<'a, M>, words: String, pal: Palette, at: iced::widget::tooltip::Position) -> Element<'a, M> {
     let card = container(text(words).font(MONO).size(SMALL).color(rgb(pal.text, 1.0))).padding([6, 10]).style(move |_| container::Style {
         background: Some(Background::Color(rgb(pal.bg, 0.98))),
         border: Border { color: rgb(pal.ink2, 1.0), width: 1.0, radius: RADIUS.into() },
         ..container::Style::default()
     });
-    iced::widget::tooltip(content, card, iced::widget::tooltip::Position::Left).gap(8).into()
+    iced::widget::tooltip(content, card, at).gap(8).into()
 }
 
 /// The small pictures on buttons that carry no words.
@@ -216,9 +220,23 @@ impl<M> canvas::Program<M> for Pictured {
         let p = |a: f32, b: f32| Point::new(x + a, y + b);
         match self.icon {
             Icon::Chat => {
-                // The message said, upper left, and the answer, lower right, overlapping a little.
-                f.stroke(&Path::rounded_rectangle(p(-8.5, -7.5), iced::Size::new(11.0, 8.0), 2.5.into()), line);
-                f.fill(&Path::rounded_rectangle(p(-2.5, -0.5), iced::Size::new(11.0, 8.0), 2.5.into()), colour);
+                // A speech bubble with two lines of text in it, its tail down on the left.
+                f.stroke(&Path::new(|b| {
+                    b.move_to(p(-6.0, -7.0));
+                    b.line_to(p(6.0, -7.0));
+                    b.quadratic_curve_to(p(9.0, -7.0), p(9.0, -4.0));
+                    b.line_to(p(9.0, 2.0));
+                    b.quadratic_curve_to(p(9.0, 5.0), p(6.0, 5.0));
+                    b.line_to(p(-2.0, 5.0));
+                    b.line_to(p(-6.0, 8.5));
+                    b.line_to(p(-6.0, 5.0));
+                    b.quadratic_curve_to(p(-9.0, 5.0), p(-9.0, 2.0));
+                    b.line_to(p(-9.0, -4.0));
+                    b.quadratic_curve_to(p(-9.0, -7.0), p(-6.0, -7.0));
+                    b.close();
+                }), line.with_line_join(iced::widget::canvas::LineJoin::Round));
+                f.stroke(&Path::line(p(-5.0, -2.5), p(5.0, -2.5)), line);
+                f.stroke(&Path::line(p(-5.0, 1.0), p(2.0, 1.0)), line);
             }
             Icon::Terminal => {
                 f.stroke(&Path::new(|b| {
