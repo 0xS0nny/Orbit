@@ -17,6 +17,9 @@ pub const TITLE: f32 = 18.0;
 pub const LEAD: f32 = 22.0;
 pub const RADIUS: f32 = 6.0;
 
+/// A device that does not answer: a soft red that reads on every theme's dark and light grounds.
+pub const ALERT: [u8; 3] = [0xe0, 0x6c, 0x7c];
+
 pub fn rgb(c: [u8; 3], a: f32) -> Color {
     Color { r: c[0] as f32 / 255.0, g: c[1] as f32 / 255.0, b: c[2] as f32 / 255.0, a }
 }
