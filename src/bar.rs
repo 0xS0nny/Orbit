@@ -37,6 +37,8 @@ pub struct Spark {
 pub struct Facts {
     /// The head's name while its disk waits for the password after a restart.
     pub locked: Option<String>,
+    /// The head's name while it does not answer on the network (off, or starting).
+    pub away: Option<String>,
     /// What runs or loads (Vade's name for it), whether it answers, and Vade's word for its phase.
     pub model: String,
     pub ready: bool,
@@ -106,6 +108,8 @@ pub fn status(f: &Facts) -> Value {
     let name = title(&f.model);
     let headline = if let Some(head) = &f.locked {
         format!("{head} is waiting for its disk password")
+    } else if let Some(head) = &f.away {
+        format!("{head} does not answer")
     } else if !f.known {
         "Looking at the rack…".to_string()
     } else if on && f.ready {
@@ -116,7 +120,7 @@ pub fn status(f: &Facts) -> Value {
         "Nothing is running".to_string()
     };
     json!({
-        "set_up": true, "reachable": true, "at": now(), "headline": headline,
+        "set_up": true, "reachable": f.away.is_none(), "at": now(), "headline": headline,
         "model": if on { name } else { String::new() }, "ready": on && f.ready, "loading": on && !f.ready,
         "serving": serving, "writing": f.writing, "answering": if on { f.answering } else { 0 },
         "sparks": f.sparks.iter().map(|s| {
@@ -391,7 +395,7 @@ mod tests {
 
     fn rack(model: &str, phase: &str, ready: bool) -> Facts {
         let spark = |name: &str, state| Spark { name: name.into(), address: String::new(), power: false, state, reading: Some(Reading { used: 30.0, total: 120.0, load: 50.0, heat: 40.0, watts: 20.0 }) };
-        Facts { locked: None, model: model.into(), phase: phase.into(), ready, known: true, sparks: vec![spark("a", "serving"), spark("b", "serving")], others: vec![("box".into(), "storage".into(), "10.0.0.3".into(), false, "here")], writing: 0.0, answering: 0 }
+        Facts { locked: None, away: None, model: model.into(), phase: phase.into(), ready, known: true, sparks: vec![spark("a", "serving"), spark("b", "serving")], others: vec![("box".into(), "storage".into(), "10.0.0.3".into(), false, "here")], writing: 0.0, answering: 0 }
     }
 
     #[test]

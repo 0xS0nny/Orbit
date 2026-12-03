@@ -98,7 +98,15 @@ fn doing(shared: &Shared, what: &str) {
 }
 
 fn done(shared: &Shared, d: &Device, said: Result<String, String>) {
-    read(shared, d);
+    finish(shared, d, said, true);
+}
+
+/// `look`: whether the Spark is read again now. Not after a restart or power-off that worked: it is
+/// going down, and a read then would find nothing (the page would lose its helper until reopened).
+fn finish(shared: &Shared, d: &Device, said: Result<String, String>, look: bool) {
+    if look {
+        read(shared, d);
+    }
     let mut c = shared.lock().unwrap();
     c.doing = None;
     let text = match &said {
@@ -151,7 +159,8 @@ pub fn act(shared: &Shared, d: &Device, what: &str, words: &'static [&'static st
         // (sudo, the helper gone, the Spark not reached) is not.
         let gone = words.first().is_some_and(|w| *w == "reboot" || *w == "poweroff");
         let refused = said.as_ref().err().is_some_and(|e| ["sudo", "password", "not found", "No such file", "timed out", "No route", "refused", "Could not resolve"].iter().any(|w| e.contains(w)));
-        done(&shared, &d, if gone && !refused { Ok(if words[0] == "reboot" { "Restarting. It will be back in a minute or two.".into() } else { "Powering off.".into() }) } else { said });
+        let going = gone && !refused;
+        finish(&shared, &d, if going { Ok(if words[0] == "reboot" { "Restarting. It will be back in a minute or two.".into() } else { "Powering off.".into() }) } else { said }, !going);
     });
 }
 

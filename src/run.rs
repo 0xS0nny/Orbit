@@ -220,6 +220,8 @@ pub struct Job {
 pub struct View {
     pub checking: bool,
     pub status: Option<Status>,
+    /// How many looks at what runs in a row the head did not answer.
+    pub missed: u32,
     /// The machines the head's own Vade setup names, if it has one.
     pub setup: Vec<String>,
     /// Per Spark address, per model (index in `KNOWN`): is it there.
@@ -395,8 +397,19 @@ true"#;
     }
     let (out, head) = (shared.clone(), c.head.clone());
     std::thread::spawn(move || {
-        let said = output(&mut on_head(&head, &ask), None).unwrap_or_default();
+        let said = output(&mut on_head(&head, &ask), None);
         ASKING.store(false, std::sync::atomic::Ordering::Release);
+        // The head does not answer: three times in a row, and what it said last is not kept as
+        // if it were still so (a model "running" on a head that is off).
+        let Ok(said) = said else {
+            let mut v = out.lock().unwrap();
+            v.missed += 1;
+            if v.missed >= 3 && !v.checking {
+                v.status = None;
+            }
+            return;
+        };
+        out.lock().unwrap().missed = 0;
         out.lock().unwrap().head_jobs = parse_jobs(&said);
         let (status, count) = said.split_once("==count").unwrap_or((said.as_str(), ""));
         let Some(mut s) = parse_status(status) else { return };

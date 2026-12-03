@@ -499,6 +499,11 @@ struct Stage {
     get_from: String,
     /// Restarting Sparks whose readings have stopped: back when they come again.
     gone: std::collections::BTreeSet<String>,
+    /// Restarts sent from the updates list, followed until they answered: one that was refused
+    /// takes its "restarting…" back at once and waits for its restart again.
+    restarts: Vec<(String, care::Shared)>,
+    /// The Spark whose page is open was seen installing its system updates.
+    upgrade_seen: bool,
     /// How far the running copy or download has come, as it is drawn (it glides to the real figure),
     /// and the Sparks' memory in use when a start began (a loading model fills it).
     progress: f32,
@@ -653,6 +658,8 @@ impl Stage {
             starting: vec![],
             hover: None,
             hover_gone: None,
+            restarts: vec![],
+            upgrade_seen: false,
             hover_scene: Scene::Welcome,
             updates_open: false,
             updates_scene: Scene::Welcome,
@@ -1785,6 +1792,7 @@ impl Stage {
         for d in &targets {
             let shared = care::look(d);
             care::act(&shared, d, "restart", &["reboot"]);
+            self.restarts.push((d.address.clone(), shared));
             self.marks.insert(d.address.clone(), ("restarting…".to_string(), Instant::now() + Duration::from_secs(600)));
             // It no longer waits for one; the next look says what waits after it is back.
             if let Some(w) = &self.waiting {
@@ -1890,18 +1898,28 @@ impl Stage {
         }
     }
 
-    /// A Spark that restarts is "restarting…" until its readings stop and come back (they are
-    /// asked every four seconds), not for a set time. Then what waits there is looked at at once.
+    /// A device that restarts is "restarting…" until it goes away and comes back, not for a set
+    /// time: a Spark by its readings (asked every four seconds) or the presence look, any other
+    /// device by the presence look (every three). One that powers off is "powering off…" until it
+    /// is gone, then it says it does not answer. Then what waits there is looked at at once.
     fn follow_restarts(&mut self) {
         let now = Instant::now();
-        let restarting: Vec<String> = self.marks.iter().filter(|(ip, (word, until))| word == "restarting…" && now < *until && self.is_spark(ip)).map(|(ip, _)| ip.clone()).collect();
+        let marked: Vec<(String, String)> = self.marks.iter().filter(|(_, (word, until))| (word == "restarting…" || word == "powering off…") && now < *until).map(|(ip, (word, _))| (ip.clone(), word.clone())).collect();
         let mut back = false;
-        for ip in restarting {
-            if !self.lived.contains_key(&ip) {
+        for (ip, word) in marked {
+            let spark = self.is_spark(&ip);
+            let away = self.there.get(&ip) == Some(&false) || (spark && !self.lived.contains_key(&ip));
+            let here = if spark { self.lived.contains_key(&ip) } else { self.there.get(&ip) == Some(&true) };
+            if word == "powering off…" {
+                if away {
+                    self.marks.remove(&ip);
+                }
+            } else if away {
                 self.gone.insert(ip);
-            } else if self.gone.remove(&ip) {
+            } else if here && self.gone.remove(&ip) {
                 self.marks.remove(&ip);
                 back = true;
+                self.read_page_again(&ip);
             }
         }
         self.gone.retain(|ip| self.marks.get(ip).is_some_and(|(_, until)| now < *until));
@@ -1919,14 +1937,19 @@ impl Stage {
         let Some(p) = &self.present else { return };
         let fresh = p.lock().unwrap().clone();
         let now = Instant::now();
+        let mut returned = vec![];
         for (ip, yes) in &fresh {
             if *yes && self.there.get(ip) == Some(&false) {
                 self.came_back.insert(ip.clone(), now);
+                returned.push(ip.clone());
             } else if !*yes {
                 self.came_back.remove(ip);
             }
         }
         self.there = fresh;
+        for ip in returned {
+            self.read_page_again(&ip);
+        }
         // Coming back ends once it has answered again, three minutes at most.
         let answered: Vec<String> = self.came_back.keys().filter(|ip| self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.address == **ip)).is_some_and(|d| self.answered(d))).cloned().collect();
         for ip in answered {
@@ -1953,6 +1976,17 @@ impl Stage {
         if (soon || failed) && self.rechecked.elapsed() > Duration::from_secs(if soon { 10 } else { 20 }) {
             self.rechecked = now;
             self.ask_rack_again();
+        }
+    }
+
+    /// The device whose page is open came back: what its page shows is read again (the helper, its
+    /// folders), not kept from when it was away.
+    fn read_page_again(&mut self, ip: &str) {
+        if self.scene != Scene::Device || self.device != ip {
+            return;
+        }
+        if let (Some(care), Some(d)) = (&self.care, self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.address == ip))) {
+            care::again(care, d);
         }
     }
 
@@ -2062,6 +2096,7 @@ impl Stage {
         self.sudo.clear();
         self.armed = None;
         self.cared = care::Care::default();
+        self.upgrade_seen = false;
         *self.powering.lock().unwrap() = (None, None);
         self.powered_said = None;
         // How it can be restarted or powered off is looked at anew (it may have been allowed since).
@@ -2512,8 +2547,41 @@ impl Stage {
                 if self.orbit_done.as_ref().is_some_and(|(_, _, ok, t)| t.elapsed() > Duration::from_secs(if *ok { 60 } else { 600 })) {
                     self.orbit_done = None;
                 }
+                // Restarts from the updates list: a refusal says so at once, and the Spark is offered again.
+                let mut refused = vec![];
+                self.restarts.retain(|(ip, s)| {
+                    let c = s.lock().unwrap();
+                    match c.out.last().map(String::as_str) {
+                        Some("it did not work") => {
+                            refused.push((ip.clone(), c.said.clone().unwrap_or_default()));
+                            false
+                        }
+                        Some("done") => false,
+                        _ => true,
+                    }
+                });
+                for (ip, why) in refused {
+                    self.marks.remove(&ip);
+                    updates::look_devices_now();
+                    let name = self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.address == ip)).map(|d| if d.name.is_empty() { d.address.clone() } else { d.name.clone() }).unwrap_or(ip);
+                    self.passing(Some(format!("{name} did not restart: {why}")));
+                }
                 if let Some(care) = &self.care {
                     self.cared = care.lock().unwrap().clone();
+                    // What was asked on the page did not work: the device says so, not "restarting…" for minutes.
+                    if self.cared.doing.is_none() && self.cared.out.last().is_some_and(|l| l == "it did not work") && self.marks.get(&self.device).is_some_and(|(w, _)| ["restarting…", "powering off…", "installing updates…"].contains(&w.as_str())) {
+                        self.marks.remove(&self.device);
+                    }
+                    // System updates: "installing updates…" until the helper no longer says it upgrades.
+                    if self.cared.updating() {
+                        self.upgrade_seen = true;
+                    } else if self.upgrade_seen && !self.cared.looking {
+                        self.upgrade_seen = false;
+                        if self.marks.get(&self.device).is_some_and(|(w, _)| w == "installing updates…") {
+                            self.marks.remove(&self.device);
+                            updates::look_devices_now();
+                        }
+                    }
                     if self.scene == Scene::Device && self.cared.updating() && !self.cared.looking && self.care_read.elapsed() > Duration::from_secs(5) {
                         self.care_read = Instant::now();
                         if let Some(d) = self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.address == self.device)) {
@@ -4458,7 +4526,7 @@ impl Stage {
         let status = self.ran.status.clone();
         let on = status.as_ref().is_some_and(|s| !s.model.is_empty() && s.phase != "stopped");
         let named = |d: &rack::Device| if d.name.is_empty() { d.address.clone() } else { d.name.clone() };
-        let mut f = bar::Facts { locked: self.locked_door.as_ref().and_then(|_| self.head()).map(|h| if h.name.is_empty() { h.address } else { h.name }), known: self.run.is_some() && status.is_some(), writing: if self.talked.busy { self.talked.per_second } else { 0.0 }, answering: status.as_ref().map_or(0, |s| s.active), ..bar::Facts::default() };
+        let mut f = bar::Facts { locked: self.locked_door.as_ref().and_then(|_| self.head()).map(|h| if h.name.is_empty() { h.address } else { h.name }), away: self.head().filter(|h| self.not_answering(h)).map(|h| if h.name.is_empty() { h.address } else { h.name }), known: self.run.is_some() && status.is_some(), writing: if self.talked.busy { self.talked.per_second } else { 0.0 }, answering: status.as_ref().map_or(0, |s| s.active), ..bar::Facts::default() };
         if let Some(s) = status {
             (f.model, f.ready, f.phase) = (s.model, s.ready, s.phase);
         }
