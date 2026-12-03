@@ -283,6 +283,30 @@ tar -xzf "$f"; "./orbit-app-$a/install.sh"; cd /; rm -rf "$t""#
 /// releases is now, not at its usual time. At most once a minute.
 static ASK_NOW: AtomicBool = AtomicBool::new(false);
 static DEVICES_NOW: AtomicBool = AtomicBool::new(false);
+/// A look under way (Orbit's releases, or the devices), and how many watchers there are to
+/// take up a look that was asked for.
+static LOOKING_APP: AtomicBool = AtomicBool::new(false);
+static LOOKING_DEVICES: AtomicBool = AtomicBool::new(false);
+static WATCHERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Something is being looked at now, or was asked for and is about to be: "Look again" turns.
+pub fn looking() -> bool {
+    LOOKING_APP.load(Ordering::Relaxed) || LOOKING_DEVICES.load(Ordering::Relaxed) || (WATCHERS.load(Ordering::Relaxed) > 0 && (ASK_NOW.load(Ordering::Relaxed) || DEVICES_NOW.load(Ordering::Relaxed)))
+}
+
+/// Counts a watcher while it lives.
+struct Watcher;
+impl Watcher {
+    fn new() -> Self {
+        WATCHERS.fetch_add(1, Ordering::Relaxed);
+        Watcher
+    }
+}
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        WATCHERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// What waits on the devices is looked at again now (after updates were installed).
 pub fn look_devices_now() {
@@ -320,10 +344,12 @@ pub fn watch(devices: Vec<Device>, head: Option<Device>, alive: Arc<AtomicBool>)
     let out = shared.clone();
     let (app_out, app_alive) = (shared.clone(), alive.clone());
     std::thread::spawn(move || {
+        let _w = Watcher::new();
         let mut last = std::time::Instant::now() - Duration::from_secs(3600);
         let mut last_vade = std::time::Instant::now() - Duration::from_secs(3600);
         while app_alive.load(Ordering::Relaxed) {
             let asked = ASK_NOW.swap(false, Ordering::Relaxed) && last.elapsed() > Duration::from_secs(60);
+            LOOKING_APP.store(asked, Ordering::Relaxed);
             // Vade: the build its installer would take now. A failed look keeps what was known.
             if asked || last_vade.elapsed() > Duration::from_secs(1800) {
                 last_vade = std::time::Instant::now();
@@ -350,12 +376,14 @@ pub fn watch(devices: Vec<Device>, head: Option<Device>, alive: Arc<AtomicBool>)
                     (None, Ok(_)) => {}
                 }
             }
+            LOOKING_APP.store(false, Ordering::Relaxed);
             std::thread::sleep(Duration::from_secs(2));
         }
     });
     std::thread::spawn(move || {
         // Soon after the start, then every half hour, or at once when asked (after an install,
         // after a restart): every device at the same time, so a look takes as long as the slowest.
+        let _w = Watcher::new();
         let mut wait = 5;
         while alive.load(Ordering::Relaxed) {
             for _ in 0..wait {
@@ -367,6 +395,7 @@ pub fn watch(devices: Vec<Device>, head: Option<Device>, alive: Arc<AtomicBool>)
                     break;
                 }
             }
+            LOOKING_DEVICES.store(true, Ordering::Relaxed);
             let looks: Vec<_> = devices
                 .iter()
                 .cloned()
@@ -378,6 +407,7 @@ pub fn watch(devices: Vec<Device>, head: Option<Device>, alive: Arc<AtomicBool>)
             for l in looks {
                 let _ = l.join();
             }
+            LOOKING_DEVICES.store(false, Ordering::Relaxed);
             wait = 1800;
         }
     });
