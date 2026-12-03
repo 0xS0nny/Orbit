@@ -5358,6 +5358,8 @@ impl Stage {
             _ if head_off => format!("{head_name} does not answer"),
             _ if sparks_off => "The Sparks are off.".to_string(),
             _ if !back.is_empty() && !serving_now => format!("{} {} coming back{}", named(back.clone()), if back.len() == 1 { "is" } else { "are" }, dots(self.field.time())),
+            // A stop under way (from here, or Vade's own phase says so): it says that, not running or loading.
+            Some(s) if !s.model.is_empty() && (self.ran.running_jobs().any(|j| j.kind == "stop") || (s.phase.contains("stop") && s.phase != "stopped")) => format!("{} is stopping{}", bar::title(&s.model), dots(self.field.time())),
             Some(s) if s.ready && s.active > 0 => format!("{} is answering", bar::title(&s.model)),
             Some(s) if s.ready => format!("{} is running", bar::title(&s.model)),
             // A start from here: loading until the engine itself answers as ready.
