@@ -239,6 +239,9 @@ fn held_off(ip: &str) -> Option<u64> {
 }
 
 pub(crate) fn refused(ip: &str) {
+    if held_off(ip).is_none() {
+        crate::note::note(&format!("{ip} refused a new SSH connection (a firewall or sshd limit): the app waits {HOLD_OFF} s before it asks there again"));
+    }
     if let Some(file) = hold_file(ip) {
         let _ = std::fs::write(file, "");
     }

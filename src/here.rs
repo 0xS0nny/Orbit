@@ -77,7 +77,8 @@ pub fn watch(devices: Vec<Device>, head: Option<Device>, alive: Arc<AtomicBool>)
                 };
                 if let Some(at) = at {
                     let yes = there(&at, is_head);
-                    out.lock().unwrap().insert(d.address.clone(), yes);
+                    let before = out.lock().unwrap().insert(d.address.clone(), yes);
+                    changed(&d, before, yes);
                 }
                 sleep(&alive, EVERY);
             }
@@ -107,6 +108,14 @@ pub fn watch(devices: Vec<Device>, head: Option<Device>, alive: Arc<AtomicBool>)
         });
     }
     shared
+}
+
+/// A device gone or back, in the app's diary.
+fn changed(d: &Device, before: Option<bool>, now: bool) {
+    if before.is_some_and(|b| b != now) {
+        let name = if d.name.is_empty() { d.address.as_str() } else { d.name.as_str() };
+        crate::note::note(&format!("{name} {}", if now { "answers again" } else { "does not answer (ping, ports 22/80/443)" }));
+    }
 }
 
 /// One look at every device at once, for the bar while the app is not open. Devices behind the

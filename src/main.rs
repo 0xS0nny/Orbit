@@ -8,6 +8,7 @@
 mod bar;
 mod cables;
 mod care;
+mod note;
 mod chat;
 mod code;
 mod devices;
@@ -365,6 +366,8 @@ struct Stage {
     /// The chat: the way to the engine, what was said, what is being typed, and the stop switch.
     line: Arc<Mutex<Option<Result<chat::Line, String>>>>,
     talk: chat::Shared,
+    /// A look at the rack taken again quietly, until it is done (see `ask_rack_again`).
+    rechecking: Option<engine::Shared>,
     /// Whether the way to the engine worked at the last look, and which model it was for.
     line_was_ok: bool,
     talk_for: Option<String>,
@@ -605,6 +608,7 @@ impl Stage {
             looked: Arc::new(Mutex::new(None)),
             line: Arc::new(Mutex::new(None)),
             talk: chat::Shared::default(),
+            rechecking: None,
             line_was_ok: false,
             talk_for: None,
             runs_for: None,
@@ -884,6 +888,7 @@ impl Stage {
         let working = self.engine.is_some() && (self.vade.granting.is_some() || self.vade.nodes.iter().any(|n| matches!(n.state, engine::State::Working(_))) || matches!(self.vade.head_state, Some(engine::State::Working(_))));
         if !working {
             self.engine = Some(engine::check(rack));
+            self.rechecking = None;
             self.vade = engine::View::default();
             // What runs is asked again once Vade on the rack is known anew.
             if !self.ran.busy() {
@@ -897,6 +902,7 @@ impl Stage {
     /// Everything known about the rack is dropped: it was declared anew.
     fn forget(&mut self) {
         self.engine = None;
+        self.rechecking = None;
         self.vade = engine::View::default();
         self.run = None;
         self.ran = run::View::default();
@@ -1462,6 +1468,7 @@ impl Stage {
             self.waiting_alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
             self.waiting = self.rack.as_ref().map(|r| updates::watch(r.device.clone(), self.head(), self.waiting_alive.clone()));
             // Which devices are there, every few seconds: what is off shows as off, what comes back is asked again.
+            note::note(&format!("Orbit {} watches the rack", env!("CARGO_PKG_VERSION")));
             self.present = self.rack.as_ref().map(|r| here::watch(r.device.clone(), self.head(), self.waiting_alive.clone()));
             self.waiting_for = ways;
         }
@@ -1739,7 +1746,18 @@ impl Stage {
         if !self.ran.running() {
             return vec![];
         }
-        self.reach.iter().filter(|r| if self.ran.setup.is_empty() { true } else { self.ran.setup.contains(&r.name) }).map(|r| r.device.address.clone()).collect()
+        self.reach.iter().filter(|r| self.in_setup(&r.device.address)).map(|r| r.device.address.clone()).collect()
+    }
+
+    /// Whether a Spark is one of those the head's Vade setup names (all of them when it names
+    /// none). The setup may name a Spark by an alias of the head's (`spark-e221`) or as the app
+    /// reaches it (`user@address`): both are the same Spark.
+    fn in_setup(&self, address: &str) -> bool {
+        let setup = &self.ran.setup;
+        setup.is_empty()
+            || self.reach.iter().any(|r| r.device.address == address && setup.contains(&r.name))
+            || self.vade.head_names.get(address).is_some_and(|n| setup.contains(n))
+            || setup.iter().any(|n| n == address || n.rsplit_once('@').is_some_and(|(_, at)| at == address))
     }
 
     /// The devices whose waiting system updates the app can install (a Spark with its helper).
@@ -2036,6 +2054,9 @@ impl Stage {
         // Ten seconds apart at least: a head whose firewall counts new SSH connections must not refuse the app.
         if (soon || failed) && self.rechecked.elapsed() > Duration::from_secs(if soon { 10 } else { 20 }) {
             self.rechecked = now;
+            let names: Vec<String> = stale.iter().map(|ip| self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.address == *ip)).map_or(ip.clone(), |d| if d.name.is_empty() { ip.clone() } else { d.name.clone() })).collect();
+            let why: Vec<String> = stale.iter().filter_map(|ip| self.vade.nodes.iter().find(|n| n.device.address == *ip)).map(|n| format!("{}: {:?} / {:?}", n.device.name, n.state, n.access)).collect();
+            note::note(&format!("the rack is asked again ({}) for {}{}", if soon { "came back" } else { "did not answer" }, names.join(", "), if why.is_empty() { String::new() } else { format!(" · {}", why.join(" · ")) }));
             self.ask_rack_again();
         }
     }
@@ -2106,10 +2127,17 @@ impl Stage {
     fn ask_rack_again(&mut self) {
         let Some(rack) = &self.rack else { return };
         let shared = engine::check(rack);
-        self.vade = shared.lock().unwrap().clone();
-        self.engine = Some(shared);
-        if !self.ran.busy() {
-            self.run = None;
+        // Quietly, where the rack was known: what is shown (the model that runs, each Spark's
+        // state) stays until the new answers are in, then the new look takes over (see Tick).
+        // Before, everything was forgotten at once, and a running model seemed gone for seconds.
+        if self.engine_settled() {
+            self.rechecking = Some(shared);
+        } else {
+            self.vade = shared.lock().unwrap().clone();
+            self.engine = Some(shared);
+            if !self.ran.busy() {
+                self.run = None;
+            }
         }
         if self.wired.doing.is_none() {
             self.wires = Some(cables::look(self.sparks()));
@@ -2226,7 +2254,19 @@ impl Stage {
 
     /// Starts asking Vade what runs and which models are where.
     fn begin_run(&mut self) {
-        let Some(head) = self.vade.head.clone() else { return };
+        if !self.reach_from_vade() {
+            return;
+        }
+        self.note = None;
+        self.armed = None;
+        self.run = self.ctx().map(|c| run::check(&c));
+        self.ran = run::View { checking: true, ..run::View::default() };
+        self.count = self.counts().into_iter().max().unwrap_or(0);
+    }
+
+    /// The Sparks the head reaches, and how it names each (from the look at Vade). False without a head.
+    fn reach_from_vade(&mut self) -> bool {
+        let Some(head) = self.vade.head.clone() else { return false };
         // Each Spark as the head types it after ssh; the head itself, if a Spark, by its own address.
         self.reach = self
             .vade
@@ -2240,11 +2280,7 @@ impl Stage {
                 _ => None,
             })
             .collect();
-        self.note = None;
-        self.armed = None;
-        self.run = self.ctx().map(|c| run::check(&c));
-        self.ran = run::View { checking: true, ..run::View::default() };
-        self.count = self.counts().into_iter().max().unwrap_or(0);
+        true
     }
 
     fn declare(&mut self) {
@@ -2412,6 +2448,15 @@ impl Stage {
                             t.error = None;
                         }
                     }
+                    if self.line_was_ok && state != Some(true) {
+                        let why = match &*self.line.lock().unwrap() {
+                            Some(Err(e)) => e.clone(),
+                            _ => "opened anew".to_string(),
+                        };
+                        note::note(&format!("the way to the engine is lost: {why}"));
+                    } else if !self.line_was_ok && state == Some(true) {
+                        note::note("the way to the engine is open");
+                    }
                     self.line_was_ok = state == Some(true);
                 }
                 // A model started or stopped, here or anywhere else (Vade by hand, another computer):
@@ -2519,6 +2564,17 @@ impl Stage {
                                 self.device(ip);
                             }
                         }
+                    }
+                }
+                // A quiet look at the rack is done: it takes over, and what runs is read again behind it.
+                if let Some(next) = self.rechecking.as_ref().map(|s| s.lock().unwrap().clone()) {
+                    use engine::{Access, State as Vade};
+                    let done = next.head.is_some() && !next.nodes.is_empty() && next.granting.is_none() && !matches!(next.head_state, Some(Vade::Checking)) && !next.nodes.iter().any(|n| n.state == Vade::Checking || n.access == Access::Checking);
+                    if done {
+                        self.engine = self.rechecking.take();
+                        self.vade = next;
+                        self.reach_from_vade();
+                        self.models_again();
                     }
                 }
                 if let Some(shared) = &self.engine {
@@ -3015,6 +3071,7 @@ impl Stage {
                 }
                 Scene::Engine => {
                     self.engine = None;
+                    self.rechecking = None;
                     if let Some(rack) = self.rack.clone() {
                         self.prepare(rack);
                     }
@@ -4499,19 +4556,18 @@ impl Stage {
         if d.kind != "spark" {
             return None;
         }
-        let name = self.reach.iter().find(|r| r.device.address == d.address).map(|r| r.name.clone());
         // A start from this app: its Sparks load the model from the click on, before Vade says so.
         let running = |kind: &str| self.ran.running_jobs().any(|j| j.kind == kind);
         if running("start") && (self.starting.is_empty() || self.starting.contains(&d.address)) {
             return Some("loading the model…".into());
         }
-        if running("stop") && self.ran.status.as_ref().is_some_and(|s| !s.model.is_empty()) && (self.ran.setup.is_empty() || name.as_ref().is_some_and(|n| self.ran.setup.contains(n))) {
+        if running("stop") && self.ran.status.as_ref().is_some_and(|s| !s.model.is_empty()) && self.in_setup(&d.address) {
             return Some("stopping…".into());
         }
         // A model that Vade is starting: the Sparks of its setup are loading it.
         if let Some(s) = self.ran.status.as_ref().filter(|s| !s.ready && !s.model.is_empty() && !matches!(s.phase.as_str(), "" | "stopped")) {
             let _ = s;
-            if self.ran.setup.is_empty() || name.as_ref().is_some_and(|n| self.ran.setup.contains(n)) {
+            if self.in_setup(&d.address) {
                 return Some("loading the model…".into());
             }
         }
@@ -4551,7 +4607,7 @@ impl Stage {
                 // The head is off or locked: it cannot reach anything, and that is not this Spark's fault.
                 (_, Access::No(_)) if self.locked_door.is_some() || self.unlocked.is_some() || self.head().is_some_and(|h| self.not_answering(&h)) => ("waits for the head".to_string(), false),
                 (_, Access::No(_)) => ("the head cannot reach it".to_string(), false),
-                _ if serving && self.reach.iter().take(self.ran.setup.len().max(1)).any(|r| r.device.address == d.address) => ("serving".to_string(), true),
+                _ if serving && self.in_setup(&d.address) => ("serving".to_string(), true),
                 _ if head => ("runs the rack".to_string(), true),
                 _ => ("ready".to_string(), true),
             },
@@ -4676,10 +4732,11 @@ impl Stage {
                 continue;
             }
             let reading = self.lived.get(&d.address).cloned();
-            // Vade's setup names the Sparks a model runs on, by the head's names for them.
-            let known = self.reach.iter().find(|r| r.device.address == d.address).map(|r| r.name.clone());
-            let serves = on && (self.ran.setup.is_empty() || known.is_some_and(|n| self.ran.setup.contains(&n)));
-            let away = reading.is_none() || self.not_answering(d) || self.out_of_reach(d);
+            // Vade's setup names the Sparks a model runs on (see `in_setup`).
+            let serves = on && self.in_setup(&d.address);
+            // Away when it does not answer; a reading that is late (the app waits a moment after a
+            // refusal, a busy Spark) does not make a Spark that answers look switched off.
+            let away = self.not_answering(d) || self.out_of_reach(d) || (reading.is_none() && !d.this && self.there.get(&d.address) != Some(&true));
             f.sparks.push(bar::Spark { name: named(d), address: d.address.clone(), power: !away && (self.helpers.contains(&d.address) || self.cared.installed() && self.device == d.address), state: if away { "away" } else if serves { "serving" } else { "idle" }, reading: if away { None } else { reading } });
         }
         f

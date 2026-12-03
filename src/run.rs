@@ -401,15 +401,26 @@ true"#;
         ASKING.store(false, std::sync::atomic::Ordering::Release);
         // The head does not answer: three times in a row, and what it said last is not kept as
         // if it were still so (a model "running" on a head that is off).
-        let Ok(said) = said else {
-            let mut v = out.lock().unwrap();
-            v.missed += 1;
-            if v.missed >= 3 && !v.checking {
-                v.status = None;
+        let said = match said {
+            Ok(said) => said,
+            Err(e) => {
+                let mut v = out.lock().unwrap();
+                v.missed += 1;
+                crate::note::note(&format!("the head did not answer what runs ({} in a row): {}", v.missed, e.lines().last().unwrap_or("").trim()));
+                if v.missed >= 3 && !v.checking && v.status.is_some() {
+                    v.status = None;
+                    crate::note::note("what runs is no longer shown: the head did not answer three times");
+                }
+                return;
             }
-            return;
         };
-        out.lock().unwrap().missed = 0;
+        {
+            let mut v = out.lock().unwrap();
+            if v.missed > 0 {
+                crate::note::note(&format!("the head answers what runs again (after {})", v.missed));
+            }
+            v.missed = 0;
+        }
         out.lock().unwrap().head_jobs = parse_jobs(&said);
         let (status, count) = said.split_once("==count").unwrap_or((said.as_str(), ""));
         let Some(mut s) = parse_status(status) else { return };
