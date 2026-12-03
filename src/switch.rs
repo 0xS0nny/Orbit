@@ -25,6 +25,9 @@ pub struct Switch {
     pub name: String,
     /// Found from its neighbours' side (LLDP), not asked itself.
     pub heard: bool,
+    /// It is a MikroTik: it answered as RouterOS, or announces itself as one. Only then does the
+    /// app put the maker's name to it, or draw a front it knows.
+    pub mikrotik: bool,
     pub board: String,
     pub version: String,
     pub uptime: String,
@@ -34,7 +37,7 @@ pub struct Switch {
 const ASK: &str = "/interface ethernet monitor [find where running] once; /interface bridge host print terse where !local; /system resource print";
 
 fn parse(text: &str) -> Switch {
-    let mut sw = Switch::default();
+    let mut sw = Switch { mikrotik: true, ..Switch::default() };
     let (mut names, mut rates): (Vec<String>, Vec<String>) = (vec![], vec![]);
     let mut seen: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for line in text.lines() {
@@ -163,7 +166,9 @@ fn gather(heard: &[Heard], rack_macs: &[String]) -> Option<Switch> {
         (n[..n.len() - digits.len()].to_string(), digits.parse::<u32>().unwrap_or(0))
     };
     ports.sort_by_key(|p| key(&p.name));
-    Some(Switch { name: first.name.clone(), heard: true, board: model(&first.descr), ports, ..Switch::default() })
+    // Its name as it gives it; a switch that gives none is just a switch.
+    let name = if first.name.is_empty() { "Switch".to_string() } else { first.name.clone() };
+    Some(Switch { name, heard: true, mikrotik: first.descr.starts_with("MikroTik"), board: model(&first.descr), ports, ..Switch::default() })
 }
 
 /// The switch as the rack's devices hear it: each device the app can log in to is asked at once
@@ -200,7 +205,12 @@ mod tests {
         // Another switch, heard on a card that is not the rack's address: not the rack's switch.
         all.push(Heard { chassis: "aa:aa:aa:aa:aa:aa".into(), name: "other".into(), descr: String::new(), port: "1".into(), mac: "4c:bb:47:00:00:09".into(), speed: 200000 });
         let sw = gather(&all, &["4c:bb:47:00:00:01".into(), "4C:BB:47:00:00:02".into()]).unwrap();
-        assert_eq!((sw.name.as_str(), sw.board.as_str(), sw.heard), ("CRS312", "CRS312-4C+8XG", true));
+        assert_eq!((sw.name.as_str(), sw.board.as_str(), sw.heard, sw.mikrotik), ("CRS312", "CRS312-4C+8XG", true, true));
+        // Another maker: its own name, never the MikroTik's; none given, just a switch.
+        let other = |name: &str| format!("lldp.e0.via=LLDP\nlldp.e0.chassis.mac=00:1b:21:00:00:01\nlldp.e0.chassis.name={name}\nlldp.e0.chassis.descr=GS724T Smart Switch\nlldp.e0.port.ifname=g3\ncard.e0.mac=4c:bb:47:00:00:01\ncard.e0.speed=1000\n");
+        let office = gather(&hear(&other("office-sw")), &["4c:bb:47:00:00:01".into()]).unwrap();
+        assert_eq!((office.name.as_str(), office.board.as_str(), office.mikrotik, office.ports[0].rate.as_str()), ("office-sw", "GS724T Smart Switch", false, "1Gbps"));
+        assert_eq!(gather(&hear(&other("")), &["4c:bb:47:00:00:01".into()]).unwrap().name, "Switch");
         assert_eq!(sw.ports.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["ether1", "ether2", "ether10"]);
         assert_eq!((sw.ports[1].rate.as_str(), sw.ports[1].macs.clone()), ("10Gbps", vec!["4c:bb:47:00:00:01".to_string()]));
         assert!(gather(&all, &["ff:ff:ff:ff:ff:ff".into()]).is_none());
