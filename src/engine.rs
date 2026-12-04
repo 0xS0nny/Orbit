@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 
 /// Vade's installer, as its guide gives it. It asks no questions and needs no sudo.
 pub const INSTALLER: &str = "curl -fsSL https://vade.lol/install.sh | sh";
+/// What the step before Vade's installer says when the graphics card is in use.
+const BUSY: &str = "orbit-app: graphics card in use";
 /// Where Vade publishes its builds, and which one is newest.
 const BUILDS: &str = "https://dl.vade.lol/vade/main";
 
@@ -82,6 +84,28 @@ pub struct View {
 }
 
 impl View {
+    /// Whether a device with this state and this Vade is behind the newest build. An update that
+    /// was refused (a model using the graphics card) or broke off leaves it behind: it stays to
+    /// be done and does not drop out of the lists. Not where the app cannot log in.
+    pub fn is_behind(&self, state: &State, vade: &str) -> bool {
+        match state {
+            State::Old => true,
+            State::Failed(why) => !why.starts_with("The app cannot") && judge(vade, &self.latest) == State::Old,
+            _ => false,
+        }
+    }
+
+    /// Every device where Vade is behind, with the Vade it has: the Sparks, then a head that is not one.
+    pub fn behind(&self) -> Vec<(String, String)> {
+        let mut all: Vec<(String, String)> = self.nodes.iter().filter(|n| self.is_behind(&n.state, &n.vade)).map(|n| (n.device.address.clone(), n.vade.clone())).collect();
+        if let (Some(state), Some(h)) = (&self.head_state, &self.head) {
+            if self.is_behind(state, &self.head_vade) && !all.iter().any(|(a, _)| *a == h.address) {
+                all.push((h.address.clone(), self.head_vade.clone()));
+            }
+        }
+        all
+    }
+
     pub fn head_is_spark(&self) -> bool {
         self.head.as_ref().is_some_and(|h| h.kind == "spark")
     }
@@ -310,19 +334,21 @@ fn follow(mut cmd: Command, mut each: impl FnMut(String)) -> Result<(), String> 
     if child.wait().map(|s| s.success()).unwrap_or(false) { Ok(()) } else { Err(last) }
 }
 
+/// What runs Vade's installer on a Spark. Whether the graphics card is in use is asked then, on
+/// the Spark, not taken from the last look (a model stopped since then has freed it).
+fn installer_run() -> String {
+    format!("bash -c 'set -o pipefail; n=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | grep -c .); if [ \"$n\" -gt 0 ]; then echo {BUSY}; exit 3; fi; {INSTALLER}' 2>&1")
+}
+
 /// Runs Vade's installer on one Spark (first install and update are the same command).
 pub fn install(shared: &Shared, ip: &str) {
     let Some(n) = shared.lock().unwrap().nodes.iter().find(|n| n.device.address == ip).cloned() else { return };
-    if n.busy > 0 {
-        node(shared, ip, |n| n.state = State::Failed("A program is using its graphics card. Vade's installer needs it idle: stop the model first.".into()));
-        return;
-    }
     let (shared, ip) = (shared.clone(), ip.to_string());
     node(&shared, &ip, |n| n.state = State::Working("Starting Vade's installer".into()));
     std::thread::spawn(move || {
         // With pipefail, a download that fails is a failure (else `sh` runs nothing and says all is well).
         // The Spark the app runs on gets it here, the others over SSH.
-        let run = format!("bash -c 'set -o pipefail; {INSTALLER}' 2>&1");
+        let run = installer_run();
         let cmd = if n.device.this {
             let mut c = Command::new("bash");
             c.args(["-c", &run]);
@@ -336,7 +362,12 @@ pub fn install(shared: &Shared, ip: &str) {
         // Vade's installer falls back to building from source when its ready-made build does not
         // go in; on a Spark without the build tools that cannot work, and its last line hides why.
         let mut why = String::new();
+        let mut in_use = false;
         let done = follow(cmd, |line| {
+            if line == BUSY {
+                in_use = true;
+                return;
+            }
             if line.contains("building from source") || line.contains("install failed") {
                 why = line.clone();
             }
@@ -348,6 +379,7 @@ pub fn install(shared: &Shared, ip: &str) {
                 node(&shared, &ip, |n| n.state = State::Checking);
                 look_at(&shared, &n.device);
             }
+            Err(_) if in_use => node(&shared, &ip, |n| (n.busy, n.state) = (n.busy.max(1), State::Failed("A program is using its graphics card. Vade's installer needs it idle: stop the model first.".into()))),
             Err(last) if !why.is_empty() => node(&shared, &ip, |n| n.state = State::Failed(format!("Vade's installer could not use its ready-made build here and tried to build from source, which this Spark has no tools for. Vade said: {why} Often the Spark holds no model that runs on one Spark: copy one to it (Models) and update again. Last line: {last}"))),
             Err(last) => node(&shared, &ip, |n| n.state = State::Failed(format!("Vade's installer stopped: {last}"))),
         }
@@ -479,6 +511,44 @@ mod tests {
         let v = shared.lock().unwrap();
         assert_eq!(v.latest.as_ref().map(|l| l.version.as_str()), Some("0.2.4"));
         assert_eq!(v.nodes.iter().map(|n| n.state.clone()).collect::<Vec<_>>(), vec![State::Old, State::Missing, State::Working("installing".into())]);
+    }
+
+    #[test]
+    fn an_update_that_did_not_go_through_stays_to_be_done() {
+        let spark = |ip: &str, vade: &str, state: State| Node { device: serde_json::from_value(serde_json::json!({ "name": "", "address": ip, "mac": "", "kind": "spark" })).unwrap(), vade: vade.into(), busy: 0, state, access: Access::None };
+        let old = "vade 0.2.2 (2fb7f35)";
+        let v = View {
+            latest: parse_latest(FILE),
+            nodes: vec![
+                spark("a", old, State::Old),
+                spark("b", old, State::Failed("A program is using its graphics card. Vade's installer needs it idle: stop the model first.".into())),
+                spark("c", old, State::Failed("The app cannot log in there: no route".into())),
+                spark("d", "vade 0.2.3 (b142326)", State::Failed("something else".into())),
+                spark("e", "vade 0.2.3 (b142326)", State::Current),
+            ],
+            ..View::default()
+        };
+        assert_eq!(v.behind(), vec![("a".to_string(), old.to_string()), ("b".to_string(), old.to_string())]);
+    }
+
+    #[test]
+    fn vades_installer_waits_for_an_idle_graphics_card() {
+        // A graphics card in use: the step before the installer says so and ends; the installer never runs.
+        let dir = std::env::temp_dir().join(format!("orbit-app-busy-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (tool, body) in [("nvidia-smi", "#!/bin/sh\necho 4242\n"), ("curl", "#!/bin/sh\necho CURL-RAN\n")] {
+            std::fs::write(dir.join(tool), body).unwrap();
+            std::process::Command::new("chmod").arg("755").arg(dir.join(tool)).status().unwrap();
+        }
+        let run = |path: String| std::process::Command::new("bash").args(["-c", &installer_run()]).env("PATH", path).output().unwrap();
+        let out = run(format!("{}:/usr/bin:/bin", dir.display()));
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.trim() == BUSY && out.status.code() == Some(3), "{said}");
+        // An idle one: the installer is what runs (here the fake download).
+        std::fs::write(dir.join("nvidia-smi"), "#!/bin/sh\n").unwrap();
+        let said = String::from_utf8_lossy(&run(format!("{}:/usr/bin:/bin", dir.display())).stdout).to_string();
+        assert!(said.contains("CURL-RAN") && !said.contains(BUSY), "{said}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
