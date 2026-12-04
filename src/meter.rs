@@ -120,9 +120,12 @@ fn node_script(dist: &str, head_name: &str) -> String {
   case "$(uname -m)" in aarch64 | arm64) a=arm64 ;; x86_64 | amd64) a=x64 ;; *) echo "Node.js could not be installed on {head_name}: no build for $(uname -m). Install Node.js 20 or newer there."; exit 1 ;; esac
   command -v curl >/dev/null 2>&1 || {{ echo "Node.js could not be installed on {head_name}: curl is missing there. Install Node.js 20 or newer, or curl."; exit 1; }}
   d=~/.orbit-app/meter; mkdir -p "$d"; t=$(mktemp -d "$d/.node.XXXXXX")
-  sums=$(curl -fsSL -m 60 '{dist}/SHASUMS256.txt') && f=$(printf '%s
-' "$sums" | grep -oE "node-v[0-9.]+-linux-$a\.tar\.gz" | head -n 1) && [ -n "$f" ]     && curl -fsSL -m 600 -o "$t/$f" "{dist}/$f"     && printf '%s
-' "$sums" | grep "  $f\$" | (cd "$t" && sha256sum -c --status -)     && tar -xzf "$t/$f" -C "$t" && rm -rf "$d/node" && mv "$t/${{f%.tar.gz}}" "$d/node" || {{ rm -rf "$t"; echo "Node.js could not be installed on {head_name} (the download or its checksum failed). Install Node.js 20 or newer there."; exit 1; }}
+  sums=$(curl -fsSL -m 60 '{dist}/SHASUMS256.txt') || sums=""
+  f=$(printf '%s\n' "$sums" | grep -oE "node-v[0-9.]+-linux-$a\.tar\.gz" | head -n 1)
+  {{ [ -n "$f" ] && curl -fsSL -m 600 -o "$t/$f" "{dist}/$f" \
+    && printf '%s\n' "$sums" | grep "  $f\$" | (cd "$t" && sha256sum -c --status -) \
+    && tar -xzf "$t/$f" -C "$t" && rm -rf "$d/node" && mv "$t/${{f%.tar.gz}}" "$d/node"; }} \
+    || {{ rm -rf "$t"; echo "Node.js could not be installed on {head_name} (the download or its checksum failed). Install Node.js 20 or newer there."; exit 1; }}
   rm -rf "$t"
   node -v >/dev/null 2>&1 || {{ echo "Node.js could not be started on {head_name}. Install Node.js 20 or newer there."; exit 1; }}
 fi"#
