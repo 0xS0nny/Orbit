@@ -64,7 +64,10 @@ const USER: &str = r#"blob=${1:-}
 h=${HOME:-}
 [ -n "$h" ] && [ "$h" != / ] && [ -d "$h" ] || { echo "no home folder here: nothing removed" >&2; exit 2; }
 u="$h/.config/systemd/user"; had=0
-for s in orbit-app-keeper orbit-app-gateway vade-app-keeper; do
+# A plug Orbit reads: it is told to forget Orbit first (read only; it is never switched).
+PATH="$h/.orbit-app/meter/node/bin:$PATH"
+if [ -d "$h/.orbit-app/meter/store" ] && command -v node >/dev/null 2>&1; then systemctl --user stop orbit-app-meter.service >/dev/null 2>&1; (cd "$h/.orbit-app/meter" && timeout 60 node meter.mjs forget >/dev/null 2>&1) && echo "the plug has forgotten Orbit"; fi
+for s in orbit-app-keeper orbit-app-gateway orbit-app-meter vade-app-keeper; do
   if [ -e "$u/$s.service" ]; then had=1; systemctl --user disable --now "$s.service" >/dev/null 2>&1; rm -f -- "$u/$s.service"; echo "removed the service $s"; fi
 done
 [ "$had" = 1 ] && { systemctl --user daemon-reload >/dev/null 2>&1; rmdir "$u/default.target.wants" "$u" "$h/.config/systemd" 2>/dev/null; }

@@ -21,6 +21,8 @@ pub struct Line {
     pub out: f64,
     pub read: f64,
     pub watts: f32,
+    /// The rack at the wall, where a meter measures it.
+    pub wall: Option<f32>,
 }
 
 /// One day of the history, added up on the head (the whole history is too long to fetch).
@@ -35,12 +37,29 @@ pub struct Day {
     /// Minutes a model was ready, and minutes the keeper wrote down at all.
     pub ready: f64,
     pub minutes: f64,
+    /// The rack's energy at the wall in kWh, and the minutes a meter measured it.
+    pub wall: f64,
+    pub wall_minutes: f64,
 }
 
-/// What a stretch of days costs: the graphics cards' energy, plus the owner's estimate for the
-/// rest for as long as the keeper was writing.
+impl Day {
+    /// Whether a meter measured this day (all of it or a part).
+    pub fn measured(&self) -> bool {
+        self.wall_minutes > 0.0
+    }
+}
+
+/// What a stretch of days used: what a meter measured at the wall, and for the minutes it did
+/// not (before there was one, or while it did not answer) the graphics cards' energy plus the
+/// owner's estimate for the rest.
 pub fn kwh(days: &[Day], other_watts: f32) -> f64 {
-    days.iter().map(|d| d.kwh + other_watts as f64 * d.minutes / 60.0 / 1000.0).sum()
+    days.iter()
+        .map(|d| {
+            let estimate = d.kwh + other_watts as f64 * d.minutes / 60.0 / 1000.0;
+            let measured = if d.minutes > 0.0 { (d.wall_minutes / d.minutes).clamp(0.0, 1.0) } else { 0.0 };
+            d.wall + estimate * (1.0 - measured)
+        })
+        .sum()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -54,6 +73,8 @@ pub struct Keep {
     /// Every day written down so far (the last 400), and the head's offset from UTC in seconds.
     pub days: Vec<Day>,
     pub zone: i64,
+    /// What measures the rack at the wall, if anything does.
+    pub meter: Option<crate::meter::Meter>,
     pub doing: Option<String>,
     pub said: Option<String>,
 }
@@ -75,7 +96,7 @@ fn parse(text: &str) -> Vec<Line> {
     text.lines()
         .filter_map(|l| {
             let w: Vec<&str> = l.split_whitespace().collect();
-            Some(Line { at: w.first()?.parse().ok()?, ready: *w.get(1)? == "1", out: w.get(3)?.parse().ok()?, read: w.get(4)?.parse().ok()?, watts: w.get(5)?.parse().ok()? })
+            Some(Line { at: w.first()?.parse().ok()?, ready: *w.get(1)? == "1", out: w.get(3)?.parse().ok()?, read: w.get(4)?.parse().ok()?, watts: w.get(5)?.parse().ok()?, wall: w.get(6).and_then(|x| x.parse().ok()) })
         })
         .collect()
 }
@@ -123,6 +144,9 @@ pub fn sum(lines: &[Line], from: i64) -> Sum {
 
 /// The keeper's state, the last two days line by line, and every day added up. The day sums
 /// follow the same rules as `sum`: a counter that fell started again, a gap counts two minutes at most.
+/// The wall's watts (the seventh column, "-" without a meter) are added up like the cards'. A gap
+/// longer than two minutes with the plug's counter (the eighth column) at both ends counts what
+/// the plug measured in it, all of it, and the gap's minutes as measured.
 const ASK: &str = r#"H=${ORBIT_APP_HISTORY:-$HOME/.orbit-app/history}
 systemctl --user is-active orbit-app-keeper.service 2>/dev/null | sed "s/^/active=/"
 test -f ~/.orbit-app/comeback && echo comeback=1
@@ -132,14 +156,15 @@ echo "zone=$OFF"
 echo ==
 tail -n 2900 "$H" 2>/dev/null
 echo ==
-awk -v off="$OFF" 'NR == 1 { po = ($2 == 1 && $4 > 0) ? $4 + 0 : 0; pi = ($2 == 1 && $5 > 0) ? $5 + 0 : 0 } NR > 1 && $1 >= pa { d = int(($1 + off) / 86400); if ($2 == 1 && $4 > 0) { w[d] += ($4 >= po ? $4 - po : $4); po = $4 + 0 } if ($2 == 1 && $5 > 0) { r[d] += ($5 >= pi ? $5 - pi : $5); pi = $5 + 0 } dt = $1 - pa; if (dt > 120) dt = 120; k[d] += $6 * dt / 3600000; m[d] += dt / 60; if ($2 == 1) y[d] += dt / 60 } { pa = $1 } END { for (d in m) print d, w[d] + 0, r[d] + 0, k[d] + 0, y[d] + 0, m[d] }' "$H" 2>/dev/null | sort -n | tail -n 400
+awk -v off="$OFF" 'NR == 1 { po = ($2 == 1 && $4 > 0) ? $4 + 0 : 0; pi = ($2 == 1 && $5 > 0) ? $5 + 0 : 0 } NR > 1 && $1 >= pa { d = int(($1 + off) / 86400); if ($2 == 1 && $4 > 0) { w[d] += ($4 >= po ? $4 - po : $4); po = $4 + 0 } if ($2 == 1 && $5 > 0) { r[d] += ($5 >= pi ? $5 - pi : $5); pi = $5 + 0 } dt = $1 - pa; if (dt > 120) dt = 120; k[d] += $6 * dt / 3600000; m[d] += dt / 60; if ($2 == 1) y[d] += dt / 60; if (NF >= 7 && $7 != "-") { if ($1 - pa > 120 && NF >= 8 && $8 != "-" && pc != "" && $8 + 0 >= pc) { g = ($1 - pa) / 60; wk[d] += $8 - pc; wm[d] += g; m[d] += g - dt / 60 } else { wk[d] += $7 * dt / 3600000; wm[d] += dt / 60 } } } { pa = $1; pc = (NF >= 8 && $8 != "-") ? $8 + 0 : "" } END { for (d in m) print d, w[d] + 0, r[d] + 0, k[d] + 0, y[d] + 0, m[d], wk[d] + 0, wm[d] + 0 }' "$H" 2>/dev/null | sort -n | tail -n 400
 true"#;
 
 fn parse_days(text: &str) -> Vec<Day> {
     text.lines()
         .filter_map(|l| {
             let w: Vec<f64> = l.split_whitespace().filter_map(|x| x.parse().ok()).collect();
-            (w.len() == 6).then(|| Day { day: w[0] as i64, written: w[1], read: w[2], kwh: w[3], ready: w[4], minutes: w[5] })
+            // Six numbers from an older keeper's sums, eight with the wall.
+            matches!(w.len(), 6 | 8).then(|| Day { day: w[0] as i64, written: w[1], read: w[2], kwh: w[3], ready: w[4], minutes: w[5], wall: w.get(6).copied().unwrap_or(0.0), wall_minutes: w.get(7).copied().unwrap_or(0.0) })
         })
         .collect()
 }
@@ -175,7 +200,7 @@ fn renew(head: &Device) {
 fn read(shared: &Shared, head: &Device) {
     move_old(head);
     renew(head);
-    let said = output(&mut on_head(head, ASK), None).unwrap_or_default();
+    let said = output(&mut on_head(head, &format!("{}\n{ASK}", crate::meter::LOOK)), None).unwrap_or_default();
     let mut parts = said.splitn(3, "==\n");
     let (top, history, days) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     let mut k = shared.lock().unwrap();
@@ -183,6 +208,7 @@ fn read(shared: &Shared, head: &Device) {
     k.comeback = top.contains("comeback=1");
     k.wanted = top.lines().find_map(|l| l.strip_prefix("wanted=")).unwrap_or("").trim().to_string();
     k.zone = top.lines().find_map(|l| l.strip_prefix("zone=")).and_then(|z| z.trim().parse().ok()).unwrap_or(0);
+    k.meter = crate::meter::parse(top);
     k.lines = parse(history);
     k.days = parse_days(days);
     k.looking = false;
@@ -196,7 +222,7 @@ pub fn look(head: &Device) -> Shared {
     shared
 }
 
-fn job(shared: &Shared, head: &Device, what: &str, work: impl FnOnce() -> Result<String, String> + Send + 'static) {
+pub(crate) fn job(shared: &Shared, head: &Device, what: &str, work: impl FnOnce() -> Result<String, String> + Send + 'static) {
     {
         let mut k = shared.lock().unwrap();
         (k.doing, k.said) = (Some(what.to_string()), None);
@@ -262,6 +288,71 @@ mod tests {
         assert_eq!(days.len(), 2);
         // 0.6 kWh of the cards, plus 100 W for 36 hours of writing.
         assert!((kwh(&days, 100.0) - (0.6 + 3.6)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_wall_is_counted_where_a_meter_measured() {
+        // Two minutes without a meter (100 W of cards), then two at the wall (300 W).
+        let text = "0 1 m 0 0 100\n60 1 m 0 0 100\n120 1 m 0 0 100 -\n180 1 m 0 0 100 300\n240 1 m 0 0 100 300\n";
+        assert_eq!(parse(text).iter().map(|l| l.wall).collect::<Vec<_>>(), vec![None, None, None, Some(300.0), Some(300.0)]);
+        let dir = std::env::temp_dir().join(format!("orbit-app-wall-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("history");
+        std::fs::write(&file, text).unwrap();
+        let out = std::process::Command::new("bash").args(["-c", ASK]).env("ORBIT_APP_HISTORY", &file).env("TZ", "UTC").output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).to_string();
+        let days = parse_days(said.rsplit("==\n").next().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(days.len(), 1, "{said}");
+        let d = days[0];
+        assert!((d.wall - 300.0 * 120.0 / 3_600_000.0).abs() < 1e-6 && d.wall_minutes == 2.0 && d.minutes == 4.0 && d.measured());
+        // Half the day measured: the wall for that half, the estimate (cards + 50 W) for the other.
+        let cards = 100.0 * 240.0 / 3_600_000.0;
+        let estimate = cards + 50.0 * 4.0 / 60.0 / 1000.0;
+        // (awk writes six digits: a millionth off at most.)
+        assert!((kwh(&days, 50.0) - (d.wall + estimate * 0.5)).abs() < 1e-6, "{d:?}");
+        // A day all measured: the estimate does not count at all.
+        let all = Day { wall_minutes: 4.0, ..d };
+        assert!((kwh(&[all], 50.0) - d.wall).abs() < 1e-6);
+        // A gap of an hour with the plug's counter at both ends: what it counted, the hour measured.
+        let text = "0 1 m 0 0 100 300 5.0\n60 1 m 0 0 100 300 5.0\n3660 1 m 0 0 100 300 5.3\n3720 1 m 0 0 100 300 5.3\n";
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, text).unwrap();
+        let out = std::process::Command::new("bash").args(["-c", ASK]).env("ORBIT_APP_HISTORY", &file).env("TZ", "UTC").output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).to_string();
+        let g = parse_days(said.rsplit("==\n").next().unwrap())[0];
+        let _ = std::fs::remove_dir_all(&dir);
+        // 1 + 1 minute of watts (300 W), and the hour from the counter (0.3 kWh).
+        assert!((g.wall - (0.3 + 2.0 * 300.0 * 60.0 / 3_600_000.0)).abs() < 1e-6 && (g.wall_minutes - 62.0).abs() < 1e-6 && (g.minutes - 62.0).abs() < 1e-6, "{g:?}");
+        assert!((kwh(&[g], 50.0) - g.wall).abs() < 1e-6);
+        // An older keeper's sums (six numbers) still read.
+        assert_eq!(parse_days("20789 1 2 0.5 3 4\n")[0].wall, 0.0);
+    }
+
+    #[test]
+    fn the_keeper_takes_the_wall_from_a_fresh_reading_else_the_meter_command() {
+        let dir = std::env::temp_dir().join(format!("orbit-app-keeper-wall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let once = || {
+            std::process::Command::new("bash").args(["-c", SCRIPT, "keeper", "once"]).env("ORBIT_APP_KEEP", &dir).env("PATH", "/usr/bin:/bin").status().unwrap();
+            let h = std::fs::read_to_string(dir.join("history")).unwrap();
+            h.lines().last().unwrap().split_whitespace().nth(6).unwrap_or("").to_string()
+        };
+        // No meter: "-".
+        assert_eq!(once(), "-");
+        // The reader's file, fresh: its last minute.
+        std::fs::write(dir.join("meter.json"), r#"{"at":1,"watts":290.1,"avg":286.4,"volts":235,"source":"x"}"#).unwrap();
+        assert_eq!(once(), "286.4");
+        // Stale (three minutes old) with a meter command beside it: the command.
+        std::process::Command::new("touch").args(["-d", "3 minutes ago"]).arg(dir.join("meter.json")).status().unwrap();
+        std::fs::write(dir.join("meter-command"), "#!/bin/sh\n# meter: test\necho 301.5\n").unwrap();
+        std::process::Command::new("chmod").arg("755").arg(dir.join("meter-command")).status().unwrap();
+        assert_eq!(once(), "301.5");
+        // A command that cannot read: "-".
+        std::fs::write(dir.join("meter-command"), "#!/bin/sh\nexit 1\n").unwrap();
+        assert_eq!(once(), "-");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

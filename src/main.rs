@@ -18,6 +18,7 @@ mod field;
 mod grid;
 mod hover;
 mod keep;
+mod meter;
 mod live;
 mod look;
 mod map;
@@ -224,6 +225,10 @@ enum Msg {
     Bench,
     StoreFolder(String),
     Keeper(&'static str),
+    /// The meter at the wall: "open" (the ways to connect one), "pair", "connect", "disconnect", "prompt".
+    Meter(&'static str),
+    MeterCode(String),
+    MeterAddress(String),
     Term(&'static str),
     CablesSet,
     Sudo(String),
@@ -553,6 +558,15 @@ struct Stage {
     energy_typed: (String, String, String),
     /// Whether the words on what the power panel counts are open.
     energy_info: bool,
+    /// The ways to connect a meter, open; what is typed there; when the meter was last asked; and
+    /// whether the keeper's job running now is the meter's (its words then stand by the meter).
+    meter_open: bool,
+    meter_code: String,
+    meter_address: String,
+    meter_at: Instant,
+    meter_job: Option<&'static str>,
+    /// `--history` was followed (once).
+    history_asked: bool,
     /// Whether the log of a Spark's last action is open.
     care_log: bool,
     sudo: String,
@@ -761,6 +775,12 @@ impl Stage {
             last_port: BTreeMap::new(),
             energy_typed: (String::new(), String::new(), "EUR".into()),
             energy_info: false,
+            meter_open: false,
+            meter_code: String::new(),
+            meter_address: String::new(),
+            meter_at: Instant::now(),
+            meter_job: None,
+            history_asked: false,
             care_log: false,
             sudo: String::new(),
             live: None,
@@ -1669,7 +1689,9 @@ impl Stage {
         self.note = None;
         if let Some(e) = self.rack.as_ref().map(|r| r.energy.clone()) {
             let plain = |n: f32| if n > 0.0 { format!("{n}") } else { String::new() };
-            self.energy_typed = (plain(e.price), plain(e.other_watts), if e.currency == "USD" { "USD".into() } else { "EUR".into() });
+            // The price is typed in cents (as electricity is priced: 31 ct, 16.5 ¢), kept in euros or dollars.
+            let cents = |n: f32| if n > 0.0 { format!("{:.2}", n * 100.0).trim_end_matches('0').trim_end_matches('.').to_string() } else { String::new() };
+            self.energy_typed = (cents(e.price), plain(e.other_watts), if e.currency == "USD" { "USD".into() } else { "EUR".into() });
         }
         if let Some(head) = self.head().filter(|_| self.keep.is_none() || self.kept.doing.is_none()) {
             self.keep = Some(keep::look(&head));
@@ -2605,7 +2627,8 @@ impl Stage {
                     drop(t);
                     self.talk_for = serving;
                 }
-                if self.scene == Scene::Home && self.keep.is_none() && self.run.is_some() && !self.ran.checking && std::env::args().any(|a| a == "--history") {
+                if self.scene == Scene::Home && !self.history_asked && self.run.is_some() && !self.ran.checking && std::env::args().any(|a| a == "--history") {
+                    self.history_asked = true;
                     self.history();
                 }
                 if self.scene == Scene::Home && self.run.is_some() && !self.ran.checking && !self.page_opened {
@@ -2813,6 +2836,14 @@ impl Stage {
                     if removed {
                         self.models_again();
                     }
+                }
+                // The wall's watts, asked again every ten seconds while History is open.
+                let every = if self.kept.meter.as_ref().is_some_and(|m| m.watts.is_none()) { 2 } else { 10 };
+                if self.scene == Scene::History && self.kept.meter.is_some() && self.kept.doing.is_none() && self.meter_at.elapsed() > Duration::from_secs(every) {
+                    if let (Some(keep), Some(head)) = (&self.keep, self.head()) {
+                        meter::now(keep, &head);
+                    }
+                    self.meter_at = Instant::now();
                 }
                 if let Some(keep) = &self.keep {
                     let fresh = keep.lock().unwrap().clone();
@@ -3507,11 +3538,12 @@ impl Stage {
                 let number = |t: &str| t.trim().replace(',', ".").parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 0.0);
                 if let Some(rack) = &mut self.rack {
                     match (number(&self.energy_typed.0), number(if self.energy_typed.1.trim().is_empty() { "0" } else { &self.energy_typed.1 })) {
-                        (Some(price), Some(other)) if price <= 100.0 && other <= 100_000.0 => {
-                            rack.energy = rack::Energy { price, currency: self.energy_typed.2.clone(), other_watts: other };
+                        // Cents per kWh; up to 1000 (ten euros or dollars a kWh).
+                        (Some(cents), Some(other)) if cents <= 1000.0 && other <= 100_000.0 => {
+                            rack.energy = rack::Energy { price: cents / 100.0, currency: self.energy_typed.2.clone(), other_watts: other };
                             self.note = rack::save(rack).err();
                         }
-                        _ => self.note = Some("The price and the watts have to be plain numbers, like 0.31 and 80.".into()),
+                        _ => self.note = Some("The price is in cents per kWh and the watts are watts: plain numbers, like 31 and 80.".into()),
                     }
                 }
             }
@@ -3681,7 +3713,39 @@ impl Stage {
                 }
             }
             // Installing and removing the keeper run on the second click; the rest at once.
+            Msg::Meter(what) => {
+                let (Some(keep), Some(head)) = (self.keep.clone(), self.head()) else { return Task::none() };
+                let head_name = if head.name.is_empty() { head.address.clone() } else { head.name.clone() };
+                self.note = None;
+                match what {
+                    "open" => self.meter_open = !self.meter_open,
+                    "pair" | "connect" => {
+                        let started = if what == "pair" { meter::pair(&keep, &head, &self.meter_code) } else { meter::connect(&keep, &head, &self.meter_address) };
+                        match started {
+                            Ok(()) => {
+                                self.meter_job = Some(what);
+                                self.meter_code.clear();
+                            }
+                            Err(why) => self.note = Some(why),
+                        }
+                    }
+                    "disconnect" if self.armed.as_deref() != Some("meter off") => self.armed = Some("meter off".into()),
+                    "disconnect" => {
+                        self.armed = None;
+                        self.meter_job = Some("disconnect");
+                        meter::disconnect(&keep, &head);
+                    }
+                    "prompt" => {
+                        self.note = Some("Copied: paste it into Pi, OpenCode or another agent, and name your meter where it says so.".into());
+                        return iced::clipboard::write(meter::prompt(&head_name));
+                    }
+                    _ => {}
+                }
+            }
+            Msg::MeterCode(t) => self.meter_code = t,
+            Msg::MeterAddress(t) => self.meter_address = t,
             Msg::Keeper(what) => {
+                self.meter_job = None;
                 let twice = matches!(what, "install" | "remove");
                 if twice && self.armed.as_deref() != Some(what) {
                     self.armed = Some(what.into());
@@ -5821,6 +5885,13 @@ impl Stage {
             let money = |kwh: f64| if energy.price > 0.0 { format!("{}{:.2}", energy.sign(), kwh * energy.price as f64) } else { "no price yet".to_string() };
             let (kwh_today, kwh_month) = (keep::kwh(&one, energy.other_watts), keep::kwh(&month, energy.other_watts));
             let cards: f32 = self.lived.values().map(|r| r.watts).sum();
+            // A meter at the wall: its watts now, and the days it measured.
+            let meter = k.meter.as_ref();
+            let wall = meter.and_then(|m| m.watts);
+            let measured = meter.is_some();
+            // A meter being connected: the tile turns until its first reading is in.
+            let pairing = matches!(self.meter_job, Some("pair" | "connect")) && k.doing.is_some();
+            let turning = |title: &'static str, under: String| column![text(title).font(MONO).size(11.5).color(rgb(pal.muted, 1.0)), container(look::spinner(self.field.time(), 18.0, rgb(pal.ink3, 1.0))).height(26).center_y(26), text(format!("{under}{}", dots(self.field.time()))).font(MONO).size(11.5).color(rgb(pal.muted, 1.0))].spacing(2).width(Length::Fill);
             let written_month: f64 = month.iter().map(|d| d.written).sum();
             let day = keep::sum(&k.lines, now - 86_400);
             let mut power = column![
@@ -5829,14 +5900,22 @@ impl Stage {
             .spacing(8);
             // What these numbers are, and what they leave out.
             if self.energy_info {
-                let said: [(&str, String); 6] = [
+                let said: Vec<(&str, String)> = if let Some(m) = meter {
+                    vec![
+                        ("now", format!("measured at the wall: the whole rack's power as {} reports it, every 10 seconds.", m.source)),
+                        ("today, 30 days", format!("the keeper on {head} writes down the wall's watts once a minute; each minute counts its watts for its length. Days before the meter (and minutes it did not answer) count the graphics cards plus your estimate, as before. Days run in {head}'s time zone.")),
+                        ("cost", "the kWh times your price.".into()),
+                        ("per M tokens", "the cost of the last 30 days, idle time included, divided by the tokens written in those 30 days.".into()),
+                        ("gaps", format!("while {head} is off or waits for its disk password, nothing is written down: such a gap counts two minutes at most.")),
+                    ]
+                } else { vec![
                     ("now", "the graphics cards' power as the Sparks report it this moment, plus your estimate for the rest of the rack.".into()),
                     ("today, 30 days", format!("the keeper on {head} writes down the graphics cards' watts once a minute; each minute counts its watts for its length. Your estimate is added for every minute written down. Days run in {head}'s time zone.")),
                     ("cost", "the kWh times your price.".into()),
                     ("per M tokens", "the cost of the last 30 days, idle time included, divided by the tokens written in those 30 days.".into()),
                     ("not measured", "the rest of each Spark (processor, memory, network cards, SSD, fan, its power supply) and every other device (switch, storage, the head): the Sparks only report their graphics cards. These are in the numbers only as your estimate, so the bill at the wall is higher than the graphics cards alone.".into()),
                     ("gaps", format!("while {head} is off or waits for its disk password, nothing is written down: such a gap counts two minutes at most.")),
-                ];
+                ] };
                 let mut words = column![].spacing(6);
                 for (k, v) in said {
                     words = words.push(row![text(k).font(MONO).size(11.5).color(rgb(pal.muted, 1.0)).width(110), text(v).font(SANS).size(SMALL).color(rgb(pal.text, 1.0)).width(Length::Fill)].spacing(10));
@@ -5845,7 +5924,13 @@ impl Stage {
             }
             let power = power.push(
                 row![
-                    tile("now", format!("{:.0} W", cards + energy.other_watts), if energy.other_watts > 0.0 { format!("+{:.0} W rest", energy.other_watts) } else { "graphics cards".into() }),
+                    match (measured, wall) {
+                        _ if pairing => turning("now", "pairing".into()),
+                        (true, Some(w)) => tile("now", format!("{w:.0} W"), "at the wall".into()),
+                        (true, None) if meter.is_some_and(|m| m.waiting) => turning("now", "first reading".into()),
+                        (true, None) => tile("now", "–".into(), "the meter does not answer".into()),
+                        _ => tile("now", format!("{:.0} W", cards + energy.other_watts), if energy.other_watts > 0.0 { format!("+{:.0} W rest", energy.other_watts) } else { "graphics cards".into() }),
+                    },
                     tile("today", format!("{kwh_today:.2} kWh"), money(kwh_today)),
                     tile("30 days", format!("{kwh_month:.1} kWh"), money(kwh_month)),
                     tile("per M tokens", if energy.price > 0.0 && written_month > 0.0 { format!("{}{:.2}", energy.sign(), kwh_month * energy.price as f64 / written_month * 1e6) } else { "–".into() }, "written, 30 days".into()),
@@ -5876,29 +5961,81 @@ impl Stage {
             let (price, other, currency) = &self.energy_typed;
             let coin = |sign: &'static str, code: &'static str| act(sign, currency == code, 1.0, pal, Some(Msg::Currency(code)));
             let words = |s: &'static str| text(s).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0));
-            body = body.push(
-                // Two short lines, so that nothing is squeezed in a narrow window.
+            let save = act("Save", true, 1.0, pal, Some(Msg::EnergySave));
+            let price_row = row![
+                words("one kWh costs"),
+                text_input("31", price).on_input(Msg::Price).on_submit(Msg::EnergySave).font(MONO).size(WORD).padding([6, 10]).width(80).style(field),
+                words(if currency == "USD" { "¢" } else { "ct" }),
+                coin("€", "EUR"),
+                coin("$", "USD"),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            // Two short lines, so that nothing is squeezed in a narrow window. With a meter the
+            // estimate for the rest goes: the wall says it all (older days keep theirs).
+            body = body.push(if measured {
+                column![price_row.push(save)]
+            } else {
                 column![
-                    row![
-                        words("one kWh costs"),
-                        text_input("0.31", price).on_input(Msg::Price).on_submit(Msg::EnergySave).font(MONO).size(WORD).padding([6, 10]).width(80).style(field),
-                        coin("€", "EUR"),
-                        coin("$", "USD"),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
+                    price_row,
                     row![
                         words("the rest of the rack draws"),
                         text_input("0", other).on_input(Msg::OtherWatts).on_submit(Msg::EnergySave).font(MONO).size(WORD).padding([6, 10]).width(64).style(field),
                         words("W"),
-                        act("Save", true, 1.0, pal, Some(Msg::EnergySave)),
+                        save,
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
                 ]
-                .spacing(8),
-            );
-            body = body.push(small("The Sparks report their graphics cards only: add an estimate for the rest (switch, storage, the head).".into()));
+                .spacing(8)
+            });
+            // The meter: which one measures, or the ways to connect one.
+            let free = k.doing.is_none();
+            let doing = self.meter_job.and_then(|_| k.doing.as_ref().map(|d| format!("{d}…")).or(k.said.clone()));
+            let busy = |job: &str| self.meter_job == Some(job) && k.doing.is_some();
+            // While a job runs its words stand right under its button; after it, under the card.
+            let (doing_here, doing) = if k.doing.is_some() { (doing, None) } else { (None, doing) };
+            if let Some(m) = meter {
+                let off = self.armed.as_deref() == Some("meter off");
+                body = body.push(row![
+                    small(format!("Measured at the wall by {}.", m.source)),
+                    if busy("disconnect") { look::working("Disconnecting", self.field.time(), pal) } else { look::sure("Disconnect", off, pal, free.then_some(Msg::Meter("disconnect"))) },
+                ].spacing(10).align_y(Alignment::Center));
+                if off {
+                    body = body.push(small("Click Disconnect again: Orbit stops reading it; what it measured stays in the history.".into()));
+                }
+            } else {
+                body = body.push(small("The Sparks report their graphics cards only: add an estimate for the rest, or measure the rack at the wall.".into()));
+                body = body.push(act("Measure the whole rack…", self.meter_open, 1.0, pal, Some(Msg::Meter("open"))));
+                if self.meter_open {
+                    let way = |s: &'static str| text(s).font(MONO).size(11.5).color(rgb(pal.muted, 1.0)).width(130);
+                    let ways = column![
+                        small("A plug or meter the whole rack hangs on, that measures power. Orbit only reads it; it never switches it.".into()),
+                        row![
+                            way("Matter plug"),
+                            text_input("pairing code", &self.meter_code).on_input(Msg::MeterCode).on_submit(Msg::Meter("pair")).font(MONO).size(WORD).padding([6, 10]).width(170).style(field),
+                            if busy("pair") { look::working("Pairing", self.field.time(), pal) } else { act("Pair", true, 1.0, pal, (free && !self.meter_code.trim().is_empty()).then_some(Msg::Meter("pair"))) },
+                        ].spacing(8).align_y(Alignment::Center),
+                        row![Space::with_width(138), small(doing_here.clone().filter(|_| busy("pair")).unwrap_or_default())],
+                        row![Space::with_width(138), small(format!("In the plug's app on your phone, choose to pair it with one more app, and paste the code it shows here. Orbit installs Node.js on {head} if it is missing."))],
+                        row![
+                            way("Shelly, Tasmota"),
+                            text_input("address", &self.meter_address).on_input(Msg::MeterAddress).on_submit(Msg::Meter("connect")).font(MONO).size(WORD).padding([6, 10]).width(170).style(field),
+                            if busy("connect") { look::working("Asking", self.field.time(), pal) } else { act("Connect", true, 1.0, pal, (free && !self.meter_address.trim().is_empty()).then_some(Msg::Meter("connect"))) },
+                        ].spacing(8).align_y(Alignment::Center),
+                        row![Space::with_width(138), small(doing_here.clone().filter(|_| busy("connect")).unwrap_or_default())],
+                        row![
+                            way("any other"),
+                            act("Copy prompt for your agent", true, 1.0, pal, Some(Msg::Meter("prompt"))),
+                        ].spacing(8).align_y(Alignment::Center),
+                    ]
+                    .spacing(8);
+                    body = body.push(container(ways).padding([10, 14]).width(Length::Fill).style(move |_| container::Style { background: Some(Background::Color(rgb(pal.ink1, 0.35))), border: Border { color: rgb(pal.faint, 0.5), width: 1.0, radius: RADIUS.into() }, ..container::Style::default() }));
+                }
+            }
+            if let Some(line) = doing {
+                body = body.push(small(line));
+            }
             body = body.push(Space::with_height(4)).push(tokens);
             if let Some(note) = &self.note {
                 body = body.push(text(note.as_str()).font(SANS).size(SMALL).color(rgb(pal.text, 1.0)));
@@ -5959,7 +6096,7 @@ impl Stage {
                 keeper = keeper.push(row![act(if armed("install") { "Click again to install it".to_string() } else { format!("Install the keeper on {head}") }, true, 1.0, pal, (free && !self.reach.is_empty()).then_some(Msg::Keeper("install"))), again(k.looking || self.just_asked("keeper"), self.field.time(), pal, free.then_some(Msg::Keeper("look")))].spacing(10));
                 keeper = keeper.push(small(format!("Not installed. Installing puts three files on {head}: ~/.orbit-app/keeper.sh, the list of Sparks beside it, and ~/.config/systemd/user/orbit-app-keeper.service, then starts it. No root, nothing on the Sparks.")));
             }
-            if let Some(line) = k.doing.as_ref().map(|d| format!("{d}…")).or(k.said.clone()) {
+            if let Some(line) = k.doing.as_ref().map(|d| format!("{d}…")).or(k.said.clone()).filter(|_| self.meter_job.is_none()) {
                 keeper = keeper.push(small(line));
             }
         } else {
@@ -6756,7 +6893,9 @@ impl Stage {
                         if energy.price > 0.0 {
                             rows.push(("cost".into(), format!("{}{:.2}", energy.sign(), kwh * energy.price as f64)));
                         }
-                        hover::Card { title, under: if day == today { "today, so far".into() } else { String::new() }, rows, foot: String::new() }
+                        // Measured at the wall, or the graphics cards plus the estimate.
+                        let foot = if x.wall_minutes >= x.minutes - 1.0 && x.measured() { "energy measured at the wall" } else if x.measured() { "energy partly measured at the wall, partly estimated" } else { "energy estimated: graphics cards + your estimate" };
+                        hover::Card { title, under: if day == today { "today, so far".into() } else { String::new() }, rows, foot: foot.into() }
                     }
                     None => hover::Card { title, under: String::new(), rows: vec![("".into(), "nothing written down that day".into())], foot: String::new() },
                 })
