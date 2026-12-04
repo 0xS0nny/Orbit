@@ -564,7 +564,7 @@ struct Stage {
     meter_code: String,
     meter_address: String,
     meter_at: Instant,
-    meter_job: bool,
+    meter_job: Option<&'static str>,
     /// Whether the log of a Spark's last action is open.
     care_log: bool,
     sudo: String,
@@ -777,7 +777,7 @@ impl Stage {
             meter_code: String::new(),
             meter_address: String::new(),
             meter_at: Instant::now(),
-            meter_job: false,
+            meter_job: None,
             care_log: false,
             sudo: String::new(),
             live: None,
@@ -2832,7 +2832,8 @@ impl Stage {
                     }
                 }
                 // The wall's watts, asked again every ten seconds while History is open.
-                if self.scene == Scene::History && self.kept.meter.is_some() && self.kept.doing.is_none() && self.meter_at.elapsed() > Duration::from_secs(10) {
+                let every = if self.kept.meter.as_ref().is_some_and(|m| m.watts.is_none()) { 2 } else { 10 };
+                if self.scene == Scene::History && self.kept.meter.is_some() && self.kept.doing.is_none() && self.meter_at.elapsed() > Duration::from_secs(every) {
                     if let (Some(keep), Some(head)) = (&self.keep, self.head()) {
                         meter::now(keep, &head);
                     }
@@ -3715,7 +3716,7 @@ impl Stage {
                         let started = if what == "pair" { meter::pair(&keep, &head, &self.meter_code) } else { meter::connect(&keep, &head, &self.meter_address) };
                         match started {
                             Ok(()) => {
-                                self.meter_job = true;
+                                self.meter_job = Some(what);
                                 self.meter_code.clear();
                             }
                             Err(why) => self.note = Some(why),
@@ -3724,7 +3725,7 @@ impl Stage {
                     "disconnect" if self.armed.as_deref() != Some("meter off") => self.armed = Some("meter off".into()),
                     "disconnect" => {
                         self.armed = None;
-                        self.meter_job = true;
+                        self.meter_job = Some("disconnect");
                         meter::disconnect(&keep, &head);
                     }
                     "prompt" => {
@@ -3737,7 +3738,7 @@ impl Stage {
             Msg::MeterCode(t) => self.meter_code = t,
             Msg::MeterAddress(t) => self.meter_address = t,
             Msg::Keeper(what) => {
-                self.meter_job = false;
+                self.meter_job = None;
                 let twice = matches!(what, "install" | "remove");
                 if twice && self.armed.as_deref() != Some(what) {
                     self.armed = Some(what.into());
@@ -5881,6 +5882,9 @@ impl Stage {
             let meter = k.meter.as_ref();
             let wall = meter.and_then(|m| m.watts);
             let measured = meter.is_some();
+            // A meter being connected: the tile turns until its first reading is in.
+            let pairing = matches!(self.meter_job, Some("pair" | "connect")) && k.doing.is_some();
+            let turning = |title: &'static str, under: String| column![text(title).font(MONO).size(11.5).color(rgb(pal.muted, 1.0)), container(look::spinner(self.field.time(), 18.0, rgb(pal.ink3, 1.0))).height(26).center_y(26), text(format!("{under}{}", dots(self.field.time()))).font(MONO).size(11.5).color(rgb(pal.muted, 1.0))].spacing(2).width(Length::Fill);
             let written_month: f64 = month.iter().map(|d| d.written).sum();
             let day = keep::sum(&k.lines, now - 86_400);
             let mut power = column![
@@ -5914,7 +5918,9 @@ impl Stage {
             let power = power.push(
                 row![
                     match (measured, wall) {
+                        _ if pairing => turning("now", "pairing".into()),
                         (true, Some(w)) => tile("now", format!("{w:.0} W"), "at the wall".into()),
+                        (true, None) if meter.is_some_and(|m| m.waiting) => turning("now", "first reading".into()),
                         (true, None) => tile("now", "–".into(), "the meter does not answer".into()),
                         _ => tile("now", format!("{:.0} W", cards + energy.other_watts), if energy.other_watts > 0.0 { format!("+{:.0} W rest", energy.other_watts) } else { "graphics cards".into() }),
                     },
@@ -5977,12 +5983,15 @@ impl Stage {
             });
             // The meter: which one measures, or the ways to connect one.
             let free = k.doing.is_none();
-            let doing = self.meter_job.then(|| k.doing.as_ref().map(|d| format!("{d}…")).or(k.said.clone())).flatten();
+            let doing = self.meter_job.and_then(|_| k.doing.as_ref().map(|d| format!("{d}…")).or(k.said.clone()));
+            let busy = |job: &str| self.meter_job == Some(job) && k.doing.is_some();
+            // While a job runs its words stand right under its button; after it, under the card.
+            let (doing_here, doing) = if k.doing.is_some() { (doing, None) } else { (None, doing) };
             if let Some(m) = meter {
                 let off = self.armed.as_deref() == Some("meter off");
                 body = body.push(row![
                     small(format!("Measured at the wall by {}.", m.source)),
-                    look::sure("Disconnect", off, pal, free.then_some(Msg::Meter("disconnect"))),
+                    if busy("disconnect") { look::working("Disconnecting", self.field.time(), pal) } else { look::sure("Disconnect", off, pal, free.then_some(Msg::Meter("disconnect"))) },
                 ].spacing(10).align_y(Alignment::Center));
                 if off {
                     body = body.push(small("Click Disconnect again: Orbit stops reading it; what it measured stays in the history.".into()));
@@ -5997,14 +6006,16 @@ impl Stage {
                         row![
                             way("Matter plug"),
                             text_input("pairing code", &self.meter_code).on_input(Msg::MeterCode).on_submit(Msg::Meter("pair")).font(MONO).size(WORD).padding([6, 10]).width(170).style(field),
-                            act("Pair", true, 1.0, pal, (free && !self.meter_code.trim().is_empty()).then_some(Msg::Meter("pair"))),
+                            if busy("pair") { look::working("Pairing", self.field.time(), pal) } else { act("Pair", true, 1.0, pal, (free && !self.meter_code.trim().is_empty()).then_some(Msg::Meter("pair"))) },
                         ].spacing(8).align_y(Alignment::Center),
+                        row![Space::with_width(138), small(doing_here.clone().filter(|_| busy("pair")).unwrap_or_default())],
                         row![Space::with_width(138), small(format!("In the plug's app, turn on its pairing mode (Apple Home: the plug › Turn On Pairing Mode) and paste the code. Needs Node.js on {head}."))],
                         row![
                             way("Shelly, Tasmota"),
                             text_input("address", &self.meter_address).on_input(Msg::MeterAddress).on_submit(Msg::Meter("connect")).font(MONO).size(WORD).padding([6, 10]).width(170).style(field),
-                            act("Connect", true, 1.0, pal, (free && !self.meter_address.trim().is_empty()).then_some(Msg::Meter("connect"))),
+                            if busy("connect") { look::working("Asking", self.field.time(), pal) } else { act("Connect", true, 1.0, pal, (free && !self.meter_address.trim().is_empty()).then_some(Msg::Meter("connect"))) },
                         ].spacing(8).align_y(Alignment::Center),
+                        row![Space::with_width(138), small(doing_here.clone().filter(|_| busy("connect")).unwrap_or_default())],
                         row![
                             way("any other"),
                             act("Copy prompt for your agent", true, 1.0, pal, Some(Msg::Meter("prompt"))),
@@ -6077,7 +6088,7 @@ impl Stage {
                 keeper = keeper.push(row![act(if armed("install") { "Click again to install it".to_string() } else { format!("Install the keeper on {head}") }, true, 1.0, pal, (free && !self.reach.is_empty()).then_some(Msg::Keeper("install"))), again(k.looking || self.just_asked("keeper"), self.field.time(), pal, free.then_some(Msg::Keeper("look")))].spacing(10));
                 keeper = keeper.push(small(format!("Not installed. Installing puts three files on {head}: ~/.orbit-app/keeper.sh, the list of Sparks beside it, and ~/.config/systemd/user/orbit-app-keeper.service, then starts it. No root, nothing on the Sparks.")));
             }
-            if let Some(line) = k.doing.as_ref().map(|d| format!("{d}…")).or(k.said.clone()).filter(|_| !self.meter_job) {
+            if let Some(line) = k.doing.as_ref().map(|d| format!("{d}…")).or(k.said.clone()).filter(|_| self.meter_job.is_none()) {
                 keeper = keeper.push(small(line));
             }
         } else {

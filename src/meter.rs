@@ -29,11 +29,14 @@ pub struct Meter {
     pub source: String,
     /// The watts now; none while it does not answer.
     pub watts: Option<f32>,
+    /// Just connected: its first reading is not in yet.
+    pub waiting: bool,
 }
 
 /// What the head says about its meter, a `meter…=` line each; nothing where there is none.
 pub const LOOK: &str = r#"o=~/.orbit-app
 if [ -d "$o/meter/store" ]; then echo "meter=matter"; f="$o/meter.json"
+  [ -s "$f" ] || echo "meter.waiting=1"
   if [ -s "$f" ]; then echo "meter.source=$(sed -n 's/.*"source":"\([^"]*\)".*/\1/p' "$f")"
     [ $(( $(date +%s) - $(stat -c %Y "$f") )) -lt 120 ] && echo "meter.watts=$(sed -n 's/.*"watts":\([0-9.]*\).*/\1/p' "$f")"; fi
 elif [ -x "$o/meter-command" ]; then echo "meter=command"; echo "meter.source=$(sed -n 's/^# meter: //p' "$o/meter-command" | head -1)"
@@ -47,7 +50,8 @@ pub fn parse(text: &str) -> Option<Meter> {
     let fallback = if kind == "matter" { "a Matter plug" } else { "your meter" };
     let source = get("meter.source=").filter(|s| !s.is_empty()).unwrap_or_else(|| fallback.to_string());
     let watts = get("meter.watts=").and_then(|w| w.parse::<f32>().ok()).filter(|w| w.is_finite() && *w >= 0.0);
-    Some(Meter { kind, source, watts })
+    let waiting = get("meter.waiting=").is_some();
+    Some(Meter { kind, source, watts, waiting })
 }
 
 /// The meter alone, asked again (History asks every few seconds while it is open).
@@ -93,6 +97,7 @@ systemctl --user stop orbit-app-meter.service >/dev/null 2>&1 || true
 rm -rf store
 echo "Pairing with the plug…"
 said=$(timeout 300 node meter.mjs pair '{code}' 2>pair.log) || {{ rm -rf store; echo "The plug did not pair: $(grep -v WARN pair.log | tail -n 1). Is its pairing mode on, with a fresh code?"; exit 1; }}
+echo "Starting the reader…"
 n=$(command -v node); mkdir -p ~/.config/systemd/user
 printf '[Unit]\nDescription=Orbit app: the rack%ss power at the wall\nAfter=network-online.target\n\n[Service]\nExecStart=%s %%h/.orbit-app/meter/meter.mjs run\nRestart=always\nRestartSec=20\n\n[Install]\nWantedBy=default.target\n' "'" "$n" > ~/.config/systemd/user/orbit-app-meter.service
 systemctl --user daemon-reload; systemctl --user enable --now orbit-app-meter.service >/dev/null 2>&1
@@ -121,14 +126,24 @@ exit 1
 /// Pairs a Matter plug that measures, with the code its app gives in pairing mode.
 pub fn pair(shared: &Shared, head: &Device, typed: &str) -> Result<(), String> {
     let code = code(typed).ok_or("That is not a pairing code: it has 11 digits (like 1234-567-8901), or starts with MT:.")?;
-    let (h, name) = (head.clone(), if head.name.is_empty() { head.address.clone() } else { head.name.clone() });
-    job(shared, head, "Connecting the plug", move || {
+    let (h, name, steps) = (head.clone(), if head.name.is_empty() { head.address.clone() } else { head.name.clone() }, shared.clone());
+    job(shared, head, "Copying the Matter reader", move || {
         let put = |file: &str, body: &str| output(&mut on_head(&h, &format!("umask 077; mkdir -p ~/.orbit-app/meter && cat > {file}")), Some(body.as_bytes()));
         put("~/.orbit-app/meter/package.json", PACKAGE)?;
         put("~/.orbit-app/meter/meter.mjs", READER)?;
-        let out = on_head(&h, &pair_script(&code, &name)).stdin(std::process::Stdio::null()).output().map_err(|e| e.to_string())?;
-        let said = String::from_utf8_lossy(&out.stdout).to_string();
-        if out.status.success() { Ok(said) } else { Err(said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("The plug did not pair.").to_string()) }
+        let mut run = on_head(&h, &pair_script(&code, &name));
+        let mut child = run.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().map_err(|e| e.to_string())?;
+        // Each step as the head says it ("Pairing with the plug…"), on the page while it runs.
+        let mut said = String::new();
+        for line in std::io::BufRead::lines(std::io::BufReader::new(child.stdout.take().unwrap())).map_while(Result::ok) {
+            if let Some(step) = line.trim().strip_suffix('…') {
+                steps.lock().unwrap().doing = Some(step.to_string());
+            }
+            said.push_str(&line);
+            said.push('\n');
+        }
+        let ok = child.wait().map_err(|e| e.to_string())?.success();
+        if ok { Ok(said) } else { Err(said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("The plug did not pair.").to_string()) }
     });
     Ok(())
 }
@@ -208,10 +223,12 @@ mod tests {
     #[test]
     fn the_heads_meter_is_read() {
         assert_eq!(parse("active=active\n"), None);
-        assert_eq!(parse("meter=matter\nmeter.source=LEDVANCE MATTER PLUG EU WH 1\nmeter.watts=286.4\n"), Some(Meter { kind: "matter".into(), source: "LEDVANCE MATTER PLUG EU WH 1".into(), watts: Some(286.4) }));
+        assert_eq!(parse("meter=matter\nmeter.source=LEDVANCE MATTER PLUG EU WH 1\nmeter.watts=286.4\n"), Some(Meter { kind: "matter".into(), source: "LEDVANCE MATTER PLUG EU WH 1".into(), watts: Some(286.4), waiting: false }));
         // Not answering: known, no watts.
-        assert_eq!(parse("meter=matter\nmeter.source=\n"), Some(Meter { kind: "matter".into(), source: "a Matter plug".into(), watts: None }));
+        assert_eq!(parse("meter=matter\nmeter.source=\n"), Some(Meter { kind: "matter".into(), source: "a Matter plug".into(), watts: None, waiting: false }));
         assert_eq!(parse("meter=command\nmeter.source=the meter at 1.2.3.4\nmeter.watts=\n").map(|m| m.watts), Some(None));
+        // Just paired: waiting for the first reading.
+        assert!(parse("meter=matter\nmeter.waiting=1\n").is_some_and(|m| m.waiting && m.watts.is_none()));
     }
 
     #[test]

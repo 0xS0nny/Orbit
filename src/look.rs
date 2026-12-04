@@ -163,7 +163,12 @@ pub fn again<'a, M: Clone + 'a>(looking: bool, time: f32, pal: Palette, msg: Opt
     if !looking {
         return act("Look again", false, 1.0, pal, msg);
     }
-    button(row![spinner(time, 13.0, rgb(pal.ink3, 1.0)), text("Looking").font(MONO).size(WORD)].spacing(8).align_y(iced::Alignment::Center))
+    working("Looking", time, pal)
+}
+
+/// A button whose work is under way: it turns, says what it does, and cannot be pressed.
+pub fn working<'a, M: Clone + 'a>(label: impl Into<String>, time: f32, pal: Palette) -> Element<'a, M> {
+    button(row![spinner(time, 13.0, rgb(pal.ink3, 1.0)), text(label.into()).font(MONO).size(WORD)].spacing(8).align_y(iced::Alignment::Center))
         .padding([9, 16])
         .style(move |_, _| button::Style {
             background: Some(Background::Color(rgb(pal.bg, 0.72))),
