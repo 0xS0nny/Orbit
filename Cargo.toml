@@ -1,6 +1,6 @@
 [package]
 name = "orbit-app"
-version = "0.1.17"
+version = "0.1.18"
 edition = "2024"
 description = "Orbit: run a rack of NVIDIA DGX Sparks with Vade, from one window"
 license = "Apache-2.0"
