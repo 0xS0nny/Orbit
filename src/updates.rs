@@ -98,7 +98,9 @@ pub fn remote_update_script(version: &str) -> String {
     format!(
         r#"( set -e; a=$(uname -m); t=$(mktemp -d); cd "$t"; f="orbit-app-$a.tar.gz"
 echo "Getting Orbit {version} for $a…"
-if command -v gh >/dev/null 2>&1 && gh release download "v{version}" --repo {REPO} --pattern "$f" >/dev/null 2>&1; then :; else curl -fL -o "$f" "https://github.com/{REPO}/releases/download/v{version}/$f"; fi
+get() {{ if command -v gh >/dev/null 2>&1 && gh release download "v{version}" --repo {REPO} --pattern "$1" >/dev/null 2>&1; then :; else curl -fL -o "$1" "https://github.com/{REPO}/releases/download/v{version}/$1"; fi; }}
+get "$f"; get {SUMS}
+{VERIFY}
 tar -xzf "$f"; "./orbit-app-$a/install.sh" --no-bar
 p="${{XDG_CONFIG_HOME:-$HOME/.config}}/omarchy/plugins/orbit-app.bar"; [ -d "$p" ] && cp -r "./orbit-app-$a/orbit-app.bar/." "$p/" && echo "The bar widget files are updated; the bar shows them the next time its shell starts."
 cd /; rm -rf "$t"; echo "Orbit {version} is installed there." )"#
@@ -157,17 +159,46 @@ pub fn newest_via(head: &Device) -> Option<String> {
     highest(&output(&mut crate::engine::on_head(head, &ask), None).ok()?)
 }
 
-/// Fetches this computer's package of a release through the head, into a file here; returns it.
+/// The list of checksums every release carries beside its packages (`sha256sum` lines).
+const SUMS: &str = "SHA256SUMS";
+
+/// The package `$f` must match the checksum its release lists for it, else nothing is installed.
+const VERIFY: &str = r#"want=$(awk -v f="$f" '$2 == f || $2 == "*" f { print $1 }' SHA256SUMS 2>/dev/null)
+[ -n "$want" ] || { echo "The release lists no checksum for $f: nothing is installed."; exit 1; }
+[ "$(sha256sum "$f" | cut -d' ' -f1)" = "$want" ] || { echo "$f does not match the checksum its release lists: nothing is installed."; exit 1; }
+echo "Its checksum matches the release's.""#;
+
+/// The checksum a release's list gives for one file.
+fn listed(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|l| {
+        let (sum, file) = l.split_once(char::is_whitespace)?;
+        (file.trim().trim_start_matches('*') == name && sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit())).then(|| sum.to_ascii_lowercase())
+    })
+}
+
+/// Fetches this computer's package of a release through the head, into a file here; returns it,
+/// once it matches the checksum the release lists for it.
 pub fn fetch_via(head: &Device, version: &str) -> Result<std::path::PathBuf, String> {
     let name = format!("orbit-app-{}.tar.gz", std::env::consts::ARCH);
-    let ask = format!("gh release download v{version} --repo {REPO} --pattern {name} --output - 2>/dev/null");
-    let out = crate::engine::on_head(head, &ask).stdin(std::process::Stdio::null()).output().map_err(|e| e.to_string())?;
-    if !out.status.success() || out.stdout.len() < 100_000 {
-        return Err(format!("{} could not fetch {name} of Orbit {version} either.", if head.name.is_empty() { &head.address } else { &head.name }));
+    let who = if head.name.is_empty() { &head.address } else { &head.name };
+    let get = |file: &str| -> Result<Vec<u8>, String> {
+        let ask = format!("gh release download v{version} --repo {REPO} --pattern {file} --output - 2>/dev/null");
+        let out = crate::engine::on_head(head, &ask).stdin(std::process::Stdio::null()).output().map_err(|e| e.to_string())?;
+        if out.status.success() { Ok(out.stdout) } else { Err(format!("{who} could not fetch {file} of Orbit {version} either.")) }
+    };
+    let package = get(&name)?;
+    if package.len() < 100_000 {
+        return Err(format!("{who} could not fetch {name} of Orbit {version} either."));
     }
+    let want = listed(&String::from_utf8_lossy(&get(SUMS)?), &name).ok_or_else(|| format!("Orbit {version} lists no checksum for {name}: nothing is installed."))?;
     let dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
     let file = dir.join(&name);
-    std::fs::write(&file, &out.stdout).map_err(|e| e.to_string())?;
+    std::fs::write(&file, &package).map_err(|e| e.to_string())?;
+    let have = Command::new("sha256sum").arg(&file).output().ok().and_then(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().next().map(str::to_string)).unwrap_or_default();
+    if have != want {
+        let _ = std::fs::remove_file(&file);
+        return Err(format!("{name} of Orbit {version} does not match the checksum its release lists: nothing is installed."));
+    }
     Ok(file)
 }
 
@@ -270,11 +301,13 @@ fn update_body(version: &str) -> String {
 echo "Getting Orbit {version} for $a…"
 # The GitHub CLI where it is logged in; else a token from it or from git's stored login; else plain.
 tok=$(gh auth token 2>/dev/null || printf 'protocol=https\nhost=github.com\n\n' | GIT_TERMINAL_PROMPT=0 git credential fill 2>/dev/null | sed -n 's/^password=//p')
-if command -v gh >/dev/null 2>&1 && gh release download "v{version}" --repo {REPO} --pattern "$f" >/dev/null 2>&1; then :
+get() {{ if command -v gh >/dev/null 2>&1 && gh release download "v{version}" --repo {REPO} --pattern "$1" >/dev/null 2>&1; then :
 elif [ -n "$tok" ]; then
-  id=$(curl -fsSL -H "Authorization: Bearer $tok" "https://api.github.com/repos/{REPO}/releases/tags/v{version}" | python3 -c 'import json,sys; print(next(a["id"] for a in json.load(sys.stdin)["assets"] if a["name"]==sys.argv[1]))' "$f")
-  curl -fL -H "Authorization: Bearer $tok" -H "Accept: application/octet-stream" -o "$f" "https://api.github.com/repos/{REPO}/releases/assets/$id"
-else curl -fL -o "$f" "https://github.com/{REPO}/releases/download/v{version}/$f"; fi
+  id=$(curl -fsSL -H "Authorization: Bearer $tok" "https://api.github.com/repos/{REPO}/releases/tags/v{version}" | python3 -c 'import json,sys; print(next(a["id"] for a in json.load(sys.stdin)["assets"] if a["name"]==sys.argv[1]))' "$1")
+  curl -fL -H "Authorization: Bearer $tok" -H "Accept: application/octet-stream" -o "$1" "https://api.github.com/repos/{REPO}/releases/assets/$id"
+else curl -fL -o "$1" "https://github.com/{REPO}/releases/download/v{version}/$1"; fi; }}
+get "$f"; get {SUMS}
+{VERIFY}
 tar -xzf "$f"; "./orbit-app-$a/install.sh"; cd /; rm -rf "$t""#
     )
 }
@@ -345,20 +378,23 @@ pub fn watch(devices: Vec<Device>, head: Option<Device>, alive: Arc<AtomicBool>)
     let (app_out, app_alive) = (shared.clone(), alive.clone());
     std::thread::spawn(move || {
         let _w = Watcher::new();
-        let mut last = std::time::Instant::now() - Duration::from_secs(3600);
-        let mut last_vade = std::time::Instant::now() - Duration::from_secs(3600);
+        // Not looked yet: the first round looks at once. (An Instant an hour back does not exist
+        // on a machine that started less than an hour ago.)
+        let mut last: Option<std::time::Instant> = None;
+        let mut last_vade: Option<std::time::Instant> = None;
+        let since = |t: Option<std::time::Instant>| t.map_or(Duration::MAX, |t| t.elapsed());
         while app_alive.load(Ordering::Relaxed) {
-            let asked = ASK_NOW.swap(false, Ordering::Relaxed) && last.elapsed() > Duration::from_secs(60);
+            let asked = ASK_NOW.swap(false, Ordering::Relaxed) && since(last) > Duration::from_secs(60);
             LOOKING_APP.store(asked, Ordering::Relaxed);
             // Vade: the build its installer would take now. A failed look keeps what was known.
-            if asked || last_vade.elapsed() > Duration::from_secs(1800) {
-                last_vade = std::time::Instant::now();
+            if asked || since(last_vade) > Duration::from_secs(1800) {
+                last_vade = Some(std::time::Instant::now());
                 if let Some(l) = crate::engine::latest() {
                     app_out.lock().unwrap().vade = Some(l);
                 }
             }
-            if asked || last.elapsed() > Duration::from_secs(300) {
-                last = std::time::Instant::now();
+            if asked || since(last) > Duration::from_secs(300) {
+                last = Some(std::time::Instant::now());
                 // A failed look keeps what was known, and says why.
                 // This computer's own way to GitHub first; else the head's (it may be logged in there).
                 let seen_here = newest_app_why();
@@ -464,6 +500,35 @@ mod tests {
         let out = run(&format!("{}\nprintf '\\norbit-app-exit %s\\n' $?\n", remote_update_script("9.9.9")));
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains("orbit-app-exit 22") && !text.contains("is installed"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_package_that_does_not_match_its_checksum_is_not_installed() {
+        // A release whose package came down, but whose list gives another checksum.
+        let dir = std::env::temp_dir().join(format!("orbit-app-sum-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gh = r#"#!/bin/bash
+n=; while [ $# -gt 0 ]; do [ "$1" = --pattern ] && n=$2; shift; done
+if [ "$n" = SHA256SUMS ]; then a=$(uname -m); if [ -n "$GOOD" ]; then sha256sum "orbit-app-$a.tar.gz" > SHA256SUMS; else printf '%064d  orbit-app-%s.tar.gz\n' 0 "$a" > SHA256SUMS; fi
+else mkdir -p "x/orbit-app-$(uname -m)"; printf '#!/bin/sh\necho INSTALLED\n' > "x/orbit-app-$(uname -m)/install.sh"; chmod +x "x/orbit-app-$(uname -m)/install.sh"; tar -czf "$n" -C x .; fi"#;
+        std::fs::write(dir.join("gh"), gh).unwrap();
+        std::process::Command::new("chmod").arg("755").arg(dir.join("gh")).status().unwrap();
+        let path = format!("{}:/usr/bin:/bin", dir.display());
+        let run = |script: &str| std::process::Command::new("bash").args(["-c", script]).env("PATH", &path).env("TMPDIR", &dir).output().unwrap();
+        for script in [update_script("9.9.9"), format!("{}\nprintf '\\norbit-app-exit %s\\n' $?\n", remote_update_script("9.9.9"))] {
+            let out = run(&script);
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(text.contains("does not match the checksum") && !text.contains("INSTALLED") && !text.contains("Orbit 9.9.9 is installed"), "{text}");
+        }
+        // The same package with its right checksum is installed.
+        let out = std::process::Command::new("bash").args(["-c", &format!("{}\nprintf '\\norbit-app-exit %s\\n' $?\n", remote_update_script("9.9.9"))]).env("PATH", &path).env("TMPDIR", &dir).env("GOOD", "1").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("checksum matches") && text.contains("INSTALLED") && text.contains("orbit-app-exit 0"), "{text}");
+        assert_eq!(listed("ab  x.tar.gz\n", "x.tar.gz"), None);
+        let sum = "a".repeat(64);
+        assert_eq!(listed(&format!("{sum}  orbit-app-x86_64.tar.gz\n{}  other\n", "b".repeat(64)), "orbit-app-x86_64.tar.gz"), Some(sum.clone()));
+        assert_eq!(listed(&format!("{sum} *orbit-app-x86_64.tar.gz\n"), "orbit-app-x86_64.tar.gz"), Some(sum));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
