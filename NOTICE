@@ -1,7 +1,7 @@
 Orbit (orbit-app)
 
 src/field.rs is a port, to Rust and to drawing on the CPU, of the animated glyph field and the wordmark
-letterforms of the vade.lol front page (https://github.com/wappy-x/vade-site-design, index.html),
+letterforms of the vade.lol front page (https://vade.lol),
 copyright the Vade contributors, licensed under the Apache License, Version 2.0. The palette "nebula"
 comes from the same page.
 
