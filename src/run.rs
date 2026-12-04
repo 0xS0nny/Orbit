@@ -1082,16 +1082,18 @@ fn ring_copy_script(k: &Known, from: &Reach, chain: &[(Reach, String)], port: u1
     // (The bracket keeps pkill from matching the shell that runs it.)
     let digits = port.to_string();
     let (head, tail) = digits.split_at(1);
-    s.push_str(&format!("stop_all() {{ for h in {}; do {ssh} $h \"pkill -f 'nc -l [{head}]{tail}'; rm -f {fifo}\" 2>/dev/null; done; }}\ntrap stop_all EXIT\n", names.join(" ")));
+    s.push_str(&format!("stop_all() {{ for h in {}; do {ssh} $h \"pkill -f 'nc -l [0-9.]* [{head}]{tail}'; rm -f {fifo}\" 2>/dev/null; done; }}\ntrap stop_all EXIT\n", names.join(" ")));
     // The receivers first, the last one first: each listens, stores, and passes on to the next.
     // A relay connects onward the moment it starts, so the next one must already listen: each
     // is waited for (asked with `ss`, which does not take the listener's one connection).
-    for (i, (r, _)) in chain.iter().enumerate().rev() {
+    // Each listens only on the address the one before it sends to (its end of their cable), not
+    // on every network it is in.
+    for (i, (r, at)) in chain.iter().enumerate().rev() {
         let next = chain.get(i + 1).map(|(_, ip)| ip.clone());
         let take = match next {
             // A relay: what comes in goes to its own disk (through a named pipe) and on to the next.
-            Some(ip) => format!("mkdir -p {dst}; rm -f {fifo}; mkfifo {fifo}; tar -C {dst} -xf - < {fifo} & timeout 6h nc -l {port} | tee {fifo} | nc -N {ip} {port}; wait; rm -f {fifo}"),
-            None => format!("mkdir -p {dst}; timeout 6h nc -l {port} | tar -C {dst} -xf -"),
+            Some(ip) => format!("mkdir -p {dst}; rm -f {fifo}; mkfifo {fifo}; tar -C {dst} -xf - < {fifo} & timeout 6h nc -l {at} {port} | tee {fifo} | nc -N {ip} {port}; wait; rm -f {fifo}"),
+            None => format!("mkdir -p {dst}; timeout 6h nc -l {at} {port} | tar -C {dst} -xf -"),
         };
         s.push_str(&format!("{ssh} {} \"bash -c '{take}'\" &\nr{i}=$!\n", r.name));
         s.push_str(&format!(
@@ -1194,7 +1196,9 @@ mod tests {
         assert!(std::process::Command::new("bash").args(["-n", "-c", &s]).status().unwrap().success(), "{s}");
         assert!(s.contains("nc -N 10.20.2.13 29991") && s.contains("nc -N 10.20.0.12 29991") && !s.contains("$(mktemp"));
         // Each receiver listens before the one in front of it starts; leftovers are stopped.
-        assert!(s.contains("ss -ltnH 'sport = :29991'") && s.contains("pkill -f 'nc -l [2]9991'") && s.contains("trap stop_all EXIT"));
+        assert!(s.contains("ss -ltnH 'sport = :29991'") && s.contains("pkill -f 'nc -l [0-9.]* [2]9991'") && s.contains("trap stop_all EXIT"));
+        // Each receiver listens on its cable's address only.
+        assert!(s.contains("nc -l 10.20.0.12 29991") && s.contains("nc -l 10.20.2.13 29991") && !s.contains("nc -l 29991"));
         assert!(s.find("ssh -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPersist=60 -o ControlPath=~/.ssh/orbit-app-%C c ").unwrap() < s.find("tar -C models/thinkingmachines/Inkling-2-Mini -cf").unwrap());
         println!("{s}");
     }

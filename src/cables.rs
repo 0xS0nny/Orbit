@@ -325,10 +325,12 @@ pub fn speed_test(live: &LiveShared, from: Device, to: Device, to_ip: String, ke
     let live = live.clone();
     std::thread::spawn(move || {
         const PORT: u16 = 29981;
+        // The listener takes the test only on the cable's address, not on every network.
+        let to_ip_listen = to_ip.clone();
         let said = (|| -> Result<String, String> {
             let listen = std::thread::spawn({
                 let to = to.clone();
-                move || on(&to, &format!("timeout 60 nc -l {PORT} > /dev/null"))
+                move || on(&to, &format!("timeout 60 nc -l {ip} {PORT} > /dev/null", ip = to_ip_listen))
             });
             let mut up = false;
             for _ in 0..40 {
@@ -349,7 +351,7 @@ pub fn speed_test(live: &LiveShared, from: Device, to: Device, to_ip: String, ke
                 _ => Err("no time came back".into()),
             }
         })();
-        let _ = on(&to, &format!("pkill -f 'nc -l [{}]{}'", &PORT.to_string()[..1], &PORT.to_string()[1..]));
+        let _ = on(&to, &format!("pkill -f 'nc -l [0-9.]* [{}]{}'", &PORT.to_string()[..1], &PORT.to_string()[1..]));
         let mut l = live.lock().unwrap();
         l.testing = None;
         l.tests.insert(key, said.unwrap_or_else(|e| format!("failed: {e}")));
