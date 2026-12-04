@@ -174,100 +174,62 @@ Panel {
     }
   }
 
-  // What the hero says under the name: the state in a few words.
-  readonly property string summary: {
-    if (root.lastAction !== "") return root.lastAction
-    if (String(status.locked || "") !== "") return "Waiting for its disk password"
-    if (status.reachable !== true) return root.clip(status.headline, 60)
-    if (status.loading === true) return "Loading…"
-    if (status.ready === true) {
-      var n = Number(status.serving)
-      return "Ready" + (n > 0 ? " on " + n + (n === 1 ? " Spark" : " Sparks") : "") + (root.doing !== "" ? "  ·  " + root.doing : "")
-    }
-    if (root.running) return root.clip(status.headline, 60)
-    return status.set_up === false ? "Not set up yet" : "Nothing running"
-  }
-
-  // Every device in one list: the Sparks first, then the rest of the rack.
-  readonly property var devices: {
-    var out = []
-    var sparks = (status.sparks || []).slice(0, 16)
-    for (var i = 0; i < sparks.length; i++) {
-      var s = sparks[i]
-      var word = s.state === "serving" ? "serving" : (s.state === "loading" ? "loading" : (s.state === "away" ? "away" : "idle"))
-      out.push({ name: s.name, address: String(s.address || ""), kind: "spark", state: String(s.state || ""), detail: [word, String(s.fact || "")].filter(function(x) { return x !== "" }).join("  ·  "), can_power: s.can_power === true })
-    }
-    var others = (status.others || []).slice(0, 8)
-    for (var j = 0; j < others.length; j++) {
-      var o = others[j]
-      out.push({ name: o.name, address: String(o.address || ""), kind: String(o.kind || ""), state: String(o.state || ""), detail: [String(o.kind || ""), o.state === "away" ? "away" : ""].filter(function(x) { return x !== "" }).join("  ·  "), can_power: o.can_power === true })
-    }
-    return out
-  }
-  readonly property bool hasWall: status.wall !== undefined && status.wall !== null
-  readonly property bool showFigures: status.reachable === true && (root.hasWall || Number(status.memory_total) > 0)
-
-  // A device: a status dot, its symbol, its name over a quieter line; its buttons show under the pointer.
-  component DeviceRow: CursorSurface {
-    id: row
-    property var device: ({})
-    readonly property string key: "dev:" + String(device.name || "")
-    readonly property bool away: device.state === "away"
-    readonly property bool armedHere: root.armed.indexOf(String(device.address || "") + ":") === 0
-    // The pointer anywhere on the row, its buttons included: a HoverHandler stays hovered over
-    // the children too, so the buttons do not hide (and flicker) as the pointer reaches them.
-    readonly property bool showActions: (rowHover.hovered || armedHere) && !away && String(device.address || "") !== ""
+  // One device or model: a symbol, a name over a quieter line, and its switches.
+  component Entry: CursorSurface {
+    id: entry
+    property string key: ""
+    property string glyph: ""
+    property string name: ""
+    property string detail: ""
+    property bool faded: false
+    property bool canStop: false
+    // A device: its address, and which of terminal / restart / power off it offers.
+    property string device: ""
+    property bool canShell: false
+    property bool canPower: false
+    signal stop()
+    signal activated()
 
     width: parent ? parent.width : 0
-    implicitHeight: Math.max(labels.implicitHeight, Style.space(22)) + Style.spacing.rowPaddingX
-    hasCursor: rowHover.hovered
+    implicitHeight: labels.implicitHeight + Style.spacing.rowPaddingX
+    hasCursor: root.hovered === key && key !== ""
     foreground: root.foreground
 
-    HoverHandler { id: rowHover; cursorShape: Qt.PointingHandCursor }
     MouseArea {
       anchors.fill: parent
-      onClicked: root.openDevice(row.device.address)
-    }
-
-    Rectangle {
-      id: dot
-      width: Style.space(6); height: width; radius: width / 2
-      anchors.left: parent.left
-      anchors.leftMargin: Style.space(10)
-      anchors.verticalCenter: parent.verticalCenter
-      // Filled: there (bright while it serves or loads); red: away; a ring: not known yet.
-      readonly property bool unknown: row.device.state === "" && row.device.kind !== "spark"
-      color: row.away ? root.urgent : (unknown ? "transparent" : root.foreground)
-      opacity: row.device.state === "serving" || row.device.state === "loading" || row.away ? 1.0 : 0.55
-      border.width: unknown ? 1 : 0
-      border.color: root.dim
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onEntered: root.hovered = entry.key
+      onExited: if (root.hovered === entry.key) root.hovered = ""
+      onClicked: entry.activated()
     }
 
     Text {
-      id: glyph
+      id: glyphText
       textFormat: Text.PlainText
-      text: row.device.kind === "spark" ? "󰍛" : (row.device.kind === "storage" ? "󰋊" : (row.device.kind === "switch" ? "󰈀" : "󰒋"))
-      color: row.away ? root.dim : root.foreground
+      text: entry.glyph
+      color: entry.faded ? root.urgent : root.foreground
+      opacity: entry.faded ? 0.9 : 1.0
       font.family: root.fontFamily
-      font.pixelSize: Style.font.icon
-      anchors.left: dot.right
+      font.pixelSize: Style.font.heading
+      anchors.left: parent.left
       anchors.leftMargin: Style.space(10)
       anchors.verticalCenter: parent.verticalCenter
     }
 
     Column {
       id: labels
-      anchors.left: glyph.right
+      anchors.left: glyphText.right
       anchors.leftMargin: Style.space(10)
       anchors.right: actions.left
-      anchors.rightMargin: Style.space(6)
+      anchors.rightMargin: Style.space(8)
       anchors.verticalCenter: parent.verticalCenter
       spacing: Style.space(1)
       Text {
         textFormat: Text.PlainText
         width: parent.width
-        text: root.clip(row.device.name, 44)
-        color: row.away ? root.dim : root.foreground
+        text: root.clip(entry.name, 44)
+        color: root.foreground
         font.family: root.fontFamily
         font.pixelSize: Style.font.body
         elide: Text.ElideRight
@@ -276,8 +238,8 @@ Panel {
         textFormat: Text.PlainText
         width: parent.width
         visible: text !== ""
-        text: root.clip(row.device.detail, 64)
-        color: row.away ? root.urgent : root.dim
+        text: root.clip(entry.detail, 64)
+        color: root.dim
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
         elide: Text.ElideRight
@@ -286,134 +248,46 @@ Panel {
 
     Row {
       id: actions
-      visible: row.showActions
       anchors.right: parent.right
       anchors.rightMargin: Style.space(6)
       anchors.verticalCenter: parent.verticalCenter
       spacing: Style.space(2)
 
       PanelActionButton {
+        visible: entry.canStop
+        iconText: "󰓛"
+        tooltipText: root.armed === "stop" ? "Click again to stop it" : "Stop this model"
+        foreground: root.armed === "stop" ? root.urgent : root.foreground
+        fontFamily: root.fontFamily
+        onClicked: entry.stop()
+      }
+      PanelActionButton {
+        visible: entry.canShell
         iconText: "󰆍"
-        tooltipText: "Terminal"
+        tooltipText: "Open a terminal on it"
         foreground: root.foreground
         fontFamily: root.fontFamily
-        onClicked: root.shell(row.device.address)
+        onClicked: root.shell(entry.device)
       }
       PanelActionButton {
-        visible: row.device.can_power === true
+        visible: entry.canPower
         iconText: "󰜉"
-        tooltipText: root.armed === row.device.address + ":restart" ? "Click again to restart" : "Restart"
-        foreground: root.armed === row.device.address + ":restart" ? root.urgent : root.foreground
+        tooltipText: root.armed === entry.device + ":restart" ? "Click again to restart" : "Restart"
+        foreground: root.armed === entry.device + ":restart" ? root.urgent : root.foreground
         fontFamily: root.fontFamily
-        onClicked: root.power(row.device.address, "restart")
+        onClicked: root.power(entry.device, "restart")
       }
       PanelActionButton {
-        visible: row.device.can_power === true
+        visible: entry.canPower
         iconText: "󰐥"
-        tooltipText: root.armed === row.device.address + ":off" ? "Click again to power off" : "Power off"
-        foreground: root.armed === row.device.address + ":off" ? root.urgent : root.foreground
+        tooltipText: root.armed === entry.device + ":off" ? "Click again to power off" : "Power off"
+        foreground: root.armed === entry.device + ":off" ? root.urgent : root.foreground
         fontFamily: root.fontFamily
-        onClicked: root.power(row.device.address, "off")
+        onClicked: root.power(entry.device, "off")
       }
     }
   }
 
-  // A plain row that does one thing when clicked (start a model, unlock the head).
-  component ActionRow: CursorSurface {
-    id: action
-    property string key: ""
-    property string glyph: ""
-    property string name: ""
-    property string detail: ""
-    property bool urgent: false
-    signal activated()
-
-    width: parent ? parent.width : 0
-    implicitHeight: actionLabels.implicitHeight + Style.spacing.rowPaddingX
-    hasCursor: root.hovered === key
-    foreground: root.foreground
-
-    MouseArea {
-      anchors.fill: parent
-      hoverEnabled: true
-      cursorShape: Qt.PointingHandCursor
-      onEntered: root.hovered = action.key
-      onExited: if (root.hovered === action.key) root.hovered = ""
-      onClicked: action.activated()
-    }
-    Text {
-      id: actionGlyph
-      textFormat: Text.PlainText
-      text: action.glyph
-      color: action.urgent ? root.urgent : root.foreground
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.icon
-      anchors.left: parent.left
-      anchors.leftMargin: Style.space(10)
-      anchors.verticalCenter: parent.verticalCenter
-    }
-    Column {
-      id: actionLabels
-      anchors.left: actionGlyph.right
-      anchors.leftMargin: Style.space(10)
-      anchors.right: parent.right
-      anchors.rightMargin: Style.space(10)
-      anchors.verticalCenter: parent.verticalCenter
-      spacing: Style.space(1)
-      Text {
-        textFormat: Text.PlainText
-        width: parent.width
-        text: action.name
-        color: action.urgent ? root.urgent : root.foreground
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.body
-        elide: Text.ElideRight
-      }
-      Text {
-        textFormat: Text.PlainText
-        width: parent.width
-        visible: text !== ""
-        text: action.detail
-        color: root.dim
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
-        elide: Text.ElideRight
-      }
-    }
-  }
-
-  // One figure: a quiet label, the number, and what it is.
-  component Figure: CursorSurface {
-    id: figure
-    property string key: ""
-    property string label: ""
-    property string value: ""
-    property string detail: ""
-    signal activated()
-    implicitHeight: figureColumn.implicitHeight + Style.spacing.rowPaddingX
-    hasCursor: root.hovered === key
-    foreground: root.foreground
-
-    MouseArea {
-      anchors.fill: parent
-      hoverEnabled: true
-      cursorShape: Qt.PointingHandCursor
-      onEntered: root.hovered = figure.key
-      onExited: if (root.hovered === figure.key) root.hovered = ""
-      onClicked: figure.activated()
-    }
-    Column {
-      id: figureColumn
-      anchors.left: parent.left
-      anchors.right: parent.right
-      anchors.leftMargin: Style.space(10)
-      anchors.verticalCenter: parent.verticalCenter
-      spacing: Style.space(1)
-      Text { textFormat: Text.PlainText; text: figure.label; color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
-      Text { textFormat: Text.PlainText; text: figure.value; color: root.foreground; font.family: root.fontFamily; font.pixelSize: Style.font.title; font.weight: Font.DemiBold }
-      Text { textFormat: Text.PlainText; text: figure.detail; color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption; elide: Text.ElideRight; width: parent.width }
-    }
-  }
 
   KeyboardPanel {
     id: panel
@@ -422,7 +296,7 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: panel.loadedContent
-    contentWidth: panel.fittedContentWidth(Style.space(380))
+    contentWidth: panel.fittedContentWidth(Style.space(400))
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(680))
 
     content: PanelKeyCatcher {
@@ -447,113 +321,138 @@ Panel {
           width: parent.width
           spacing: Style.space(12)
 
-          // The model and its state, as Tailscale and Bluetooth head their panels.
           PanelHero {
-            id: hero
             width: parent.width
-            title: root.running ? root.clip(root.status.model, 32) : "Orbit"
-            meta: root.summary
+            title: "Orbit"
+            meta: root.lastAction !== "" ? root.lastAction : root.clip(root.status.headline, 60)
             foreground: root.foreground
             fontFamily: root.fontFamily
-            iconOpacity: root.status.reachable === true ? 1.0 : 0.5
-            iconComponent: Component {
-              OrbitIcon {
-                iconSize: Style.font.display
-                color: root.status.reachable === true ? root.foreground : root.urgent
-                reachable: root.status.reachable === true
-                serving: root.status.ready === true
-                writing: root.doing !== ""
-              }
-            }
             trailingControl: Component {
               Row {
                 spacing: Style.space(2)
                 PanelActionButton {
-                  visible: root.running
-                  iconText: "󰓛"
-                  tooltipText: root.armed === "stop" ? "Click again to stop the model" : "Stop the model"
-                  foreground: root.armed === "stop" ? root.urgent : hero.foreground
-                  fontFamily: hero.fontFamily
-                  onClicked: root.stop()
+                  iconText: "󰑐"
+                  tooltipText: "Look again"
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  onClicked: root.refresh()
                 }
                 PanelActionButton {
                   iconText: "󰏌"
                   tooltipText: "Open Orbit"
-                  foreground: hero.foreground
-                  fontFamily: hero.fontFamily
-                  onClicked: root.show(root.status.ready === true ? "chat" : "rack")
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  onClicked: root.show("rack")
                 }
               }
             }
           }
 
-          // Power, memory and speed: three figures side by side.
-          Row {
-            visible: root.showFigures
-            width: parent.width
-            spacing: Style.space(4)
-            Figure {
-              width: (parent.width - 2 * parent.spacing) / 3
-              key: "fig:power"
-              label: "POWER"
-              value: Math.round(Number(root.hasWall ? root.status.wall : root.status.watts) || 0) + " W"
-              detail: root.hasWall ? "at the wall" : "graphics cards"
-              onActivated: root.show("history")
-            }
-            Figure {
-              width: (parent.width - 2 * parent.spacing) / 3
-              key: "fig:memory"
-              label: "MEMORY"
-              value: Math.round(Number(root.status.memory_used) || 0) + " GB"
-              detail: "of " + Math.round(Number(root.status.memory_total) || 0) + " GB"
-              onActivated: root.show("rack")
-            }
-            Figure {
-              width: (parent.width - 2 * parent.spacing) / 3
-              key: "fig:speed"
-              label: "SPEED"
-              value: Number(root.status.writing) > 0.5 ? (Number(root.status.writing) >= 100 ? Number(root.status.writing).toFixed(0) : Number(root.status.writing).toFixed(1)) : "–"
-              detail: Number(root.status.writing) > 0.5 ? "tokens/s" : (Number(root.status.answering) > 0 ? "answering" : "idle")
-              onActivated: root.show(root.status.ready === true ? "chat" : "models")
-            }
-          }
-
-          ActionRow {
-            visible: String(root.status.locked || "") !== ""
-            key: "unlock"
-            glyph: "󰌾"
-            name: "Unlock " + root.clip(root.status.locked, 30)
-            detail: "It restarted and waits for its disk password"
-            urgent: true
-            onActivated: root.unlock()
-          }
-          ActionRow {
-            visible: !root.running && String(root.status.locked || "") === "" && root.status.reachable === true
-            key: "start"
-            glyph: "󰐊"
-            name: root.status.set_up === false ? "Set Orbit up" : "Start a model"
-            detail: root.status.set_up === false ? "Orbit finds your devices and does the rest" : "Choose one on the Models page"
-            onActivated: root.show(root.status.set_up === false ? "rack" : "models")
-          }
-
-          PanelSeparator { foreground: root.foreground; visible: root.devices.length > 0 }
+          PanelSeparator { foreground: root.foreground }
 
           Column {
-            visible: root.devices.length > 0
             width: parent.width
-            spacing: Style.space(4)
+            spacing: Style.space(6)
 
             PanelSectionHeader {
-              text: "DEVICES"
+              text: "MODEL"
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+            }
+            Entry {
+              visible: String(root.status.locked || "") !== ""
+              key: "unlock"
+              glyph: "󰌾"
+              name: "Unlock " + root.clip(root.status.locked, 30)
+              detail: "It restarted and is waiting for its disk password  ·  click to type it"
+              faded: true
+              onActivated: root.unlock()
+            }
+            Entry {
+              visible: root.running
+              key: "model"
+              glyph: "󰚩"
+              name: root.status.model
+              detail: root.status.loading === true ? "Loading"
+                : (Number(root.status.serving) > 0 ? root.status.serving + (Number(root.status.serving) === 1 ? " Spark" : " Sparks") : "Running")
+                  + (root.doing !== "" ? "  ·  " + root.doing : "") + "  ·  click to chat"
+              canStop: true
+              onStop: root.stop()
+              onActivated: root.show(root.status.ready === true ? "chat" : "models")
+            }
+            Entry {
+              visible: !root.running && String(root.status.locked || "") === ""
+              key: "start"
+              glyph: "󰐊"
+              name: root.status.set_up === false ? "Set Orbit up" : "Start a model"
+              detail: root.status.set_up === false ? "The app finds your devices and does the rest" : "Opens the app's Models page"
+              onActivated: root.show(root.status.set_up === false ? "rack" : "models")
+            }
+          }
+
+          PanelSeparator { foreground: root.foreground; visible: (root.status.sparks || []).length > 0 }
+
+          Column {
+            visible: (root.status.sparks || []).length > 0
+            width: parent.width
+            spacing: Style.space(6)
+
+            PanelSectionHeader {
+              text: "SPARKS · " + (root.status.sparks || []).length
               foreground: root.foreground
               fontFamily: root.fontFamily
             }
             Repeater {
-              model: root.devices
-              DeviceRow {
+              model: (root.status.sparks || []).slice(0, 16)
+              Entry {
                 required property var modelData
-                device: modelData
+                key: "dev:" + modelData.name
+                glyph: "󰍛"
+                name: modelData.name
+                detail: [String(modelData.state || ""), String(modelData.fact || "")].filter(function(x) { return x !== "" }).join(" · ")
+                faded: modelData.state === "away"
+                device: String(modelData.address || "")
+                canShell: device !== "" && modelData.state !== "away"
+                canPower: modelData.can_power === true && modelData.state !== "away"
+                onActivated: root.openDevice(device)
               }
+            }
+          }
+
+          PanelSeparator { foreground: root.foreground; visible: (root.status.others || []).length > 0 }
+
+          Column {
+            visible: (root.status.others || []).length > 0
+            width: parent.width
+            spacing: Style.space(6)
+
+            PanelSectionHeader {
+              text: "RACK"
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+            }
+            Repeater {
+              model: (root.status.others || []).slice(0, 8)
+              Entry {
+                required property var modelData
+                key: "dev:" + modelData.name
+                glyph: modelData.kind === "storage" ? "󰋊" : (modelData.kind === "switch" ? "󰈀" : "󰒋")
+                name: modelData.name
+                detail: [String(modelData.kind || ""), modelData.state === "away" ? "away" : ""].filter(function(x) { return x !== "" }).join(" · ")
+                faded: modelData.state === "away"
+                device: String(modelData.address || "")
+                canShell: device !== "" && modelData.state !== "away"
+                canPower: modelData.can_power === true && modelData.state !== "away"
+                onActivated: root.openDevice(device)
+              }
+            }
+            Entry {
+              visible: Number(root.status.memory_total) > 0
+              key: "power"
+              glyph: "󱐋"
+              name: Math.round(Number(root.status.watts) || 0) + " W on the graphics cards"
+              detail: Math.round(Number(root.status.memory_used) || 0) + " of " + Math.round(Number(root.status.memory_total) || 0) + " GB memory in use"
+              onActivated: root.show("history")
             }
           }
         }
