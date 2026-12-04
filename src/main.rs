@@ -5877,19 +5877,26 @@ impl Stage {
             let coin = |sign: &'static str, code: &'static str| act(sign, currency == code, 1.0, pal, Some(Msg::Currency(code)));
             let words = |s: &'static str| text(s).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0));
             body = body.push(
-                row![
-                    words("one kWh costs"),
-                    text_input("0.31", price).on_input(Msg::Price).on_submit(Msg::EnergySave).font(MONO).size(WORD).padding([6, 10]).width(80).style(field),
-                    coin("€", "EUR"),
-                    coin("$", "USD"),
-                    Space::with_width(12),
-                    words("the rest of the rack draws"),
-                    text_input("0", other).on_input(Msg::OtherWatts).on_submit(Msg::EnergySave).font(MONO).size(WORD).padding([6, 10]).width(64).style(field),
-                    words("W"),
-                    act("Save", true, 1.0, pal, Some(Msg::EnergySave)),
+                // Two short lines, so that nothing is squeezed in a narrow window.
+                column![
+                    row![
+                        words("one kWh costs"),
+                        text_input("0.31", price).on_input(Msg::Price).on_submit(Msg::EnergySave).font(MONO).size(WORD).padding([6, 10]).width(80).style(field),
+                        coin("€", "EUR"),
+                        coin("$", "USD"),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    row![
+                        words("the rest of the rack draws"),
+                        text_input("0", other).on_input(Msg::OtherWatts).on_submit(Msg::EnergySave).font(MONO).size(WORD).padding([6, 10]).width(64).style(field),
+                        words("W"),
+                        act("Save", true, 1.0, pal, Some(Msg::EnergySave)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
                 ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+                .spacing(8),
             );
             body = body.push(small("The Sparks report their graphics cards only: add an estimate for the rest (switch, storage, the head).".into()));
             body = body.push(Space::with_height(4)).push(tokens);
@@ -5909,7 +5916,10 @@ impl Stage {
             let (_, m, d) = grid::civil(today);
             let focus = self.hover.as_ref().filter(|_| self.hover_scene == Scene::History).and_then(|h| match h.target { hover::Target::Day(i) => Some((i, hover::opened(h.since))), _ => None });
             // The squares take the room the page has left (the rest of it is about 470 points high).
-            let cell = ((rect.h - 470.0) / 7.0 - grid::GAP).clamp(grid::CELL, 22.0);
+            // And no wider than the page: in a narrow window the squares get smaller, so that the
+            // newest weeks (at the right) are never cut off.
+            let by_width = (width - grid::LEFT) / grid::WEEKS as f32 - grid::GAP;
+            let cell = ((rect.h - 470.0) / 7.0 - grid::GAP).clamp(grid::CELL, 22.0).min(by_width).max(6.0);
             let squares = canvas(grid::Grid { pal, cell, days: per_day, weekday, month: m, day: d, focus, hover: |h| match h {
                 Ok((i, r)) => Msg::Hover(Some((hover::Target::Day(i), r))),
                 Err(i) => Msg::Unhover(hover::Target::Day(i)),
@@ -5918,20 +5928,18 @@ impl Stage {
             let swatch = |c: [u8; 3], a: f32| container(Space::new(11.0, 11.0)).style(move |_| container::Style { background: Some(Background::Color(rgb(c, a))), border: Border { radius: 2.0.into(), ..Border::default() }, ..container::Style::default() });
             let legend = row![words("less"), swatch(pal.ink1, 0.45), swatch(pal.ink2, 0.55), swatch(pal.ink2, 1.0), swatch(pal.ink3, 0.85), swatch(pal.sel, 1.0), words("more")].spacing(4).align_y(Alignment::Center);
             let grid_side = column![label("TOKENS · DAY BY DAY"), squares, row![Space::with_width(grid::LEFT), legend]].spacing(8);
-            let fact = |name: &'static str, value: String| row![text(name).font(MONO).size(11.5).color(rgb(pal.muted, 1.0)).width(120), text(dash(value)).font(MONO).size(WORD).color(rgb(pal.text, 1.0))].spacing(8);
-            let explain = column![
-                label("WHAT IT IS"),
-                text("One square for each day of the last half year, a column per week. The brighter a square, the more tokens the rack wrote that day. Hover over a square to see that day.").font(SANS).size(SMALL).color(rgb(pal.muted, 1.0)),
-                Space::with_height(4),
-                fact("in all", format!("{} tokens", count(total))),
-                fact("busiest day", busiest_day.map(|d| format!("{d} · {}", count(busiest))).unwrap_or_else(|| "–".into())),
-                fact("days with tokens", format!("{}", k.days.len())),
+            // Under the squares, as tiles: they fit any width.
+            let days_with = k.days.iter().filter(|d| d.written > 0.0).count();
+            let sums = row![
+                tile("in all", count(total), "tokens written".into()),
+                tile("busiest day", if busiest > 0.0 { count(busiest) } else { "–".into() }, busiest_day.map(|d| d.to_string()).unwrap_or_default()),
+                tile("days with tokens", format!("{days_with}"), "the last 400 days".into()),
+                Space::with_width(Length::Fill),
             ]
-            .spacing(5)
-            .width(Length::Fill);
-            body = body.push(Space::with_height(4)).push(row![grid_side, Space::with_width(30), explain].align_y(Alignment::Start));
+            .spacing(10);
+            body = body.push(Space::with_height(4)).push(grid_side).push(sums);
         }
-        // The keeper, on one line: what it does, its switch, its buttons.
+        // The keeper: what it does, its switch, its buttons.
         let mut keeper = column![label("THE KEEPER")].spacing(6);
         if !k.looking || !k.lines.is_empty() {
             let free = k.doing.is_none();
@@ -5940,9 +5948,9 @@ impl Stage {
                 // The model that would come back, by its name only (the whole command is long).
                 let model = k.wanted.split_whitespace().skip_while(|w| *w != "up").nth(1).map(bar::title);
                 let back = if !k.comeback { "A model does not come back by itself after a power cut.".to_string() } else { model.map_or("The next model you start comes back after a power cut.".to_string(), |m| format!("After a power cut {m} comes back.")) };
+                // The switch on its line, the buttons under it: nothing is squeezed in a narrow window.
+                keeper = keeper.push(switch("Bring the model back after a power cut", k.comeback, pal, free.then_some(Msg::Keeper(if k.comeback { "comeback off" } else { "comeback on" }))));
                 keeper = keeper.push(row![
-                    switch("Bring the model back after a power cut", k.comeback, pal, free.then_some(Msg::Keeper(if k.comeback { "comeback off" } else { "comeback on" }))),
-                    Space::with_width(Length::Fill),
                     look::sure("Remove the keeper", armed("remove"), pal, free.then_some(Msg::Keeper("remove"))),
                     again(k.looking || self.just_asked("keeper"), self.field.time(), pal, free.then_some(Msg::Keeper("look"))),
                 ].spacing(10).align_y(Alignment::Center));
