@@ -214,19 +214,18 @@ Panel {
     readonly property string key: "dev:" + String(device.name || "")
     readonly property bool away: device.state === "away"
     readonly property bool armedHere: root.armed.indexOf(String(device.address || "") + ":") === 0
-    readonly property bool showActions: (root.hovered === key || armedHere) && !away && String(device.address || "") !== ""
+    // The pointer anywhere on the row, its buttons included: a HoverHandler stays hovered over
+    // the children too, so the buttons do not hide (and flicker) as the pointer reaches them.
+    readonly property bool showActions: (rowHover.hovered || armedHere) && !away && String(device.address || "") !== ""
 
     width: parent ? parent.width : 0
     implicitHeight: Math.max(labels.implicitHeight, Style.space(22)) + Style.spacing.rowPaddingX
-    hasCursor: root.hovered === key
+    hasCursor: rowHover.hovered
     foreground: root.foreground
 
+    HoverHandler { id: rowHover; cursorShape: Qt.PointingHandCursor }
     MouseArea {
       anchors.fill: parent
-      hoverEnabled: true
-      cursorShape: Qt.PointingHandCursor
-      onEntered: root.hovered = row.key
-      onExited: if (root.hovered === row.key) root.hovered = ""
       onClicked: root.openDevice(row.device.address)
     }
 
@@ -236,9 +235,11 @@ Panel {
       anchors.left: parent.left
       anchors.leftMargin: Style.space(10)
       anchors.verticalCenter: parent.verticalCenter
-      color: row.away ? root.urgent : (row.device.state === "serving" || row.device.state === "loading" || row.device.state === "here" ? root.foreground : "transparent")
-      opacity: row.device.state === "serving" || row.away ? 1.0 : 0.55
-      border.width: row.device.state === "" ? 1 : 0
+      // Filled: there (bright while it serves or loads); red: away; a ring: not known yet.
+      readonly property bool unknown: row.device.state === "" && row.device.kind !== "spark"
+      color: row.away ? root.urgent : (unknown ? "transparent" : root.foreground)
+      opacity: row.device.state === "serving" || row.device.state === "loading" || row.away ? 1.0 : 0.55
+      border.width: unknown ? 1 : 0
       border.color: root.dim
     }
 
@@ -296,7 +297,6 @@ Panel {
         tooltipText: "Terminal"
         foreground: root.foreground
         fontFamily: root.fontFamily
-        onHovered: function(on) { if (on) root.hovered = row.key }
         onClicked: root.shell(row.device.address)
       }
       PanelActionButton {
@@ -305,7 +305,6 @@ Panel {
         tooltipText: root.armed === row.device.address + ":restart" ? "Click again to restart" : "Restart"
         foreground: root.armed === row.device.address + ":restart" ? root.urgent : root.foreground
         fontFamily: root.fontFamily
-        onHovered: function(on) { if (on) root.hovered = row.key }
         onClicked: root.power(row.device.address, "restart")
       }
       PanelActionButton {
@@ -314,7 +313,6 @@ Panel {
         tooltipText: root.armed === row.device.address + ":off" ? "Click again to power off" : "Power off"
         foreground: root.armed === row.device.address + ":off" ? root.urgent : root.foreground
         fontFamily: root.fontFamily
-        onHovered: function(on) { if (on) root.hovered = row.key }
         onClicked: root.power(row.device.address, "off")
       }
     }
