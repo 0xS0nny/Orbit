@@ -6009,7 +6009,7 @@ impl Stage {
                             if busy("pair") { look::working("Pairing", self.field.time(), pal) } else { act("Pair", true, 1.0, pal, (free && !self.meter_code.trim().is_empty()).then_some(Msg::Meter("pair"))) },
                         ].spacing(8).align_y(Alignment::Center),
                         row![Space::with_width(138), small(doing_here.clone().filter(|_| busy("pair")).unwrap_or_default())],
-                        row![Space::with_width(138), small(format!("In the app the plug is set up in (Apple Home, Google Home, Alexa, SmartThings …), let one more app or controller pair with it, and paste the code it shows. Needs Node.js on {head}."))],
+                        row![Space::with_width(138), small(format!("In the plug's app on your phone, choose to pair it with one more app, and paste the code it shows here. Needs Node.js on {head}."))],
                         row![
                             way("Shelly, Tasmota"),
                             text_input("address", &self.meter_address).on_input(Msg::MeterAddress).on_submit(Msg::Meter("connect")).font(MONO).size(WORD).padding([6, 10]).width(170).style(field),
