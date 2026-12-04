@@ -5813,7 +5813,7 @@ impl Stage {
                 row![
                     tile("written", count(day.written), "tokens".into()),
                     tile("read", count(day.read), "tokens".into()),
-                    tile("model ready", format!("{:.1} h", day.ready as f32 / 60.0), "of 24".into()),
+                    tile("model ready", format!("{:.1} h", day.ready / 60.0), "of 24".into()),
                     tile("cards", format!("{:.2} kWh", day.kwh), "not the wall".into()),
                 ]
                 .spacing(10),
