@@ -174,143 +174,6 @@ Panel {
     }
   }
 
-  // The meter at the wall, when there is one (else null).
-  readonly property var meter: status.power !== undefined && status.power !== null ? status.power : null
-
-  // Every device: the Sparks first, then the rest of the rack.
-  readonly property var devices: {
-    var out = []
-    var sparks = (status.sparks || []).slice(0, 16)
-    for (var i = 0; i < sparks.length; i++) {
-      var sp = sparks[i]
-      var parts = String(sp.fact || "").split("  ·  ").join(" · ").split(" · ")
-      var state = String(sp.state || "")
-      out.push({ name: sp.name, address: String(sp.address || ""), kind: "spark", state: state,
-        line: state === "" ? "idle" : state,
-        info: parts.length >= 3 ? parts[1] + " · " + parts[2] : "", memory: parts.length >= 1 && parts[0] !== "" ? parts[0] : "",
-        can_power: sp.can_power === true })
-    }
-    var others = (status.others || []).slice(0, 8)
-    for (var j = 0; j < others.length; j++) {
-      var o = others[j]
-      out.push({ name: o.name, address: String(o.address || ""), kind: String(o.kind || ""), state: String(o.state || ""),
-        line: o.state === "away" ? "away" : String(o.kind || ""), info: "", memory: "", can_power: o.can_power === true })
-    }
-    return out
-  }
-
-  // A device as a tile: its picture (its light on while it is there), its name, what it does;
-  // its buttons show at the top while the pointer is on the tile.
-  component DeviceTile: CursorSurface {
-    id: tile
-    property var device: ({})
-    readonly property bool away: device.state === "away"
-    readonly property bool armedHere: root.armed.indexOf(String(device.address || "") + ":") === 0
-    readonly property bool showActions: (tileHover.hovered || armedHere) && !away && String(device.address || "") !== ""
-
-    implicitHeight: tileColumn.implicitHeight + Style.space(14)
-    hasCursor: tileHover.hovered
-    foreground: root.foreground
-
-    HoverHandler { id: tileHover; cursorShape: Qt.PointingHandCursor }
-    TapHandler { onTapped: root.openDevice(tile.device.address) }
-
-    Column {
-      id: tileColumn
-      anchors.left: parent.left
-      anchors.right: parent.right
-      anchors.top: parent.top
-      anchors.margins: Style.space(7)
-      spacing: Style.space(1)
-
-      Item {
-        width: parent.width
-        height: Style.space(38)
-        DeviceIcon {
-          anchors.centerIn: parent
-          width: Style.space(62)
-          height: Style.space(36)
-          kind: tile.device.kind === "spark" || tile.device.kind === "storage" || tile.device.kind === "switch" || tile.device.kind === "computer" ? tile.device.kind : "thing"
-          color: root.foreground
-          urgent: root.urgent
-          lit: tile.device.state === "serving" || tile.device.state === "loading" || tile.device.state === "here" || (tile.device.kind === "spark" && tile.device.state === "")
-          away: tile.away
-          opacity: tile.showActions ? 0.25 : (tile.away ? 0.45 : 1.0)
-        }
-        Row {
-          anchors.centerIn: parent
-          visible: tile.showActions
-          spacing: Style.space(1)
-          PanelActionButton {
-            iconText: "󰆍"
-            tooltipText: "Terminal"
-            foreground: root.foreground
-            fontFamily: root.fontFamily
-            onClicked: root.shell(tile.device.address)
-          }
-          PanelActionButton {
-            visible: tile.device.can_power === true
-            iconText: "󰜉"
-            tooltipText: root.armed === tile.device.address + ":restart" ? "Click again to restart" : "Restart"
-            foreground: root.armed === tile.device.address + ":restart" ? root.urgent : root.foreground
-            fontFamily: root.fontFamily
-            onClicked: root.power(tile.device.address, "restart")
-          }
-          PanelActionButton {
-            visible: tile.device.can_power === true
-            iconText: "󰐥"
-            tooltipText: root.armed === tile.device.address + ":off" ? "Click again to power off" : "Power off"
-            foreground: root.armed === tile.device.address + ":off" ? root.urgent : root.foreground
-            fontFamily: root.fontFamily
-            onClicked: root.power(tile.device.address, "off")
-          }
-        }
-      }
-      Text {
-        textFormat: Text.PlainText
-        width: parent.width
-        horizontalAlignment: Text.AlignHCenter
-        text: root.clip(tile.device.name, 22)
-        color: tile.away ? root.dim : root.foreground
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
-        elide: Text.ElideRight
-      }
-      Text {
-        textFormat: Text.PlainText
-        width: parent.width
-        horizontalAlignment: Text.AlignHCenter
-        text: tile.device.line
-        color: tile.away ? root.urgent : (tile.device.state === "serving" ? root.foreground : root.dim)
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
-        elide: Text.ElideRight
-      }
-      Text {
-        textFormat: Text.PlainText
-        width: parent.width
-        visible: text !== ""
-        horizontalAlignment: Text.AlignHCenter
-        text: tile.device.info
-        color: root.dim
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
-        elide: Text.ElideRight
-      }
-      Text {
-        textFormat: Text.PlainText
-        width: parent.width
-        visible: text !== ""
-        horizontalAlignment: Text.AlignHCenter
-        text: tile.device.memory
-        color: root.dim
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
-        elide: Text.ElideRight
-      }
-    }
-  }
-
   // One device or model: a symbol, a name over a quieter line, and its switches.
   component Entry: CursorSurface {
     id: entry
@@ -527,126 +390,69 @@ Panel {
             }
           }
 
-          // The rack's power. With a meter at the wall it has its own section: the watts now,
-          // the voltage, today and 30 days with what they cost.
-          PanelSeparator { foreground: root.foreground; visible: root.meter !== null || Number(root.status.memory_total) > 0 }
+          PanelSeparator { foreground: root.foreground; visible: (root.status.sparks || []).length > 0 }
 
           Column {
-            visible: root.meter !== null
+            visible: (root.status.sparks || []).length > 0
             width: parent.width
             spacing: Style.space(6)
 
             PanelSectionHeader {
-              text: "POWER AT THE WALL"
+              text: "SPARKS · " + (root.status.sparks || []).length
               foreground: root.foreground
               fontFamily: root.fontFamily
             }
-            CursorSurface {
-              id: powerCard
-              width: parent.width
-              implicitHeight: powerColumn.implicitHeight + Style.spacing.rowPaddingX * 2
-              hasCursor: powerHover.hovered
-              foreground: root.foreground
-              HoverHandler { id: powerHover; cursorShape: Qt.PointingHandCursor }
-              TapHandler { onTapped: root.show("history") }
-
-              Column {
-                id: powerColumn
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.margins: Style.space(10)
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.space(8)
-
-                Row {
-                  spacing: Style.space(10)
-                  Text {
-                    textFormat: Text.PlainText
-                    text: root.meter && root.meter.watts !== null ? Math.round(Number(root.meter.watts)) + " W" : "–"
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.display
-                    font.weight: Font.DemiBold
-                  }
-                  Column {
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Style.space(1)
-                    Text {
-                      textFormat: Text.PlainText
-                      text: root.meter && root.meter.watts !== null ? "the whole rack now" : "the meter does not answer"
-                      color: root.foreground
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.bodySmall
-                    }
-                    Text {
-                      textFormat: Text.PlainText
-                      text: [root.meter && root.meter.volts ? Number(root.meter.volts).toFixed(0) + " V" : "", root.clip(root.meter ? root.meter.source : "", 34)].filter(function(x) { return x !== "" }).join("  ·  ")
-                      color: root.dim
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
-                    }
-                  }
-                }
-
-                Row {
-                  width: parent.width
-                  Repeater {
-                    model: root.meter ? [
-                      ["TODAY", root.meter.today_kwh !== null ? Number(root.meter.today_kwh).toFixed(2) + " kWh" : "–", String(root.meter.today_cost || "")],
-                      ["30 DAYS", root.meter.month_kwh !== null ? Number(root.meter.month_kwh).toFixed(1) + " kWh" : "–", String(root.meter.month_cost || "")],
-                      ["GRAPHICS CARDS", Math.round(Number(root.meter.cards) || 0) + " W", root.meter.watts > 0 && Number(root.meter.cards) > 0 ? Math.round(100 * Number(root.meter.cards) / Number(root.meter.watts)) + " % of it" : ""]
-                    ] : []
-                    Column {
-                      required property var modelData
-                      width: powerColumn.width / 3
-                      spacing: Style.space(1)
-                      Text { textFormat: Text.PlainText; text: modelData[0]; color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
-                      Text { textFormat: Text.PlainText; text: modelData[1]; color: root.foreground; font.family: root.fontFamily; font.pixelSize: Style.font.body }
-                      Text { textFormat: Text.PlainText; text: modelData[2]; visible: text !== ""; color: root.dim; font.family: root.fontFamily; font.pixelSize: Style.font.caption }
-                    }
-                  }
-                }
+            Repeater {
+              model: (root.status.sparks || []).slice(0, 16)
+              Entry {
+                required property var modelData
+                key: "dev:" + modelData.name
+                glyph: "󰍛"
+                name: modelData.name
+                detail: [String(modelData.state || ""), String(modelData.fact || "")].filter(function(x) { return x !== "" }).join(" · ")
+                faded: modelData.state === "away"
+                device: String(modelData.address || "")
+                canShell: device !== "" && modelData.state !== "away"
+                canPower: modelData.can_power === true && modelData.state !== "away"
+                onActivated: root.openDevice(device)
               }
             }
           }
 
-          // Without a meter: the graphics cards' watts and the memory, on one line.
-          Entry {
-            visible: root.meter === null && Number(root.status.memory_total) > 0
-            key: "power"
-            glyph: "󱐋"
-            name: Math.round(Number(root.status.watts) || 0) + " W on the graphics cards"
-            detail: Math.round(Number(root.status.memory_used) || 0) + " of " + Math.round(Number(root.status.memory_total) || 0) + " GB memory in use"
-            onActivated: root.show("history")
-          }
+          PanelSeparator { foreground: root.foreground; visible: (root.status.others || []).length > 0 }
 
-          PanelSeparator { foreground: root.foreground; visible: root.devices.length > 0 }
-
-          // Every device as a tile, side by side: its picture, its name, what it is doing.
           Column {
-            visible: root.devices.length > 0
+            visible: (root.status.others || []).length > 0
             width: parent.width
             spacing: Style.space(6)
 
             PanelSectionHeader {
-              text: "DEVICES · " + root.devices.length
+              text: "RACK"
               foreground: root.foreground
               fontFamily: root.fontFamily
             }
-            Grid {
-              id: tiles
-              width: parent.width
-              columns: 3
-              rowSpacing: Style.space(4)
-              columnSpacing: Style.space(4)
-              Repeater {
-                model: root.devices
-                DeviceTile {
-                  required property var modelData
-                  width: (tiles.width - 2 * tiles.columnSpacing) / 3
-                  device: modelData
-                }
+            Repeater {
+              model: (root.status.others || []).slice(0, 8)
+              Entry {
+                required property var modelData
+                key: "dev:" + modelData.name
+                glyph: modelData.kind === "storage" ? "󰋊" : (modelData.kind === "switch" ? "󰈀" : "󰒋")
+                name: modelData.name
+                detail: [String(modelData.kind || ""), modelData.state === "away" ? "away" : ""].filter(function(x) { return x !== "" }).join(" · ")
+                faded: modelData.state === "away"
+                device: String(modelData.address || "")
+                canShell: device !== "" && modelData.state !== "away"
+                canPower: modelData.can_power === true && modelData.state !== "away"
+                onActivated: root.openDevice(device)
               }
+            }
+            Entry {
+              visible: Number(root.status.memory_total) > 0
+              key: "power"
+              glyph: "󱐋"
+              name: Math.round(Number(root.status.watts) || 0) + " W on the graphics cards"
+              detail: Math.round(Number(root.status.memory_used) || 0) + " of " + Math.round(Number(root.status.memory_total) || 0) + " GB memory in use"
+              onActivated: root.show("history")
             }
           }
         }

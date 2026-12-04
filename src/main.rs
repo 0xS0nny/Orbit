@@ -564,7 +564,6 @@ struct Stage {
     meter_code: String,
     meter_address: String,
     meter_at: Instant,
-    days_at: Instant,
     meter_job: Option<&'static str>,
     /// `--history` was followed (once).
     history_asked: bool,
@@ -780,7 +779,6 @@ impl Stage {
             meter_code: String::new(),
             meter_address: String::new(),
             meter_at: Instant::now(),
-            days_at: Instant::now().checked_sub(Duration::from_secs(540)).unwrap_or_else(Instant::now),
             meter_job: None,
             history_asked: false,
             care_log: false,
@@ -1691,7 +1689,9 @@ impl Stage {
         self.note = None;
         if let Some(e) = self.rack.as_ref().map(|r| r.energy.clone()) {
             let plain = |n: f32| if n > 0.0 { format!("{n}") } else { String::new() };
-            self.energy_typed = (plain(e.price), plain(e.other_watts), if e.currency == "USD" { "USD".into() } else { "EUR".into() });
+            // The price is typed in cents (as electricity is priced: 31 ct, 16.5 ¢), kept in euros or dollars.
+            let cents = |n: f32| if n > 0.0 { format!("{:.2}", n * 100.0).trim_end_matches('0').trim_end_matches('.').to_string() } else { String::new() };
+            self.energy_typed = (cents(e.price), plain(e.other_watts), if e.currency == "USD" { "USD".into() } else { "EUR".into() });
         }
         if let Some(head) = self.head().filter(|_| self.keep.is_none() || self.kept.doing.is_none()) {
             self.keep = Some(keep::look(&head));
@@ -2838,23 +2838,10 @@ impl Stage {
                     }
                 }
                 // The wall's watts, asked again every ten seconds while History is open.
-                // (Also for the bar, on any page: every 10 s with a meter, every minute while none is known.)
-                let every = match &self.kept.meter {
-                    Some(m) if m.watts.is_none() && self.scene == Scene::History => 2,
-                    Some(_) => 10,
-                    None => 60,
-                };
-                // The days themselves (today, 30 days for the bar), read again every ten minutes.
-                if self.kept.meter.is_some() && self.scene != Scene::History && self.kept.doing.is_none() && !self.kept.looking && self.days_at.elapsed() > Duration::from_secs(600) {
-                    if let Some(head) = self.head().filter(|h| !self.not_answering(h)) {
-                        self.keep = Some(keep::look(&head));
-                    }
-                    self.days_at = Instant::now();
-                }
-                if self.kept.doing.is_none() && !self.kept.looking && self.meter_at.elapsed() > Duration::from_secs(every) {
-                    if let Some(head) = self.head().filter(|h| !self.not_answering(h)) {
-                        let keep = self.keep.get_or_insert_with(Default::default).clone();
-                        meter::now(&keep, &head);
+                let every = if self.kept.meter.as_ref().is_some_and(|m| m.watts.is_none()) { 2 } else { 10 };
+                if self.scene == Scene::History && self.kept.meter.is_some() && self.kept.doing.is_none() && self.meter_at.elapsed() > Duration::from_secs(every) {
+                    if let (Some(keep), Some(head)) = (&self.keep, self.head()) {
+                        meter::now(keep, &head);
                     }
                     self.meter_at = Instant::now();
                 }
@@ -3551,11 +3538,12 @@ impl Stage {
                 let number = |t: &str| t.trim().replace(',', ".").parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 0.0);
                 if let Some(rack) = &mut self.rack {
                     match (number(&self.energy_typed.0), number(if self.energy_typed.1.trim().is_empty() { "0" } else { &self.energy_typed.1 })) {
-                        (Some(price), Some(other)) if price <= 100.0 && other <= 100_000.0 => {
-                            rack.energy = rack::Energy { price, currency: self.energy_typed.2.clone(), other_watts: other };
+                        // Cents per kWh; up to 1000 (ten euros or dollars a kWh).
+                        (Some(cents), Some(other)) if cents <= 1000.0 && other <= 100_000.0 => {
+                            rack.energy = rack::Energy { price: cents / 100.0, currency: self.energy_typed.2.clone(), other_watts: other };
                             self.note = rack::save(rack).err();
                         }
-                        _ => self.note = Some("The price and the watts have to be plain numbers, like 0.31 and 80.".into()),
+                        _ => self.note = Some("The price is in cents per kWh and the watts are watts: plain numbers, like 31 and 80.".into()),
                     }
                 }
             }
@@ -5036,28 +5024,12 @@ impl Stage {
 
     /// The line of words; the one whose content the frame shows is lit.
     /// What the bar and the Agents panel are told.
-    /// The meter for the bar: today and 30 days as History counts them once it has read the
-    /// days (the meter's own count of today before that).
-    fn bar_power(&self) -> Option<bar::Power> {
-        let m = self.kept.meter.as_ref()?;
-        let energy = self.rack.as_ref().map(|r| r.energy.clone()).unwrap_or_default();
-        let (today, month) = if self.kept.days.is_empty() {
-            (m.today, None)
-        } else {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-            let day = (now + self.kept.zone).div_euclid(86_400);
-            let since = |n: i64| self.kept.days.iter().filter(|d| d.day > day - n).copied().collect::<Vec<_>>();
-            (Some(keep::kwh(&since(1), energy.other_watts)), Some(keep::kwh(&since(30), energy.other_watts)))
-        };
-        Some(bar::Power { source: m.source.clone(), volts: m.volts, today, month, price: energy.price, sign: energy.sign() })
-    }
-
     fn facts(&self) -> bar::Facts {
         let Some(rack) = &self.rack else { return bar::Facts::default() };
         let status = self.ran.status.clone();
         let on = status.as_ref().is_some_and(|s| !s.model.is_empty() && s.phase != "stopped");
         let named = |d: &rack::Device| if d.name.is_empty() { d.address.clone() } else { d.name.clone() };
-        let mut f = bar::Facts { locked: self.locked_door.as_ref().and_then(|_| self.head()).map(|h| if h.name.is_empty() { h.address } else { h.name }), away: self.head().filter(|h| self.not_answering(h)).map(|h| if h.name.is_empty() { h.address } else { h.name }), known: status.is_some(), writing: if self.talked.busy { self.talked.per_second } else { 0.0 }, answering: status.as_ref().map_or(0, |s| s.active), wall: self.kept.meter.as_ref().and_then(|m| m.watts), power: self.bar_power(), ..bar::Facts::default() };
+        let mut f = bar::Facts { locked: self.locked_door.as_ref().and_then(|_| self.head()).map(|h| if h.name.is_empty() { h.address } else { h.name }), away: self.head().filter(|h| self.not_answering(h)).map(|h| if h.name.is_empty() { h.address } else { h.name }), known: status.is_some(), writing: if self.talked.busy { self.talked.per_second } else { 0.0 }, answering: status.as_ref().map_or(0, |s| s.active), ..bar::Facts::default() };
         if let Some(s) = status {
             (f.model, f.ready, f.phase) = (s.model, s.ready, s.phase);
             // The app's own stop, before Vade says so itself.
@@ -5992,7 +5964,8 @@ impl Stage {
             let save = act("Save", true, 1.0, pal, Some(Msg::EnergySave));
             let price_row = row![
                 words("one kWh costs"),
-                text_input("0.31", price).on_input(Msg::Price).on_submit(Msg::EnergySave).font(MONO).size(WORD).padding([6, 10]).width(80).style(field),
+                text_input("31", price).on_input(Msg::Price).on_submit(Msg::EnergySave).font(MONO).size(WORD).padding([6, 10]).width(80).style(field),
+                words(if currency == "USD" { "¢" } else { "ct" }),
                 coin("€", "EUR"),
                 coin("$", "USD"),
             ]
