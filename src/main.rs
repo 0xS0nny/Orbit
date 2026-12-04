@@ -1920,13 +1920,13 @@ impl Stage {
 
     /// Devices whose Vade is older than the newest build: the Sparks, and a head that is not one.
     fn vade_behind(&self) -> Vec<String> {
-        let mut all: Vec<String> = self.vade.nodes.iter().filter(|n| n.state == engine::State::Old).map(|n| n.device.address.clone()).collect();
-        if let (Some(engine::State::Old), Some(h)) = (&self.vade.head_state, &self.vade.head) {
-            if !all.contains(&h.address) {
-                all.push(h.address.clone());
-            }
-        }
-        all
+        self.vade.behind().into_iter().map(|(a, _)| a).collect()
+    }
+
+    /// The words on an update that waits while a model runs on that Spark.
+    fn in_use_words(&self, then: &str) -> String {
+        let model = self.ran.status.as_ref().map(|s| bar::title(&s.model)).filter(|m| !m.is_empty()).unwrap_or_else(|| "A model".to_string());
+        format!("{model} is running on it right now.\nStop the model on Models, then {then}.")
     }
 
     /// Vade's own installer on each device that is behind (second click), all at once. A Spark
@@ -1940,7 +1940,9 @@ impl Stage {
         self.armed = None;
         let Some(shared) = self.engine.clone() else { return };
         let head = self.vade.head.as_ref().filter(|h| h.kind != "spark").map(|h| h.address.clone());
-        let targets: Vec<String> = self.vade_behind().into_iter().filter(|a| ip.is_empty() || *a == ip).collect();
+        // A Spark a running model uses is left out: Vade's installer needs its graphics card idle.
+        let serving = self.serving_sparks();
+        let (busy, targets): (Vec<String>, Vec<String>) = self.vade_behind().into_iter().filter(|a| ip.is_empty() || *a == ip).partition(|a| serving.contains(a));
         for a in &targets {
             if Some(a) == head.as_ref() {
                 engine::install_head(&shared);
@@ -1948,7 +1950,13 @@ impl Stage {
                 engine::install(&shared, a);
             }
         }
-        self.passing((!targets.is_empty()).then(|| format!("Updating Vade on {} device{}.", targets.len(), if targets.len() == 1 { "" } else { "s" })));
+        let s = |n: usize| if n == 1 { "" } else { "s" };
+        self.passing(match (targets.len(), busy.len()) {
+            (0, 0) => None,
+            (n, 0) => Some(format!("Updating Vade on {n} device{}.", s(n))),
+            (0, _) => Some("A model runs on these Sparks: stop it first, then update Vade there.".into()),
+            (n, m) => Some(format!("Updating Vade on {n} device{}; stop the model first to update the other {m}.", s(n))),
+        });
     }
 
     /// Sparks that need a restart after their updates and can be restarted from here: their helper
@@ -3951,20 +3959,23 @@ impl Stage {
         // Everything that can be installed from here, at once.
         // And every Spark that needs a restart after its updates, at once.
         let restartable = self.restartable();
-        let update_all = installable.len() > 1 || (!installable.is_empty() && self.app_update.is_some());
+        // "All" are the Sparks free to update now; those a model uses wait (their own button says why).
+        let free = installable.iter().filter(|a| !serving.contains(a)).count();
+        let update_all = free > 1 || (free > 0 && self.app_update.is_some());
         let vade_behind = self.vade_behind();
-        if update_all || restartable.len() > 1 || vade_behind.len() > 1 {
+        let vade_free = vade_behind.iter().filter(|a| !serving.contains(a)).count();
+        if update_all || restartable.len() > 1 || vade_free > 1 {
             let all = self.armed.as_deref() == Some("update ");
             let restart_all = self.armed.as_deref() == Some("restart ");
             let mut head = row![label("UPDATES AVAILABLE"), Space::with_width(Length::Fill)].spacing(10).align_y(Alignment::Center);
             if restartable.len() > 1 {
                 head = head.push(look::sure(&format!("↻  Restart all · {} Sparks", restartable.len()), restart_all, pal, Some(Msg::RestartSparks(String::new()))));
             }
-            if vade_behind.len() > 1 {
-                head = head.push(look::sure(&format!("↑  Vade on all · {}", vade_behind.len()), self.armed.as_deref() == Some("vade "), pal, Some(Msg::UpdateVade(String::new()))));
+            if vade_free > 1 {
+                head = head.push(look::sure(&format!("↑  Vade on all · {vade_free}"), self.armed.as_deref() == Some("vade "), pal, Some(Msg::UpdateVade(String::new()))));
             }
             if update_all {
-                let words = format!("↑  Update all · {} device{}", installable.len(), if installable.len() == 1 { "" } else { "s" });
+                let words = format!("↑  Update all · {free} device{}", if free == 1 { "" } else { "s" });
                 head = head.push(look::sure(&words, all, pal, Some(Msg::UpdateDevice(String::new()))));
             }
             rows = rows.push(head.width(width));
@@ -4113,6 +4124,10 @@ impl Stage {
                 look::sure("↑  Update", self.armed.as_deref() == Some(key.as_str()), pal, Some(Msg::UpdateDevice(p.device.address.clone())))
             } else if restartable.contains(&p.device.address) {
                 look::sure("↻  Restart", self.armed.as_deref() == Some(format!("restart {}", p.device.address).as_str()), pal, Some(Msg::RestartSparks(p.device.address.clone())))
+            } else if serving.contains(&p.device.address) && waits.iter().any(|w| w == "needs a restart") {
+                look::tip(act("↻  Restart", false, 1.0, pal, None::<Msg>), self.in_use_words("restart it"), pal)
+            } else if serving.contains(&p.device.address) && waits.iter().any(|w| w.starts_with("Vade ")) {
+                look::tip(act("↑  Vade", false, 1.0, pal, None::<Msg>), self.in_use_words("update Vade"), pal)
             } else if waits.iter().any(|w| w.starts_with("Vade ")) {
                 look::sure("↑  Vade", self.armed.as_deref() == Some(format!("vade {}", p.device.address).as_str()), pal, Some(Msg::UpdateVade(p.device.address.clone())))
             } else if waits.iter().any(|w| w.contains("system update")) && p.device.kind == "spark" {
@@ -4720,11 +4735,8 @@ impl Stage {
         }
         if let Some(l) = &self.vade.latest {
             let word = format!("Vade {} is out", l.version);
-            for n in self.vade.nodes.iter().filter(|n| n.state == engine::State::Old) {
-                all.entry(n.device.address.clone()).or_default().insert(0, word.clone());
-            }
-            if let (Some(engine::State::Old), Some(h)) = (&self.vade.head_state, &self.vade.head) {
-                all.entry(h.address.clone()).or_default().insert(0, word.clone());
+            for (ip, _) in self.vade.behind() {
+                all.entry(ip).or_default().insert(0, word.clone());
             }
         }
         all
@@ -4740,10 +4752,7 @@ impl Stage {
             }
         }
         if let Some(l) = &self.vade.latest {
-            let have = self.vade.nodes.iter().find(|n| n.device.address == ip && n.state == engine::State::Old).map(|n| n.vade.clone()).or_else(|| match (&self.vade.head_state, &self.vade.head) {
-                (Some(engine::State::Old), Some(h)) if h.address == ip => Some(self.vade.head_vade.clone()),
-                _ => None,
-            });
+            let have = self.vade.behind().into_iter().find(|(a, _)| a == ip).map(|(_, v)| v);
             if let Some(have) = have {
                 lines.push(format!("Vade {} → {} ({})", have.trim_start_matches("vade ").trim(), l.version, l.short));
             }
@@ -6434,7 +6443,8 @@ impl Stage {
         // A head that is not a Spark stands first: Vade's commands run there.
         if let (Some(h), Some(state)) = (head, &v.head_state) {
             let under = if v.head_system.is_empty() { "runs the rack".to_string() } else { format!("runs the rack · {}", v.head_system) };
-            let act_here = action(state, v.head_takes_build(), "install head".into(), Msg::InstallHead);
+            let offered = if v.is_behind(state, &v.head_vade) { Vade::Old } else { state.clone() };
+            let act_here = action(&offered, v.head_takes_build(), "install head".into(), Msg::InstallHead);
             rows = rows.push(line(Shape::of(Kind::Computer, &h.name, h.this, &h.drawing), head_name.clone(), h.address.clone(), say(state, &v.head_vade), under, act_here, *state == Vade::Current));
         }
         for n in &v.nodes {
@@ -6449,7 +6459,8 @@ impl Stage {
             };
             let under = if n.busy > 0 { format!("{reach} · graphics card in use") } else { reach };
             let on = n.state == Vade::Current && (is_head || matches!(n.access, Access::Yes(_)));
-            let act_here = action(&n.state, n.busy == 0, format!("install {}", n.device.address), Msg::Install(n.device.address.clone()));
+            let offered = if v.is_behind(&n.state, &n.vade) { Vade::Old } else { n.state.clone() };
+            let act_here = action(&offered, n.busy == 0, format!("install {}", n.device.address), Msg::Install(n.device.address.clone()));
             rows = rows.push(line(Shape::Spark, n.device.name.clone(), n.device.address.clone(), say(&n.state, &n.vade), under, act_here, on));
         }
         let unreached = v.nodes.iter().filter(|n| matches!(n.access, Access::No(_))).count();
@@ -6760,29 +6771,43 @@ impl Stage {
             if let Some(o) = orbit_ {
                 buttons = buttons.push(o);
             }
+            // While a model runs on a Spark, what waits there stays, its button off; the pointer on it says why.
+            let in_use = serving.contains(&ip);
+            let held = |label: &'static str, then: &str| look::tip(act(label, false, 1.0, pal, None::<Msg>), self.in_use_words(then), pal);
             if vade_behind.contains(&ip) {
-                buttons = buttons.push(if self.busy_word_at(&ip).is_some_and(|w| w.contains("Vade")) { act("Updating Vade…", false, 1.0, pal, None) } else { look::sure("Update Vade", self.armed.as_deref() == Some(format!("vade {ip}").as_str()), pal, Some(Msg::UpdateVade(ip.clone()))) });
+                buttons = buttons.push(if self.busy_word_at(&ip).is_some_and(|w| w.contains("Vade")) {
+                    act("Updating Vade…", false, 1.0, pal, None)
+                } else if in_use {
+                    held("Update Vade", "update Vade")
+                } else {
+                    look::sure("Update Vade", self.armed.as_deref() == Some(format!("vade {ip}").as_str()), pal, Some(Msg::UpdateVade(ip.clone())))
+                });
             }
-            if installable.contains(&ip) && serving.contains(&ip) {
-                buttons = buttons.push(act("In use", false, 1.0, pal, None));
+            let needs_restart = self.waits.get(&ip).is_some_and(|w| w.iter().any(|x| x == "needs a restart"));
+            if installable.contains(&ip) && in_use {
+                buttons = buttons.push(held("Install", "install its updates"));
             } else if installable.contains(&ip) {
                 buttons = buttons.push(look::sure("Install", self.armed.as_deref() == Some(key.as_str()), pal, Some(Msg::UpdateDevice(ip.clone()))));
             } else if restartable.contains(&ip) {
                 buttons = buttons.push(look::sure("Restart", self.armed.as_deref() == Some(format!("restart {ip}").as_str()), pal, Some(Msg::RestartSparks(ip.clone()))));
+            } else if needs_restart && in_use {
+                buttons = buttons.push(held("Restart", "restart it"));
             } else if !orbit_behind && !vade_behind.contains(&ip) {
                 buttons = buttons.push(act("Open", false, 1.0, pal, Some(Msg::Device(ip.clone()))));
             }
             let button_: Element<'_, Msg> = buttons.into();
             list = list.push(hover::list_row(named(&ip), words.join(" · "), button_, pal));
         }
-        if installable.len() > 1 {
+        if installable.iter().filter(|a| !serving.contains(a)).count() > 1 {
             list = list.push(look::sure("Update all Sparks", self.armed.as_deref() == Some("update "), pal, Some(Msg::UpdateDevice(String::new()))));
         }
         if restartable.len() > 1 {
             list = list.push(look::sure(&format!("Restart all {} Sparks", restartable.len()), self.armed.as_deref() == Some("restart "), pal, Some(Msg::RestartSparks(String::new()))));
         }
-        if vade_behind.len() > 1 {
-            list = list.push(look::sure(&format!("Update Vade on all {}", vade_behind.len()), self.armed.as_deref() == Some("vade "), pal, Some(Msg::UpdateVade(String::new()))));
+        // "All" are those free to update now; Sparks a model uses wait.
+        let vade_free = vade_behind.iter().filter(|a| !serving.contains(a)).count();
+        if vade_free > 1 {
+            list = list.push(look::sure(&format!("Update Vade on all {vade_free}"), self.armed.as_deref() == Some("vade "), pal, Some(Msg::UpdateVade(String::new()))));
         }
         if self.armed.as_deref().is_some_and(|a| a.starts_with("vade ")) {
             list = list.push(text("Click again: Vade's own installer runs on each, side by side. A Spark whose graphics card is in use (a model running) is left out and says so.").font(SANS).size(SMALL).color(rgb(pal.text, 1.0)));
