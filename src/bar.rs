@@ -55,6 +55,28 @@ pub struct Facts {
     pub answering: u32,
     /// The whole rack's watts at the wall, where a meter measures them.
     pub wall: Option<f32>,
+    /// What the meter says beyond the watts (the bar's power section), where there is one.
+    pub power: Option<Power>,
+}
+
+/// The meter at the wall, for the bar: its name, the voltage, the energy today and in 30 days,
+/// and the price to turn them into money.
+#[derive(Clone, Debug, Default)]
+pub struct Power {
+    pub source: String,
+    pub volts: Option<f32>,
+    pub today: Option<f64>,
+    pub month: Option<f64>,
+    pub price: f32,
+    pub sign: &'static str,
+}
+
+impl Power {
+    fn json(&self, wall: Option<f32>, cards: f32) -> Value {
+        let money = |kwh: Option<f64>| kwh.filter(|_| self.price > 0.0).map(|k| format!("{}{:.2}", self.sign, k * self.price as f64)).unwrap_or_default();
+        json!({ "source": self.source, "watts": wall, "volts": self.volts, "cards": cards,
+            "today_kwh": self.today, "today_cost": money(self.today), "month_kwh": self.month, "month_cost": money(self.month) })
+    }
 }
 
 static QUIT: AtomicBool = AtomicBool::new(false);
@@ -136,6 +158,7 @@ pub fn status(f: &Facts) -> Value {
         }).collect::<Vec<_>>(),
         "others": f.others.iter().map(|(n, k, a, p, st)| json!({ "name": n, "kind": k, "address": a, "can_power": p, "state": st })).collect::<Vec<_>>(),
         "watts": watts, "memory_used": used, "memory_total": total, "wall": f.wall,
+        "power": f.power.as_ref().map(|p| p.json(f.wall, watts)),
         "locked": f.locked.clone().unwrap_or_default(),
     })
 }
@@ -248,7 +271,9 @@ pub fn status_cmd() {
     let said = rack.device.iter().find(|d| d.address == rack.head).map(|head| output(&mut on_head(head, &format!("{}\n{}", crate::run::status_cmd(), crate::meter::LOOK)), None));
     let text = said.as_ref().and_then(|s| s.as_ref().ok()).cloned().unwrap_or_default();
     let v: Option<Value> = text.lines().find(|l| l.trim_start().starts_with('{')).and_then(|t| serde_json::from_str(t.trim()).ok());
-    let mut f = Facts { known: true, wall: crate::meter::parse(&text).and_then(|m| m.watts), ..Facts::default() };
+    let meter = crate::meter::parse(&text);
+    let mut f = Facts { known: true, wall: meter.as_ref().and_then(|m| m.watts), ..Facts::default() };
+    f.power = meter.map(|m| Power { source: m.source, volts: m.volts, today: m.today, month: None, price: rack.energy.price, sign: rack.energy.sign() });
     if let Some(v) = &v {
         f.model = v["model"].as_str().unwrap_or("").to_string();
         f.phase = v["phase"].as_str().unwrap_or("").to_string();
@@ -404,7 +429,7 @@ mod tests {
 
     fn rack(model: &str, phase: &str, ready: bool) -> Facts {
         let spark = |name: &str, state| Spark { name: name.into(), address: String::new(), power: false, state, reading: Some(Reading { used: 30.0, total: 120.0, load: 50.0, heat: 40.0, watts: 20.0 }) };
-        Facts { locked: None, away: None, model: model.into(), phase: phase.into(), ready, known: true, sparks: vec![spark("a", "serving"), spark("b", "serving")], others: vec![("box".into(), "storage".into(), "10.0.0.3".into(), false, "here")], writing: 0.0, answering: 0, wall: None }
+        Facts { locked: None, away: None, model: model.into(), phase: phase.into(), ready, known: true, sparks: vec![spark("a", "serving"), spark("b", "serving")], others: vec![("box".into(), "storage".into(), "10.0.0.3".into(), false, "here")], writing: 0.0, answering: 0, wall: None, power: None }
     }
 
     #[test]

@@ -31,6 +31,9 @@ pub struct Meter {
     pub watts: Option<f32>,
     /// Just connected: its first reading is not in yet.
     pub waiting: bool,
+    /// The mains voltage (a Matter plug says it), and today's kWh at the wall so far.
+    pub volts: Option<f32>,
+    pub today: Option<f64>,
 }
 
 /// What the head says about its meter, a `meter…=` line each; nothing where there is none.
@@ -38,9 +41,12 @@ pub const LOOK: &str = r#"o=~/.orbit-app
 if [ -d "$o/meter/store" ]; then echo "meter=matter"; f="$o/meter.json"
   [ -s "$f" ] || echo "meter.waiting=1"
   if [ -s "$f" ]; then echo "meter.source=$(sed -n 's/.*"source":"\([^"]*\)".*/\1/p' "$f")"
-    [ $(( $(date +%s) - $(stat -c %Y "$f") )) -lt 120 ] && echo "meter.watts=$(sed -n 's/.*"watts":\([0-9.]*\).*/\1/p' "$f")"; fi
+    [ $(( $(date +%s) - $(stat -c %Y "$f") )) -lt 120 ] && echo "meter.watts=$(sed -n 's/.*"watts":\([0-9.]*\).*/\1/p' "$f")" && echo "meter.volts=$(sed -n 's/.*"volts":\([0-9.]*\).*/\1/p' "$f")"; fi
+  m=1
 elif [ -x "$o/meter-command" ]; then echo "meter=command"; echo "meter.source=$(sed -n 's/^# meter: //p' "$o/meter-command" | head -1)"
-  echo "meter.watts=$(timeout 8 "$o/meter-command" 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)?' | head -1)"; fi
+  echo "meter.watts=$(timeout 8 "$o/meter-command" 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)?' | head -1)"; m=1; fi
+# Today at the wall so far (the head's own day): the keeper's lines since midnight, as History counts them.
+[ -n "${m:-}" ] && tail -n 1600 "$o/history" 2>/dev/null | awk -v m="$(date -d 'today 00:00' +%s)" 'NR > 1 && $1 >= m && NF >= 7 && $7 != "-" { dt = $1 - pa; if (dt > 120) dt = 120; if (dt > 0) k += $7 * dt / 3600000 } { pa = $1 } END { printf "meter.today=%.4f\n", k }'
 true"#;
 
 /// The meter from the head's `meter…=` lines.
@@ -51,7 +57,9 @@ pub fn parse(text: &str) -> Option<Meter> {
     let source = get("meter.source=").filter(|s| !s.is_empty()).unwrap_or_else(|| fallback.to_string());
     let watts = get("meter.watts=").and_then(|w| w.parse::<f32>().ok()).filter(|w| w.is_finite() && *w >= 0.0);
     let waiting = get("meter.waiting=").is_some();
-    Some(Meter { kind, source, watts, waiting })
+    let volts = get("meter.volts=").and_then(|v| v.parse::<f32>().ok()).filter(|v| *v > 0.0);
+    let today = get("meter.today=").and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0);
+    Some(Meter { kind, source, watts, waiting, volts, today })
 }
 
 /// The meter alone, asked again (History asks every few seconds while it is open).
@@ -288,10 +296,12 @@ mod tests {
     #[test]
     fn the_heads_meter_is_read() {
         assert_eq!(parse("active=active\n"), None);
-        assert_eq!(parse("meter=matter\nmeter.source=LEDVANCE MATTER PLUG EU WH 1\nmeter.watts=286.4\n"), Some(Meter { kind: "matter".into(), source: "LEDVANCE MATTER PLUG EU WH 1".into(), watts: Some(286.4), waiting: false }));
+        assert_eq!(parse("meter=matter\nmeter.source=LEDVANCE MATTER PLUG EU WH 1\nmeter.watts=286.4\n"), Some(Meter { kind: "matter".into(), source: "LEDVANCE MATTER PLUG EU WH 1".into(), watts: Some(286.4), waiting: false, volts: None, today: None }));
         // Not answering: known, no watts.
-        assert_eq!(parse("meter=matter\nmeter.source=\n"), Some(Meter { kind: "matter".into(), source: "a Matter plug".into(), watts: None, waiting: false }));
+        assert_eq!(parse("meter=matter\nmeter.source=\n"), Some(Meter { kind: "matter".into(), source: "a Matter plug".into(), watts: None, waiting: false, volts: None, today: None }));
         assert_eq!(parse("meter=command\nmeter.source=the meter at 1.2.3.4\nmeter.watts=\n").map(|m| m.watts), Some(None));
+        let m = parse("meter=matter\nmeter.source=x\nmeter.watts=263.1\nmeter.volts=237.6\nmeter.today=1.2345\n").unwrap();
+        assert_eq!((m.volts, m.today), (Some(237.6), Some(1.2345)));
         // Just paired: waiting for the first reading.
         assert!(parse("meter=matter\nmeter.waiting=1\n").is_some_and(|m| m.waiting && m.watts.is_none()));
     }

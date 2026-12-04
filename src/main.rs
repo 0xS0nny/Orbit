@@ -564,6 +564,7 @@ struct Stage {
     meter_code: String,
     meter_address: String,
     meter_at: Instant,
+    days_at: Instant,
     meter_job: Option<&'static str>,
     /// `--history` was followed (once).
     history_asked: bool,
@@ -779,6 +780,7 @@ impl Stage {
             meter_code: String::new(),
             meter_address: String::new(),
             meter_at: Instant::now(),
+            days_at: Instant::now().checked_sub(Duration::from_secs(540)).unwrap_or_else(Instant::now),
             meter_job: None,
             history_asked: false,
             care_log: false,
@@ -2842,6 +2844,13 @@ impl Stage {
                     Some(_) => 10,
                     None => 60,
                 };
+                // The days themselves (today, 30 days for the bar), read again every ten minutes.
+                if self.kept.meter.is_some() && self.scene != Scene::History && self.kept.doing.is_none() && !self.kept.looking && self.days_at.elapsed() > Duration::from_secs(600) {
+                    if let Some(head) = self.head().filter(|h| !self.not_answering(h)) {
+                        self.keep = Some(keep::look(&head));
+                    }
+                    self.days_at = Instant::now();
+                }
                 if self.kept.doing.is_none() && !self.kept.looking && self.meter_at.elapsed() > Duration::from_secs(every) {
                     if let Some(head) = self.head().filter(|h| !self.not_answering(h)) {
                         let keep = self.keep.get_or_insert_with(Default::default).clone();
@@ -5027,12 +5036,28 @@ impl Stage {
 
     /// The line of words; the one whose content the frame shows is lit.
     /// What the bar and the Agents panel are told.
+    /// The meter for the bar: today and 30 days as History counts them once it has read the
+    /// days (the meter's own count of today before that).
+    fn bar_power(&self) -> Option<bar::Power> {
+        let m = self.kept.meter.as_ref()?;
+        let energy = self.rack.as_ref().map(|r| r.energy.clone()).unwrap_or_default();
+        let (today, month) = if self.kept.days.is_empty() {
+            (m.today, None)
+        } else {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+            let day = (now + self.kept.zone).div_euclid(86_400);
+            let since = |n: i64| self.kept.days.iter().filter(|d| d.day > day - n).copied().collect::<Vec<_>>();
+            (Some(keep::kwh(&since(1), energy.other_watts)), Some(keep::kwh(&since(30), energy.other_watts)))
+        };
+        Some(bar::Power { source: m.source.clone(), volts: m.volts, today, month, price: energy.price, sign: energy.sign() })
+    }
+
     fn facts(&self) -> bar::Facts {
         let Some(rack) = &self.rack else { return bar::Facts::default() };
         let status = self.ran.status.clone();
         let on = status.as_ref().is_some_and(|s| !s.model.is_empty() && s.phase != "stopped");
         let named = |d: &rack::Device| if d.name.is_empty() { d.address.clone() } else { d.name.clone() };
-        let mut f = bar::Facts { locked: self.locked_door.as_ref().and_then(|_| self.head()).map(|h| if h.name.is_empty() { h.address } else { h.name }), away: self.head().filter(|h| self.not_answering(h)).map(|h| if h.name.is_empty() { h.address } else { h.name }), known: status.is_some(), writing: if self.talked.busy { self.talked.per_second } else { 0.0 }, answering: status.as_ref().map_or(0, |s| s.active), wall: self.kept.meter.as_ref().and_then(|m| m.watts), ..bar::Facts::default() };
+        let mut f = bar::Facts { locked: self.locked_door.as_ref().and_then(|_| self.head()).map(|h| if h.name.is_empty() { h.address } else { h.name }), away: self.head().filter(|h| self.not_answering(h)).map(|h| if h.name.is_empty() { h.address } else { h.name }), known: status.is_some(), writing: if self.talked.busy { self.talked.per_second } else { 0.0 }, answering: status.as_ref().map_or(0, |s| s.active), wall: self.kept.meter.as_ref().and_then(|m| m.watts), power: self.bar_power(), ..bar::Facts::default() };
         if let Some(s) = status {
             (f.model, f.ready, f.phase) = (s.model, s.ready, s.phase);
             // The app's own stop, before Vade says so itself.
