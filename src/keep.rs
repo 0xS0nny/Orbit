@@ -144,7 +144,9 @@ pub fn sum(lines: &[Line], from: i64) -> Sum {
 
 /// The keeper's state, the last two days line by line, and every day added up. The day sums
 /// follow the same rules as `sum`: a counter that fell started again, a gap counts two minutes at most.
-/// The wall's watts (the seventh column, "-" without a meter) are added up like the cards'.
+/// The wall's watts (the seventh column, "-" without a meter) are added up like the cards'. A gap
+/// longer than two minutes with the plug's counter (the eighth column) at both ends counts what
+/// the plug measured in it, all of it, and the gap's minutes as measured.
 const ASK: &str = r#"H=${ORBIT_APP_HISTORY:-$HOME/.orbit-app/history}
 systemctl --user is-active orbit-app-keeper.service 2>/dev/null | sed "s/^/active=/"
 test -f ~/.orbit-app/comeback && echo comeback=1
@@ -154,7 +156,7 @@ echo "zone=$OFF"
 echo ==
 tail -n 2900 "$H" 2>/dev/null
 echo ==
-awk -v off="$OFF" 'NR == 1 { po = ($2 == 1 && $4 > 0) ? $4 + 0 : 0; pi = ($2 == 1 && $5 > 0) ? $5 + 0 : 0 } NR > 1 && $1 >= pa { d = int(($1 + off) / 86400); if ($2 == 1 && $4 > 0) { w[d] += ($4 >= po ? $4 - po : $4); po = $4 + 0 } if ($2 == 1 && $5 > 0) { r[d] += ($5 >= pi ? $5 - pi : $5); pi = $5 + 0 } dt = $1 - pa; if (dt > 120) dt = 120; k[d] += $6 * dt / 3600000; m[d] += dt / 60; if ($2 == 1) y[d] += dt / 60; if (NF >= 7 && $7 != "-") { wk[d] += $7 * dt / 3600000; wm[d] += dt / 60 } } { pa = $1 } END { for (d in m) print d, w[d] + 0, r[d] + 0, k[d] + 0, y[d] + 0, m[d], wk[d] + 0, wm[d] + 0 }' "$H" 2>/dev/null | sort -n | tail -n 400
+awk -v off="$OFF" 'NR == 1 { po = ($2 == 1 && $4 > 0) ? $4 + 0 : 0; pi = ($2 == 1 && $5 > 0) ? $5 + 0 : 0 } NR > 1 && $1 >= pa { d = int(($1 + off) / 86400); if ($2 == 1 && $4 > 0) { w[d] += ($4 >= po ? $4 - po : $4); po = $4 + 0 } if ($2 == 1 && $5 > 0) { r[d] += ($5 >= pi ? $5 - pi : $5); pi = $5 + 0 } dt = $1 - pa; if (dt > 120) dt = 120; k[d] += $6 * dt / 3600000; m[d] += dt / 60; if ($2 == 1) y[d] += dt / 60; if (NF >= 7 && $7 != "-") { if ($1 - pa > 120 && NF >= 8 && $8 != "-" && pc != "" && $8 + 0 >= pc) { g = ($1 - pa) / 60; wk[d] += $8 - pc; wm[d] += g; m[d] += g - dt / 60 } else { wk[d] += $7 * dt / 3600000; wm[d] += dt / 60 } } } { pa = $1; pc = (NF >= 8 && $8 != "-") ? $8 + 0 : "" } END { for (d in m) print d, w[d] + 0, r[d] + 0, k[d] + 0, y[d] + 0, m[d], wk[d] + 0, wm[d] + 0 }' "$H" 2>/dev/null | sort -n | tail -n 400
 true"#;
 
 fn parse_days(text: &str) -> Vec<Day> {
@@ -312,6 +314,17 @@ mod tests {
         // A day all measured: the estimate does not count at all.
         let all = Day { wall_minutes: 4.0, ..d };
         assert!((kwh(&[all], 50.0) - d.wall).abs() < 1e-6);
+        // A gap of an hour with the plug's counter at both ends: what it counted, the hour measured.
+        let text = "0 1 m 0 0 100 300 5.0\n60 1 m 0 0 100 300 5.0\n3660 1 m 0 0 100 300 5.3\n3720 1 m 0 0 100 300 5.3\n";
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, text).unwrap();
+        let out = std::process::Command::new("bash").args(["-c", ASK]).env("ORBIT_APP_HISTORY", &file).env("TZ", "UTC").output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).to_string();
+        let g = parse_days(said.rsplit("==\n").next().unwrap())[0];
+        let _ = std::fs::remove_dir_all(&dir);
+        // 1 + 1 minute of watts (300 W), and the hour from the counter (0.3 kWh).
+        assert!((g.wall - (0.3 + 2.0 * 300.0 * 60.0 / 3_600_000.0)).abs() < 1e-6 && (g.wall_minutes - 62.0).abs() < 1e-6 && (g.minutes - 62.0).abs() < 1e-6, "{g:?}");
+        assert!((kwh(&[g], 50.0) - g.wall).abs() < 1e-6);
         // An older keeper's sums (six numbers) still read.
         assert_eq!(parse_days("20789 1 2 0.5 3 4\n")[0].wall, 0.0);
     }

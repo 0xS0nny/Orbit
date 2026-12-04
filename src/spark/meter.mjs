@@ -6,12 +6,13 @@
 //   node meter.mjs run          stay connected; every 10 s write ~/.orbit-app/meter.json
 //   node meter.mjs forget       leave the plug again (it then forgets Orbit)
 //
-// meter.json: {"at": unix seconds, "watts": now, "avg": the last minute's mean, "volts", "source"}.
+// meter.json: {"at": unix seconds, "watts": now, "avg": the last minute's mean, "volts", "amps",
+// "kwh": the plug's own energy counter (what its app shows as used since it was switched on), "source"}.
 // The keeper writes "avg" into the history once a minute.
 import { writeFileSync, renameSync } from "node:fs";
 import { homedir } from "node:os";
 import { Environment } from "@matter/main";
-import { BasicInformation, ElectricalPowerMeasurement, GeneralCommissioning } from "@matter/main/clusters";
+import { BasicInformation, ElectricalEnergyMeasurement, ElectricalPowerMeasurement, GeneralCommissioning } from "@matter/main/clusters";
 import { ManualPairingCodeCodec, QrPairingCodeCodec } from "@matter/main/types";
 import { CommissioningController } from "@project-chip/matter.js";
 
@@ -35,7 +36,8 @@ async function plug() {
   const vendor = info ? await info.getVendorNameAttribute() : "";
   const product = info ? await info.getProductNameAttribute() : "";
   const source = product.toLowerCase().startsWith(vendor.toLowerCase()) ? product : `${vendor} ${product}`.trim();
-  return { id, power: device.getClusterClient(ElectricalPowerMeasurement.Cluster), source: source || "a Matter plug" };
+  const energy = node.getDevices().map(d => d.getClusterClient(ElectricalEnergyMeasurement.Cluster)).find(Boolean) ?? null;
+  return { id, power: device.getClusterClient(ElectricalPowerMeasurement.Cluster), energy, source: source || "a Matter plug" };
 }
 
 async function watts(power) {
@@ -80,8 +82,15 @@ try {
         samples.push([now, w]);
         while (samples.length && samples[0][0] < now - 60) samples.shift();
         const avg = samples.reduce((s, [, x]) => s + x, 0) / samples.length;
+        // As the plug says them: voltage and current (mV, mA), and its energy counter (mWh).
         const volts = Number((await p.power.getVoltageAttribute?.(true)) ?? 0) / 1000;
-        writeFileSync(`${file}.new`, JSON.stringify({ at: Math.round(now), watts: +w.toFixed(1), avg: +avg.toFixed(1), volts: +volts.toFixed(1), source: p.source }) + "\n");
+        const amps = Number((await p.power.getActiveCurrentAttribute?.(true)) ?? 0) / 1000;
+        let kwh = null;
+        try {
+          const c = p.energy ? await p.energy.getCumulativeEnergyImportedAttribute(true) : null;
+          if (c && c.energy !== undefined && c.energy !== null) kwh = Number(c.energy) / 1e6;
+        } catch { /* a plug without the counter: the watts alone */ }
+        writeFileSync(`${file}.new`, JSON.stringify({ at: Math.round(now), watts: +w.toFixed(1), avg: +avg.toFixed(1), volts: +volts.toFixed(1), amps: +amps.toFixed(3), kwh: kwh === null ? null : +kwh.toFixed(4), source: p.source }) + "\n");
         renameSync(`${file}.new`, file);
       } catch (e) {
         // The plug away for a moment: what was written last ages, and the keeper stops using it.

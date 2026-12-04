@@ -3,7 +3,7 @@
 # Once a minute it writes one line to ~/.orbit-app/history: the time, whether a model is ready,
 # its name, the tokens written and read since the engine started (from Vade's own /metrics),
 # the watts of the Sparks' graphics cards, and the rack's watts at the wall where a meter
-# measures them ("-" where none does). And it brings the model back after a power cut:
+# measures them and the plug's energy counter ("-" where none does). And it brings the model back after a power cut:
 # if the app left a start in ~/.orbit-app/wanted, nothing runs, and this device started less
 # than half an hour ago, it runs that start again (at most three times a day).
 #
@@ -44,17 +44,22 @@ once() {
   done
   # The rack at the wall: the Matter reader's last minute (while it is fresh), else the meter
   # command (one number in watts, for a Shelly, a Tasmota or any meter an agent wrote it for).
-  local wall=- age
+  # And the plug's own energy counter (kWh), where it has one: it keeps counting while nothing
+  # here writes, so a gap is filled with what the plug measured.
+  local wall=- counter=- age
   if [ -s "$D/meter.json" ]; then
     age=$(( now - $(stat -c %Y "$D/meter.json" 2>/dev/null || echo 0) ))
-    [ "$age" -lt 120 ] && wall=$(sed -n 's/.*"avg":\([0-9.]*\).*/\1/p' "$D/meter.json")
+    if [ "$age" -lt 120 ]; then
+      wall=$(sed -n 's/.*"avg":\([0-9.]*\).*/\1/p' "$D/meter.json")
+      counter=$(sed -n 's/.*"kwh":\([0-9.]*\).*/\1/p' "$D/meter.json"); [ -n "$counter" ] || counter=-
+    fi
   fi
   if [ -z "$wall" ] || [ "$wall" = - ]; then
     wall=-
     [ -x "$D/meter-command" ] && wall=$(timeout 10 "$D/meter-command" 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)?' | head -1)
     [ -n "$wall" ] || wall=-
   fi
-  echo "$now $ready ${model:--} ${out:-0} ${in:-0} $watts $wall" >> "$D/history"
+  echo "$now $ready ${model:--} ${out:-0} ${in:-0} $watts $wall $counter" >> "$D/history"
 
   # Coming back after a power cut.
   [ -z "$busy" ] && [ -s "$D/wanted" ] && [ "$ready" = 0 ] || return 0
