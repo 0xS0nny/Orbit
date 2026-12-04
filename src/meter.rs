@@ -85,9 +85,8 @@ fn address(text: &str) -> Option<String> {
 /// The reader's install and pairing on the head; its last line says how it went.
 fn pair_script(code: &str, head_name: &str) -> String {
     format!(
-        r#"set -e; umask 077; export PATH="$HOME/.local/bin:$PATH"
-command -v node >/dev/null 2>&1 || {{ echo "Node.js is not installed on {head_name}: the Matter reader needs it (version 20 or newer)."; exit 1; }}
-v=$(node -p 'process.versions.node.split(".")[0]'); [ "$v" -ge 20 ] || {{ echo "Node.js $v on {head_name} is too old: the Matter reader needs version 20 or newer."; exit 1; }}
+        r#"set -e; umask 077; export PATH="$HOME/.orbit-app/meter/node/bin:$HOME/.local/bin:$PATH"
+{node}
 cd ~/.orbit-app/meter
 echo "Installing the Matter reader…"
 npm install --no-fund --no-audit --loglevel=error >/dev/null 2>npm.log || {{ echo "The Matter reader could not be installed: $(tail -n 1 npm.log)"; exit 1; }}
@@ -105,6 +104,28 @@ systemctl --user daemon-reload; systemctl --user enable --now orbit-app-meter.se
 rm -f ~/.orbit-app/meter-command
 echo "$said It is read every 10 seconds; the keeper writes it down once a minute.""#,
         linger = crate::uninstall::LINGER,
+        node = node_script(NODE_DIST, head_name),
+    )
+}
+
+/// Where Node.js comes from when the head has none: its own long-term version, from nodejs.org.
+const NODE_DIST: &str = "https://nodejs.org/dist/latest-v22.x";
+
+/// Node.js for the reader: the head's own when it has 20 or newer, else the official build put
+/// into ~/.orbit-app/meter/node (no root; it goes with Disconnect), its checksum checked first.
+fn node_script(dist: &str, head_name: &str) -> String {
+    format!(
+        r#"if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)" -lt 20 ]; then
+  echo "Installing Node.js on {head_name}…"
+  case "$(uname -m)" in aarch64 | arm64) a=arm64 ;; x86_64 | amd64) a=x64 ;; *) echo "Node.js could not be installed on {head_name}: no build for $(uname -m). Install Node.js 20 or newer there."; exit 1 ;; esac
+  command -v curl >/dev/null 2>&1 || {{ echo "Node.js could not be installed on {head_name}: curl is missing there. Install Node.js 20 or newer, or curl."; exit 1; }}
+  d=~/.orbit-app/meter; mkdir -p "$d"; t=$(mktemp -d "$d/.node.XXXXXX")
+  sums=$(curl -fsSL -m 60 '{dist}/SHASUMS256.txt') && f=$(printf '%s
+' "$sums" | grep -oE "node-v[0-9.]+-linux-$a\.tar\.gz" | head -n 1) && [ -n "$f" ]     && curl -fsSL -m 600 -o "$t/$f" "{dist}/$f"     && printf '%s
+' "$sums" | grep "  $f\$" | (cd "$t" && sha256sum -c --status -)     && tar -xzf "$t/$f" -C "$t" && rm -rf "$d/node" && mv "$t/${{f%.tar.gz}}" "$d/node" || {{ rm -rf "$t"; echo "Node.js could not be installed on {head_name} (the download or its checksum failed). Install Node.js 20 or newer there."; exit 1; }}
+  rm -rf "$t"
+  node -v >/dev/null 2>&1 || {{ echo "Node.js could not be started on {head_name}. Install Node.js 20 or newer there."; exit 1; }}
+fi"#
     )
 }
 
@@ -168,7 +189,7 @@ pub fn connect(shared: &Shared, head: &Device, typed: &str) -> Result<(), String
 pub fn disconnect(shared: &Shared, head: &Device) {
     let h = head.clone();
     job(shared, head, "Disconnecting the meter", move || {
-        output(&mut on_head(&h, r#"export PATH="$HOME/.local/bin:$PATH"; o=~/.orbit-app
+        output(&mut on_head(&h, r#"export PATH="$HOME/.orbit-app/meter/node/bin:$HOME/.local/bin:$PATH"; o=~/.orbit-app
 systemctl --user disable --now orbit-app-meter.service >/dev/null 2>&1
 note=""
 if [ -d "$o/meter/store" ]; then (cd "$o/meter" && timeout 60 node meter.mjs forget >/dev/null 2>&1) || note=" The plug could not be told: remove “Orbit” from it in its app."; fi
@@ -218,6 +239,47 @@ mod tests {
         let unit = std::process::Command::new("bash").args(["-c", &format!("n=/usr/bin/node; {}", s.lines().find(|l| l.starts_with("printf '[Unit]")).unwrap().replace(" > ~/.config/systemd/user/orbit-app-meter.service", ""))]).output().unwrap();
         let unit = String::from_utf8_lossy(&unit.stdout);
         assert!(unit.contains("Description=Orbit app: the rack's power at the wall") && unit.contains("ExecStart=/usr/bin/node %h/.orbit-app/meter/meter.mjs run"), "{unit}");
+    }
+
+    #[test]
+    fn node_is_installed_only_where_it_is_missing() {
+        // A fake download place (file://) with one fake build and its checksum: no network.
+        let dir = std::env::temp_dir().join(format!("orbit-app-node-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+        let name = format!("node-v22.99.0-linux-{a}");
+        let (dist, home, bin) = (dir.join("dist"), dir.join("home"), dir.join("bin"));
+        std::fs::create_dir_all(dist.join(&name).join("bin")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = dist.join(&name).join("bin/node");
+        std::fs::write(&fake, "#!/bin/sh\ncase \"$1\" in -p) echo 22 ;; *) echo v22.99.0 ;; esac\n").unwrap();
+        std::process::Command::new("chmod").arg("755").arg(&fake).status().unwrap();
+        let sh = |c: &str| assert!(std::process::Command::new("sh").args(["-c", c]).current_dir(&dist).status().unwrap().success(), "{c}");
+        sh(&format!("tar -czf {name}.tar.gz {name} && sha256sum {name}.tar.gz > SHASUMS256.txt && rm -rf {name}"));
+        // The tools the script needs, and no node of the system's.
+        for t in ["curl", "sha256sum", "tar", "gzip", "grep", "mktemp", "rm", "mv", "mkdir", "uname", "head", "cat", "sh"] {
+            if let Some(p) = ["/usr/bin", "/bin"].iter().map(|d| std::path::Path::new(d).join(t)).find(|p| p.exists()) {
+                let _ = std::os::unix::fs::symlink(p, bin.join(t));
+            }
+        }
+        let run = |dist_url: &str| {
+            let script = format!("set -e; export PATH=\"$HOME/.orbit-app/meter/node/bin:{}\"\n{}\necho node=$(command -v node)", bin.display(), node_script(dist_url, "head"));
+            let out = std::process::Command::new("bash").args(["-c", &script]).env("HOME", &home).env_remove("BASH_ENV").output().unwrap();
+            (out.status.success(), String::from_utf8_lossy(&out.stdout).to_string())
+        };
+        let url = format!("file://{}", dist.display());
+        let (ok, said) = run(&url);
+        assert!(ok && said.contains("Installing Node.js on head…") && said.contains(".orbit-app/meter/node/bin/node"), "{said}");
+        // Installed now: a second run downloads nothing.
+        let (ok, said) = run("file:///nowhere");
+        assert!(ok && !said.contains("Installing"), "{said}");
+        // A build that does not match its checksum is not used.
+        std::fs::remove_dir_all(home.join(".orbit-app")).unwrap();
+        sh(&format!("echo tampered >> {name}.tar.gz"));
+        let (ok, said) = run(&url);
+        assert!(!ok && said.contains("checksum failed") && !home.join(".orbit-app/meter/node").exists(), "{said}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
