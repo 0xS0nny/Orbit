@@ -257,6 +257,8 @@ enum Msg {
     OtherWatts(String),
     Currency(&'static str),
     EnergySave,
+    /// The words on what the power panel counts, shown or put away.
+    EnergyInfo,
     Shell,
     CareLog(bool),
     Remove(String),
@@ -549,6 +551,8 @@ struct Stage {
     last_port: BTreeMap<String, String>,
     /// The price of a kWh, the watts of everything else, and the currency, as they are being typed.
     energy_typed: (String, String, String),
+    /// Whether the words on what the power panel counts are open.
+    energy_info: bool,
     /// Whether the log of a Spark's last action is open.
     care_log: bool,
     sudo: String,
@@ -756,6 +760,7 @@ impl Stage {
             plan_at: None,
             last_port: BTreeMap::new(),
             energy_typed: (String::new(), String::new(), "EUR".into()),
+            energy_info: false,
             care_log: false,
             sudo: String::new(),
             live: None,
@@ -3495,6 +3500,7 @@ impl Stage {
                     }
                 }
             }
+            Msg::EnergyInfo => self.energy_info = !self.energy_info,
             Msg::Shell => {
                 if let Some(d) = self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.address == self.device)) {
                     self.note = term::shell(d).err();
@@ -5797,8 +5803,27 @@ impl Stage {
             let cards: f32 = self.lived.values().map(|r| r.watts).sum();
             let written_month: f64 = month.iter().map(|d| d.written).sum();
             let day = keep::sum(&k.lines, now - 86_400);
-            let power = column![
-                label("POWER AND WHAT IT COSTS"),
+            let mut power = column![
+                row![label("POWER AND WHAT IT COSTS"), act("i", self.energy_info, 1.0, pal, Some(Msg::EnergyInfo))].spacing(10).align_y(Alignment::Center),
+            ]
+            .spacing(8);
+            // What these numbers are, and what they leave out.
+            if self.energy_info {
+                let said: [(&str, String); 6] = [
+                    ("now", "the graphics cards' power as the Sparks report it this moment, plus your estimate for the rest of the rack.".into()),
+                    ("today, 30 days", format!("the keeper on {head} writes down the graphics cards' watts once a minute; each minute counts its watts for its length. Your estimate is added for every minute written down. Days run in {head}'s time zone.")),
+                    ("cost", "the kWh times your price.".into()),
+                    ("per M tokens", "the cost of the last 30 days, idle time included, divided by the tokens written in those 30 days.".into()),
+                    ("not measured", "the rest of each Spark (processor, memory, network cards, SSD, fan, its power supply) and every other device (switch, storage, the head): the Sparks only report their graphics cards. These are in the numbers only as your estimate, so the bill at the wall is higher than the graphics cards alone.".into()),
+                    ("gaps", format!("while {head} is off or waits for its disk password, nothing is written down: such a gap counts two minutes at most.")),
+                ];
+                let mut words = column![].spacing(6);
+                for (k, v) in said {
+                    words = words.push(row![text(k).font(MONO).size(11.5).color(rgb(pal.muted, 1.0)).width(110), text(v).font(SANS).size(SMALL).color(rgb(pal.text, 1.0)).width(Length::Fill)].spacing(10));
+                }
+                power = power.push(container(words).padding([10, 14]).width(Length::Fill).style(move |_| container::Style { background: Some(Background::Color(rgb(pal.ink1, 0.35))), border: Border { color: rgb(pal.faint, 0.5), width: 1.0, radius: RADIUS.into() }, ..container::Style::default() }));
+            }
+            let power = power.push(
                 row![
                     tile("now", format!("{:.0} W", cards + energy.other_watts), if energy.other_watts > 0.0 { format!("+{:.0} W rest", energy.other_watts) } else { "graphics cards".into() }),
                     tile("today", format!("{kwh_today:.2} kWh"), money(kwh_today)),
@@ -5806,8 +5831,7 @@ impl Stage {
                     tile("per M tokens", if energy.price > 0.0 && written_month > 0.0 { format!("{}{:.2}", energy.sign(), kwh_month * energy.price as f64 / written_month * 1e6) } else { "–".into() }, "written, 30 days".into()),
                 ]
                 .spacing(10),
-            ]
-            .spacing(8);
+            );
             let tokens = column![
                 label("TOKENS · THE LAST 24 HOURS"),
                 row![
