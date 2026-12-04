@@ -5477,7 +5477,8 @@ impl Stage {
             Some(s) if s.ready && s.active > 0 => format!("{} is answering", bar::title(&s.model)),
             Some(s) if s.ready => format!("{} is running{}", bar::title(&s.model), if s.copies > 1 { format!(" as {} copies", s.copies) } else { String::new() }),
             // A start from here: loading until the engine itself answers as ready.
-            _ if starting => format!("{} is loading{}{}", run::KNOWN[self.model].title, if self.progress > 0.01 { format!(" · {:.0} %", self.progress * 100.0) } else { String::new() }, dots(self.field.time())),
+            // With a percentage that moves, the dots are not needed (as on Models).
+            _ if starting => format!("{} is loading{}", run::KNOWN[self.model].title, if self.progress > 0.01 { format!(" · {:.0} %", self.progress * 100.0) } else { dots(self.field.time()).to_string() }),
             // Vade's phase says it runs, but the engine does not take requests yet.
             Some(s) if self.ran.running() => format!("{} is getting ready{}", bar::title(&s.model), dots(self.field.time())),
             Some(s) if !s.model.is_empty() && !matches!(s.phase.as_str(), "" | "stopped") => format!("{} is loading{}", bar::title(&s.model), dots(self.field.time())),
