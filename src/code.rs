@@ -83,51 +83,6 @@ fn hermes_config(url: &str, key: &str, model: &str, context: u64) -> String {
 }
 
 /// Whether a program is on this computer's path.
-/// The skills you (or Omarchy) keep in an agent's own folder: the agent started here has a folder
-/// of Orbit's, so they are linked into it and read where they are (`omarchy-make-theme`, say).
-fn link_skills(own: &str, into: &std::path::Path) {
-    if let Some(home) = std::env::var_os("HOME") {
-        link_skills_from(std::path::Path::new(&home), own, into);
-    }
-}
-
-fn link_skills_from(home: &std::path::Path, own: &str, into: &std::path::Path) {
-    let from = home.join(own);
-    let to = into.join("skills");
-    if from.is_dir() && std::fs::symlink_metadata(&to).is_err() {
-        let _ = std::os::unix::fs::symlink(&from, &to);
-    }
-}
-
-/// What the agent is asked to make, in Omarchy's own words (`omarchy-agent-make`), so Orbit's
-/// make icons in the bar do what the Agents panel's do, with the rack's model.
-pub fn make_prompt(kind: &str) -> Option<&'static str> {
-    Some(match kind {
-        "theme" => "Make me a new Omarchy theme. Ask me what look or inspiration I have in mind, then build it following the omarchy-make-theme skill and switch to it.",
-        "plugin" => "Make me a new Omarchy shell plugin. Ask me what I'd like it to do, then build it following the omarchy-make-plugin skill and enable it.",
-        "app" => "Make me a new app for my Omarchy desktop. Ask me what it should do, then build it following the omarchy-make-app skill and install it so it shows up in the app launcher.",
-        "game" => "Make me a new game for my Omarchy desktop. Ask me what kind of game I'd like, or which game in Game Vibes to keep working on, then build it following the omarchy-make-game skill and open it in Game Vibes.",
-        _ => return None,
-    })
-}
-
-/// A first message for the agent, the way each one takes it and stays open for the answer.
-pub fn prompt_args(agent: &str, prompt: &str) -> Vec<String> {
-    match agent {
-        "opencode" => vec!["--prompt".into(), prompt.into()],
-        "claude" | "codex" => vec!["--".into(), prompt.into()],
-        "hermes" => vec!["chat".into(), "--tui".into(), format!("--query={prompt}")],
-        _ => vec![prompt.into()],
-    }
-}
-
-/// The agent the bar opens: Omarchy's default agent when Orbit can start it, else OpenCode.
-pub fn default_agent() -> &'static str {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
-    let chosen = std::fs::read_to_string(home.join(".config/omarchy/defaults/agent")).unwrap_or_default();
-    AGENTS.iter().copied().find(|a| *a == chosen.trim()).unwrap_or("opencode")
-}
-
 fn installed(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| {
         let f = d.join(program);
@@ -228,7 +183,6 @@ pub fn run(agent: &str, more: &[String]) -> i32 {
             let catalog = base.join("models.json");
             let _ = std::fs::write(&catalog, codex_catalog(&model, context, output));
             let _ = std::fs::write(base.join("config.toml"), codex_config(&url, &model, context, &catalog));
-            link_skills(".codex/skills", &base);
             let mut c = Command::new("codex");
             c.env("CODEX_HOME", &base).env("ORBIT_API_KEY", &key);
             c
@@ -236,7 +190,6 @@ pub fn run(agent: &str, more: &[String]) -> i32 {
         "claude" => {
             // Its own settings folder: your Claude login is never used for this (or touched).
             let _ = std::fs::write(base.join(".claude.json"), r#"{"hasCompletedOnboarding":true}"#);
-            link_skills(".claude/skills", &base);
             let models = [("ANTHROPIC_MODEL", &model), ("ANTHROPIC_DEFAULT_OPUS_MODEL", &model), ("ANTHROPIC_DEFAULT_SONNET_MODEL", &model), ("ANTHROPIC_DEFAULT_HAIKU_MODEL", &model), ("CLAUDE_CODE_SUBAGENT_MODEL", &model)];
             let mut c = Command::new("claude");
             c.env("CLAUDE_CONFIG_DIR", &base).env("ANTHROPIC_BASE_URL", url.trim_end_matches("/v1")).env("ANTHROPIC_AUTH_TOKEN", &key).env_remove("ANTHROPIC_API_KEY");
@@ -249,7 +202,6 @@ pub fn run(agent: &str, more: &[String]) -> i32 {
         }
         "hermes" => {
             let _ = std::fs::write(base.join("config.yaml"), hermes_config(&url, &key, &model, context));
-            link_skills(".hermes/skills", &base);
             let mut c = Command::new("hermes");
             c.env("HERMES_HOME", &base);
             c
@@ -258,7 +210,6 @@ pub fn run(agent: &str, more: &[String]) -> i32 {
             let dir = base.join("pi");
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::fs::write(dir.join("models.json"), pi_models(&url, &key, &model, context, output));
-            link_skills(".pi/agent/skills", &dir);
             let mut c = Command::new("pi");
             c.env("PI_CODING_AGENT_DIR", &dir).env("PI_TELEMETRY", "0").args(["--provider", "orbit", "--model", &model]);
             c
@@ -280,29 +231,6 @@ pub fn run(agent: &str, more: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_bar_makes_with_omarchys_words_the_way_each_agent_takes_them() {
-        for kind in ["theme", "plugin", "app", "game"] {
-            assert!(make_prompt(kind).unwrap().contains(&format!("omarchy-make-{kind} skill")));
-        }
-        assert!(make_prompt("x").is_none());
-        assert_eq!(prompt_args("opencode", "p"), ["--prompt", "p"]);
-        assert_eq!(prompt_args("claude", "-p"), ["--", "-p"]);
-        assert_eq!(prompt_args("pi", "p"), ["p"]);
-        assert_eq!(prompt_args("hermes", "p")[2], "--query=p");
-        // Skills are linked in once, where they are; none where there are none.
-        let dir = std::env::temp_dir().join(format!("orbit-app-skills-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("home/.claude/skills/omarchy-make-theme")).unwrap();
-        std::fs::create_dir_all(dir.join("own")).unwrap();
-        let home = dir.join("home");
-        link_skills_from(&home, ".claude/skills", &dir.join("own"));
-        link_skills_from(&home, ".claude/skills", &dir.join("own"));
-        link_skills_from(&home, ".pi/agent/skills", &dir.join("none"));
-        assert!(dir.join("own/skills/omarchy-make-theme").is_dir() && !dir.join("none/skills").exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     #[test]
     fn the_settings_name_the_engine_and_the_model() {
