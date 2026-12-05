@@ -4872,8 +4872,9 @@ impl Stage {
         if running("stop") && self.ran.status.as_ref().is_some_and(|s| !s.model.is_empty()) && self.in_setup(&d.address) {
             return Some("stopping…".into());
         }
-        // A model that Vade is starting: the Sparks of its setup are loading it.
-        if let Some(s) = self.ran.status.as_ref().filter(|s| !s.ready && !s.model.is_empty() && !matches!(s.phase.as_str(), "" | "stopped")) {
+        // A model that Vade is starting: the Sparks of its setup are loading it. Not when Vade
+        // says it is not healthy: then nothing loads.
+        if let Some(s) = self.ran.status.as_ref().filter(|s| !s.ready && s.trouble.is_empty() && !s.model.is_empty() && !matches!(s.phase.as_str(), "" | "stopped")) {
             let _ = s;
             if self.in_setup(&d.address) {
                 return Some("loading the model…".into());
@@ -4907,6 +4908,8 @@ impl Stage {
         let v = &self.vade;
         let head = self.rack.as_ref().is_some_and(|r| r.head == d.address);
         let serving = self.ran.status.as_ref().is_some_and(|s| s.ready);
+        // Some(whether it is the head's connection) while Vade says the model is not healthy.
+        let trouble = self.ran.status.as_ref().filter(|s| !s.trouble.is_empty() && !s.model.is_empty()).map(|s| s.tunnel);
         match v.nodes.iter().find(|n| n.device.address == d.address) {
             Some(n) => match (&n.state, &n.access) {
                 (Vade::Checking, _) | (_, Access::Checking) => ("looking…".to_string(), false),
@@ -4916,6 +4919,8 @@ impl Stage {
                 (_, Access::No(_)) if self.locked_door.is_some() || self.unlocked.is_some() || self.head().is_some_and(|h| self.not_answering(&h)) => ("waits for the head".to_string(), false),
                 (_, Access::No(_)) => ("the head cannot reach it".to_string(), false),
                 _ if serving && self.in_setup(&d.address) => ("serving".to_string(), true),
+                // Vade says the model is not healthy: not "ready", which reads as the model ready.
+                _ if trouble.is_some() && self.in_setup(&d.address) => (if trouble == Some(true) { "holds the model" } else { "needs attention" }.to_string(), false),
                 _ if head => ("runs the rack".to_string(), true),
                 _ => ("ready".to_string(), true),
             },
@@ -5031,7 +5036,7 @@ impl Stage {
         let named = |d: &rack::Device| if d.name.is_empty() { d.address.clone() } else { d.name.clone() };
         let mut f = bar::Facts { locked: self.locked_door.as_ref().and_then(|_| self.head()).map(|h| if h.name.is_empty() { h.address } else { h.name }), away: self.head().filter(|h| self.not_answering(h)).map(|h| if h.name.is_empty() { h.address } else { h.name }), known: status.is_some(), writing: if self.talked.busy { self.talked.per_second } else { 0.0 }, answering: status.as_ref().map_or(0, |s| s.active), ..bar::Facts::default() };
         if let Some(s) = status {
-            (f.model, f.ready, f.phase) = (s.model, s.ready, s.phase);
+            (f.model, f.ready, f.phase, f.trouble) = (s.model, s.ready, s.phase, !s.trouble.is_empty());
             // The app's own stop, before Vade says so itself.
             if self.ran.running_jobs().any(|j| j.kind == "stop") {
                 f.phase = "stopping".to_string();
@@ -5054,6 +5059,8 @@ impl Stage {
                 _ if away => "away",
                 _ if serves && f.phase.contains("stop") => "stopping",
                 _ if serves && f.ready => "serving",
+                // Vade says it is not healthy: not loading, it does not get there by waiting.
+                _ if serves && f.trouble => "needs attention",
                 _ if serves => "loading",
                 _ => "idle",
             };
@@ -5553,6 +5560,9 @@ impl Stage {
             // A start from here: loading until the engine itself answers as ready.
             // With a percentage that moves, the dots are not needed (as on Models).
             _ if starting => format!("{} is loading{}", run::KNOWN[self.model].title, if self.progress > 0.01 { format!(" · {:.0} %", self.progress * 100.0) } else { dots(self.field.time()).to_string() }),
+            // Vade says it is not healthy: what it is, not "getting ready" (that would never end).
+            Some(s) if !s.trouble.is_empty() && !s.model.is_empty() && s.tunnel => format!("{} runs on the Sparks, but {head_name} lost its connection to it", bar::title(&s.model)),
+            Some(s) if !s.trouble.is_empty() && !s.model.is_empty() => format!("{} needs attention", bar::title(&s.model)),
             // Vade's phase says it runs, but the engine does not take requests yet.
             Some(s) if self.ran.running() => format!("{} is getting ready{}", bar::title(&s.model), dots(self.field.time())),
             Some(s) if !s.model.is_empty() && !matches!(s.phase.as_str(), "" | "stopped") => format!("{} is loading{}", bar::title(&s.model), dots(self.field.time())),
@@ -5613,6 +5623,15 @@ impl Stage {
                 next = next.push(ways).push(text("Vade chat opens on the head; the agents open on this computer, in your home folder, already connected (same as `orbit code` in a terminal).").font(SANS).size(SMALL).color(rgb(pal.muted, o)));
             }
             next.into()
+        } else if let Some(s) = self.ran.status.as_ref().filter(|s| !s.trouble.is_empty() && !s.model.is_empty() && !s.phase.contains("stop") && !self.ran.running_jobs().any(|j| j.kind == "stop")) {
+            // Vade says it is not healthy: its advice is to stop it before it is started again.
+            let stopping = self.armed.as_deref() == Some("stop");
+            let why = if s.tunnel { format!("The Sparks still hold it, but {head_name} restarted and its connection to them did not come back. Vade asks to stop it before it is started again.") } else { format!("Vade says: {} Stop it, then start it again.", s.trouble) };
+            let mut next = column![act("Stop", stopping, o, pal, (!self.ran.busy()).then_some(if stopping { Msg::Disarm } else { Msg::Stop }))].spacing(10).align_x(Alignment::Center);
+            if stopping {
+                next = next.push(row![act("Yes", true, o, pal, Some(Msg::Stop)), act("Cancel", false, o, pal, Some(Msg::Disarm))].spacing(10));
+            }
+            next.push(text(why).font(SANS).size(SMALL).color(rgb(pal.muted, o)).width(520).align_x(Alignment::Center)).into()
         } else if unprepared {
             act("Finish the setup", true, o, pal, Some(Msg::Go(Scene::Prepare)))
         } else if self.ran.status.is_some() && !self.ran.running() && !sparks_off && !all_off && !head_off {

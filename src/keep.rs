@@ -356,6 +356,39 @@ mod tests {
     }
 
     #[test]
+    fn the_keeper_stops_and_starts_a_model_vade_says_needs_attention_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("orbit-app-keeper-attention-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("home/.local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // A fake Vade: it writes down what it is asked, and answers its status from a file.
+        std::fs::write(bin.join("vade"), format!("#!/bin/sh\necho \"$*\" >> {0}/calls\n[ \"$1\" = status ] && cat {0}/status\ntrue\n", dir.display())).unwrap();
+        std::process::Command::new("chmod").arg("755").arg(bin.join("vade")).status().unwrap();
+        std::fs::write(dir.join("wanted"), "up m --sparks 4\n").unwrap();
+        let lost = r#"{"phase":"running","ready":false,"model":"m","checks":[{"name":"tunnel","ok":false}],"errors":["Vade needs attention. Run vade logs or vade doctor; use vade down before another start."]}"#;
+        let loading = r#"{"phase":"loading","ready":false,"model":"m","errors":[]}"#;
+        let once = |status: &str, since: &str| -> Vec<String> {
+            std::fs::write(dir.join("status"), status).unwrap();
+            let _ = std::fs::remove_file(dir.join("calls"));
+            std::process::Command::new("bash").args(["-c", SCRIPT, "keeper", "once"]).env("ORBIT_APP_KEEP", &dir).env("HOME", dir.join("home")).env("ORBIT_APP_SINCE_BOOT", since).env("PATH", "/usr/bin:/bin").status().unwrap();
+            std::fs::read_to_string(dir.join("calls")).unwrap_or_default().lines().map(str::to_string).collect()
+        };
+        // A model that loads: left alone.
+        assert_eq!(once(loading, "60"), ["status --json"]);
+        // Needs attention: the first minute only noted, the second stops it and starts it again.
+        assert_eq!(once(lost, "60"), ["status --json"]);
+        assert_eq!(once(lost, "60"), ["status --json", "down", "up m --sparks 4"]);
+        assert_eq!(std::fs::read_to_string(dir.join("comebacks")).unwrap().lines().count(), 1);
+        // Seen once, then well again: the note goes, nothing is done.
+        assert_eq!(once(lost, "60"), ["status --json"]);
+        assert_eq!(once(loading, "60"), ["status --json"]);
+        assert_eq!(once(lost, "60"), ["status --json"]);
+        // Long after the restart: left to the owner.
+        assert_eq!(once(lost, "4000"), ["status --json"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_minute_without_a_reading_is_not_counted_twice() {
         // 1000 written, a minute Vade was busy (written down as not ready, 0), back at 1000, then
         // 1200; a minute ready but without the counters (0); then the engine started again: 30.

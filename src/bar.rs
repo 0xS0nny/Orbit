@@ -43,6 +43,8 @@ pub struct Facts {
     pub model: String,
     pub ready: bool,
     pub phase: String,
+    /// Vade says the model is not healthy (see `run::Status::trouble`): not loading.
+    pub trouble: bool,
     /// False while the first look at the rack is still out.
     pub known: bool,
     pub sparks: Vec<Spark>,
@@ -118,6 +120,8 @@ pub fn status(f: &Facts) -> Value {
         format!("{name} is stopping")
     } else if on && f.ready {
         format!("{name} is running")
+    } else if on && f.trouble {
+        format!("{name} needs attention")
     } else if on {
         format!("{name} is loading")
     } else {
@@ -125,7 +129,7 @@ pub fn status(f: &Facts) -> Value {
     };
     json!({
         "set_up": true, "reachable": f.away.is_none(), "at": now(), "headline": headline,
-        "model": if on { name } else { String::new() }, "ready": on && f.ready, "loading": on && !f.ready && !stopping,
+        "model": if on { name } else { String::new() }, "ready": on && f.ready, "loading": on && !f.ready && !stopping && !f.trouble, "trouble": on && !f.ready && !stopping && f.trouble,
         "serving": serving, "writing": f.writing, "answering": if on { f.answering } else { 0 },
         "sparks": f.sparks.iter().map(|s| {
             // Short, as on the rack page: it fits beside the buttons in the panel.
@@ -143,10 +147,10 @@ fn record(f: &Facts, at_ms: u64, iso: &str) -> Value {
     let share = |x: f32| (f64::from(x).clamp(0.0, 1.0) * 100.0).round() / 100.0;
     let read: Vec<&crate::live::Reading> = f.sparks.iter().filter_map(|s| s.reading.as_ref()).collect();
     let on = running(f);
-    let n = f.sparks.iter().filter(|s| matches!(s.state, "serving" | "loading")).count().max(1);
+    let n = f.sparks.iter().filter(|s| matches!(s.state, "serving" | "loading" | "needs attention")).count().max(1);
     // The panel writes this line beside the name without shortening it: it has to be short by itself.
     let tier = if on {
-        format!("{}{} · {n} Spark{}", title(&f.model), if f.ready { "" } else { " loading" }, if n == 1 { "" } else { "s" })
+        format!("{}{} · {n} Spark{}", title(&f.model), if f.ready { "" } else if f.trouble { " needs attention" } else { " loading" }, if n == 1 { "" } else { "s" })
     } else {
         let free = f.sparks.iter().filter(|s| s.state != "away").count();
         format!("No model running · {free} Spark{} free", if free == 1 { "" } else { "s" })
@@ -249,6 +253,7 @@ pub fn status_cmd() {
         f.model = v["model"].as_str().unwrap_or("").to_string();
         f.phase = v["phase"].as_str().unwrap_or("").to_string();
         f.ready = v["ready"].as_bool().unwrap_or(false);
+        f.trouble = crate::run::trouble(v).is_some();
     }
     // What can be powered from here, as the app found it last, and what is there right now.
     let ways = crate::power::known();
@@ -400,7 +405,7 @@ mod tests {
 
     fn rack(model: &str, phase: &str, ready: bool) -> Facts {
         let spark = |name: &str, state| Spark { name: name.into(), address: String::new(), power: false, state, reading: Some(Reading { used: 30.0, total: 120.0, load: 50.0, heat: 40.0, watts: 20.0 }) };
-        Facts { locked: None, away: None, model: model.into(), phase: phase.into(), ready, known: true, sparks: vec![spark("a", "serving"), spark("b", "serving")], others: vec![("box".into(), "storage".into(), "10.0.0.3".into(), false, "here")], writing: 0.0, answering: 0 }
+        Facts { locked: None, away: None, model: model.into(), phase: phase.into(), ready, trouble: false, known: true, sparks: vec![spark("a", "serving"), spark("b", "serving")], others: vec![("box".into(), "storage".into(), "10.0.0.3".into(), false, "here")], writing: 0.0, answering: 0 }
     }
 
     #[test]
@@ -423,6 +428,10 @@ mod tests {
         assert_eq!(status(&rack("qwen", "loading", false))["headline"], "Qwen3.8 Flash-Next FP4-Local is loading");
         let s = status(&rack("qwen", "stopping", true));
         assert_eq!((s["headline"].as_str(), s["loading"].as_bool()), (Some("Qwen3.8 Flash-Next FP4-Local is stopping"), Some(false)));
+        // Vade says it is not healthy: not loading.
+        let s = status(&Facts { trouble: true, ..rack("qwen", "running", false) });
+        assert_eq!((s["headline"].as_str(), s["loading"].as_bool()), (Some("Qwen3.8 Flash-Next FP4-Local needs attention"), Some(false)));
+        assert_eq!(s["trouble"].as_bool(), Some(true));
     }
 
     #[test]
