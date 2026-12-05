@@ -878,7 +878,7 @@ impl Stage {
                 }
             }
             // The calm around the rack fades in over a wide margin: the field thins out gently, no hard edge.
-            Scene::Home => zones.push(Zone { rect: self.home_rect(), pad: 150.0, floor: 0.2 }),
+            Scene::Home => zones.push(Zone { rect: self.home_rect(), pad: 150.0, floor: 0.75 }),
             _ if self.framed() => {
                 zones.push(Zone { rect: self.stage_frame(), pad: 30.0, floor: 0.14 });
                 zones.push(Zone { rect: Rect { x: self.size.width * 0.2, y: 14.0, w: self.size.width * 0.6, h: STRIP_H }, pad: 40.0, floor: 0.25 });
@@ -3057,7 +3057,7 @@ impl Stage {
                 // A background that stands still — or one nobody is looking at — is drawn once
                 // more only when its colours or size change.
                 let drawn = (self.size, self.field.palette().bg, self.field.palette().ink3);
-                if (self.still || !self.focused) && self.field.time() > 4.0 && self.drawn == Some(drawn) {
+                if (self.still || !self.focused) && self.field.time() > 4.0 && self.drawn == Some(drawn) && !self.field.fading() {
                     self.field.tick(dt);
                 } else {
                     self.field.frame(dt);
@@ -3479,7 +3479,7 @@ impl Stage {
             }
             Msg::Background(style) => {
                 self.field.set_style(style);
-                // A background that stands still is drawn once more, in the new style.
+                // A background that stands still is drawn while it changes, then once more in the new style.
                 self.drawn = None;
                 let _ = std::fs::create_dir_all(rack::folder()).and_then(|_| std::fs::write(rack::folder().join("background"), style.word()));
                 let _ = std::fs::remove_file(rack::folder().join("matrix"));
