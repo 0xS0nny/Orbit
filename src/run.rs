@@ -22,21 +22,35 @@ pub struct Known {
     /// What stands between `vade up` and `--sparks`.
     pub up: &'static [&'static str],
     pub note: &'static str,
+    /// Vade's own name for its download, where its guide gives one (`vade pull ergo` also takes
+    /// the draft model beside the checkpoint); else the pinned `repo@revision`.
+    pub pull: &'static str,
 }
 
 impl Known {
+    /// What follows `vade pull`.
+    pub fn pull_words(&self) -> String {
+        if self.pull.is_empty() { format!("{}@{}", self.repo, self.revision) } else { self.pull.to_string() }
+    }
+
     /// Vade's own name for it, as its setup and its plan spell it.
     pub fn name(&self) -> String {
         self.repo.rsplit('/').next().unwrap_or("").to_lowercase()
     }
 }
 
-pub const KNOWN: [Known; 5] = [
-    Known { title: "Inkling 2 Small", repo: "thinkingmachines/Inkling-2-Small", revision: "885d78bfca61a7e9a498e33cfa7ad35850533b8c", gb: 393.5, sparks: &[4, 8], up: &["inkling-2-small"], note: "text and images, up to 1M context" },
-    Known { title: "Inkling 2 Mini", repo: "thinkingmachines/Inkling-2-Mini", revision: "b85c3cfa615fc413cc9af3379f491b963f3b586a", gb: 20.2, sparks: &[1, 2, 4], up: &["inkling"], note: "text and images" },
-    Known { title: "Qwen3.8 Flash-Next FP4-Local", repo: "nvidia/Qwen3.8-Flash-Next-FP4-Local", revision: "b9ce18a6887e18c089fdea8509a33e63429a3300", gb: 102.3, sparks: &[1, 2, 4], up: &["qwen"], note: "Vade's default model, text" },
-    Known { title: "Qwen3.8 Flash-Next FP8", repo: "Qwen/Qwen3.8-Flash-Next-FP8", revision: "236dfdf285828023ca3bcd3f37366c58a3469b13", gb: 185.6, sparks: &[2, 4], up: &["--fp8"], note: "text" },
-    Known { title: "GLM 5.3 Flash FP4-Local", repo: "nvidia/GLM-5.3-Flash-FP4-Local", revision: "76348ddb2be2e35e39ecfc00e75dc07703f4f3d5", gb: 177.5, sparks: &[2, 4], up: &[], note: "text" },
+pub const KNOWN: [Known; 7] = [
+    Known { title: "Inkling 2 Small", repo: "thinkingmachines/Inkling-2-Small", revision: "885d78bfca61a7e9a498e33cfa7ad35850533b8c", gb: 393.5, sparks: &[4, 8], up: &["inkling-2-small"], note: "text and images, up to 1M context", pull: "" },
+    Known { title: "Inkling 2 Mini", repo: "thinkingmachines/Inkling-2-Mini", revision: "b85c3cfa615fc413cc9af3379f491b963f3b586a", gb: 20.2, sparks: &[1, 2, 4], up: &["inkling"], note: "text and images", pull: "" },
+    Known { title: "Qwen3.8 Flash-Next FP4-Local", repo: "nvidia/Qwen3.8-Flash-Next-FP4-Local", revision: "b9ce18a6887e18c089fdea8509a33e63429a3300", gb: 102.3, sparks: &[1, 2, 4], up: &["qwen"], note: "Vade's default model, text", pull: "" },
+    Known { title: "Qwen3.8 Flash-Next FP8", repo: "Qwen/Qwen3.8-Flash-Next-FP8", revision: "236dfdf285828023ca3bcd3f37366c58a3469b13", gb: 185.6, sparks: &[2, 4], up: &["--fp8"], note: "text", pull: "" },
+    Known { title: "GLM 5.3 Flash FP4-Local", repo: "nvidia/GLM-5.3-Flash-FP4-Local", revision: "76348ddb2be2e35e39ecfc00e75dc07703f4f3d5", gb: 177.5, sparks: &[2, 4], up: &[], note: "text", pull: "" },
+    // Vade's help: "vade up qwen4" runs it on one Spark (built-in MTP 2, 262144 context, text and
+    // images); "--replicas N" for independent one-Spark copies; two Sparks wait for Vade 0.2.9.
+    Known { title: "Qwen4 35B-A3B FP8", repo: "Qwen/Qwen4-35B-A3B-FP8", revision: "7e689cc8aa1658cac9c3186dacd502852f312385", gb: 60.2, sparks: &[1], up: &["qwen4"], note: "text and images, 262k context", pull: "qwen4" },
+    // Vade's help: "vade pull ergo" on each of eight Sparks (the checkpoint and its Ergo-dspark
+    // draft, 6.5 GB), then "vade up ergo --sparks 8" from a controller.
+    Known { title: "Ergo", repo: "Amazon-FMR/Ergo", revision: "746d7568105afa62f08e88f7632cef007897e1be", gb: 626.1, sparks: &[8], up: &["ergo"], note: "text, up to 1M context, with its own draft model (6.5 GB more)", pull: "ergo" },
 ];
 
 /// A Spark as the head types it after `ssh`.
@@ -983,7 +997,7 @@ pub fn bench(shared: &Shared, c: &Ctx) {
 /// Gets a model's weights onto one Spark with Vade's own download: the pinned revision from
 /// the Hugging Face Hub, every file checked, an interrupted download continued.
 pub fn pull(shared: &Shared, c: &Ctx, k: &Known, spark: &Device) {
-    let Some(cmd) = vade(&format!("pull {}@{}", k.repo, k.revision)) else { return };
+    let Some(cmd) = vade(&format!("pull {}", k.pull_words())) else { return };
     // How far the download is, by the folder against the pinned size (what `vade pull` takes).
     // Files that are all there already are only checked: then no size is said.
     let dir = format!("~/models/{}", k.repo);
@@ -1003,7 +1017,7 @@ const HF_PULL: &str = include_str!("spark/hf-pull.py");
 fn vade_check(ssh: &str, to: &[Reach], k: &Known) -> String {
     let mut s = String::from("echo \"Vade checks the files on each Spark (if they are all there, it only reads them)…\"\n");
     for r in to {
-        s.push_str(&format!("{ssh} {} \"bash -lc 'vade pull {}@{} 2>&1 | tail -n 3'\" | sed 's/^/{}: /' &\n", r.name, k.repo, k.revision, r.device.name));
+        s.push_str(&format!("{ssh} {} \"bash -lc 'vade pull {} 2>&1 | tail -n 3'\" | sed 's/^/{}: /' &\n", r.name, k.pull_words(), r.device.name));
     }
     s.push_str("wait");
     s
@@ -1358,7 +1372,7 @@ mod tests {
     #[test]
     #[ignore]
     fn cable_script_for_a_real_ring() {
-        let k = Known { title: "test", repo: "orbit-test/cable-copy", revision: "0", gb: 0.0, sparks: &[1], up: &[], note: "" };
+        let k = Known { title: "test", repo: "orbit-test/cable-copy", revision: "0", gb: 0.0, sparks: &[1], up: &[], note: "", pull: "" };
         let chain: Vec<(Reach, String)> = [("spark-b2", "10.20.0.12"), ("spark-c3", "10.20.2.13"), ("spark-d4", "10.20.4.14")].iter().map(|(n, ip)| (reach(n), ip.to_string())).collect();
         std::fs::write(std::env::var("ORBIT_CABLE_SCRIPT").unwrap(), ring_copy_script(&k, &reach("spark-a1"), &chain, 29993, false)).unwrap();
     }
@@ -1379,6 +1393,16 @@ mod tests {
         assert!(up_words(&KNOWN[0], 4, &sparks, &[], "").is_none());
         assert!(up_words(&KNOWN[1], 1, &[reach("a; rm -rf x")], &[], "").is_none());
         assert_eq!(KNOWN[3].name(), "qwen3.8-flash-next-fp8");
+        // Qwen4 and Ergo as Vade's help gives them: the names its setup writes (from its own dry
+        // run: model = qwen4-35b-a3b-fp8), its download names, one Spark or eight.
+        let (q, e) = (&KNOWN[5], &KNOWN[6]);
+        assert_eq!((q.name().as_str(), q.pull_words().as_str(), e.name().as_str(), e.pull_words().as_str()), ("qwen4-35b-a3b-fp8", "qwen4", "ergo", "ergo"));
+        assert_eq!(KNOWN[1].pull_words(), "thinkingmachines/Inkling-2-Mini@b85c3cfa615fc413cc9af3379f491b963f3b586a");
+        assert_eq!(up_words(q, 1, &sparks, &[], "").unwrap().join(" "), "up qwen4 --sparks u@10.0.0.1");
+        assert!(!needs_point(q) && !needs_point(e) && up_words(e, 8, &sparks, &[], "").is_none());
+        let eight: Vec<Reach> = (1..=8).map(|i| reach(&format!("u@10.0.0.{i}"))).collect();
+        assert!(up_words(e, 8, &eight, &[], "").unwrap().join(" ").starts_with("up ergo --sparks u@10.0.0.1,u@10.0.0.2,"));
+        assert!(vade_check("ssh", &eight[..1], e).contains("vade pull ergo 2>&1"));
         assert!("up inkling --sparks u@10.0.0.1,spark-b --dry-run".split_whitespace().all(plain) && "pull org/name@abc123".split_whitespace().all(plain));
         assert!(!plain("a;b") && !plain("$(x)") && !plain("a'b") && !plain("a\"b") && !plain("`x`"));
         assert_eq!(planned_model(&["Launch plan: inkling-2-small".to_string()]), "inkling-2-small");
@@ -1399,7 +1423,7 @@ mod tests {
         assert_eq!(active("# HELP x\nvade_requests_active 2\nvade_requests_queued 9\n"), 2);
         assert_eq!(active(""), 0);
         let held = parse_held(r#"{"models":[{"name":"thinkingmachines/Inkling-2-Mini","repo":"thinkingmachines/Inkling-2-Mini","commit":"b85c3cfa615fc413cc9af3379f491b963f3b586a","support":{"state":"supported"}},{"name":"Qwen/Qwen3.8-Flash-Next-FP8","repo":"Qwen/Qwen3.8-Flash-Next-FP8","commit":"7fb48d70","support":{"state":"supported"}}]}"#);
-        assert_eq!(held, vec![Held::No, Held::Yes, Held::No, Held::Other, Held::No]);
+        assert_eq!(held, vec![Held::No, Held::Yes, Held::No, Held::Other, Held::No, Held::No, Held::No]);
         assert_eq!(plan_lines("Cable order: a - b.\n$ ssh x\n# private\nLaunch plan: m\n  Context 1\n"), vec!["Cable order: a - b.", "Launch plan: m", "  Context 1"]);
     }
 }
