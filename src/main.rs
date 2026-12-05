@@ -772,7 +772,7 @@ impl Stage {
             progress_done: None,
             plan: Arc::new(Mutex::new(None)),
             plan_at: None,
-            last_port: BTreeMap::new(),
+            last_port: ports_seen(),
             energy_typed: (String::new(), String::new(), "EUR".into()),
             energy_info: false,
             meter_open: false,
@@ -1429,15 +1429,19 @@ impl Stage {
         let news = self.news();
         // A CRS312 is drawn as its front really is: ether1-4, ether5-8, combo1-4, then the management port.
         // The port each device is on: as the switch sees it now, else where it was last seen.
-        let port_of = |d: &rack::Device| -> Option<String> {
-            plan.as_ref().and_then(|sw| sw.ports.iter().find(|p| !d.mac.is_empty() && p.macs.iter().any(|m| m.eq_ignore_ascii_case(&d.mac)))).map(|p| p.name.clone()).or_else(|| self.last_port.get(&d.address).cloned())
-        };
+        let port_of = |d: &rack::Device| self.port_of(d, plan.as_ref());
         let cabled: Vec<&rack::Device> = devices.iter().filter(|d| d.kind != "switch").collect();
-        // The front as it really is, where every device's port is known (else the plain front,
-        // with a jack of its own for each device whose port is not).
-        let front: Vec<(String, f32)> = if plan.as_ref().is_some_and(|sw| sw.mikrotik && sw.board.starts_with("CRS312")) && cabled.iter().all(|d| port_of(d).is_some()) {
-            let group = |g: f32, i: f32| 0.075 + g * 0.2 + i * 0.044;
-            (1..=4).map(|n| (format!("ether{n}"), group(0.0, n as f32 - 1.0))).chain((5..=8).map(|n| (format!("ether{n}"), group(1.0, n as f32 - 5.0)))).chain((1..=4).map(|n| (format!("combo{n}"), group(2.0, n as f32 - 1.0)))).chain([("ether9".to_string(), 0.765)]).collect()
+        // A CRS312's front as it really is, always: whether a device is on or off changes neither
+        // the front nor where the device stands. A combo port is drawn in the socket it uses.
+        let front: Vec<(String, f32, f32, bool)> = if plan.as_ref().is_some_and(|sw| sw.mikrotik && sw.board.starts_with("CRS312")) {
+            let in_cage = |name: &str| plan.as_ref().is_some_and(|sw| sw.ports.iter().any(|p| p.name == name && p.sfp));
+            map::CRS312_RJ45
+                .iter()
+                .map(|(name, share)| match map::CRS312_CAGES.iter().find(|(n, ..)| n == name).filter(|_| in_cage(name)) {
+                    Some((_, at, dy)) => (name.to_string(), *at, *dy, true),
+                    None => (name.to_string(), *share, map::ROW, false),
+                })
+                .collect()
         } else {
             vec![]
         };
@@ -1446,7 +1450,7 @@ impl Stage {
         // Each device's jack, by address.
         let mut jack_of: BTreeMap<String, usize> = BTreeMap::new();
         let jacks: Vec<map::Jack> = if front.is_empty() {
-            let mut jacks: Vec<map::Jack> = plan.iter().flat_map(|sw| sw.ports.iter()).map(|p| map::Jack { name: p.name.clone(), rate: p.rate.clone(), others: p.macs.iter().filter(|m| !known(m)).count(), new_sparks: new_sparks(&p.macs), at: None, linked: true }).collect();
+            let mut jacks: Vec<map::Jack> = plan.iter().flat_map(|sw| sw.ports.iter()).map(|p| map::Jack { name: p.name.clone(), rate: p.rate.clone(), others: p.macs.iter().filter(|m| !known(m)).count(), new_sparks: new_sparks(&p.macs), at: None, linked: true, dy: 0.0, cage: false }).collect();
             if switch_name.is_some() {
                 for d in &cabled {
                     match port_of(d) {
@@ -1454,14 +1458,14 @@ impl Stage {
                         Some(name) => match jacks.iter().position(|j| j.name == name) {
                             Some(k) => _ = jack_of.insert(d.address.clone(), k),
                             None => {
-                                jacks.push(map::Jack { name, rate: String::new(), others: 0, new_sparks: 0, at: None, linked: false });
+                                jacks.push(map::Jack { name, rate: String::new(), others: 0, new_sparks: 0, at: None, linked: false, dy: 0.0, cage: false });
                                 jack_of.insert(d.address.clone(), jacks.len() - 1);
                             }
                         },
                         // A device whose port is not known (it does not say, the switch does not
                         // either): still cabled, to a jack of its own, lit while it answers.
                         None => {
-                            jacks.push(map::Jack { name: String::new(), rate: String::new(), others: 0, new_sparks: 0, at: None, linked: !off(d) });
+                            jacks.push(map::Jack { name: String::new(), rate: String::new(), others: 0, new_sparks: 0, at: None, linked: !off(d), dy: 0.0, cage: false });
                             jack_of.insert(d.address.clone(), jacks.len() - 1);
                         }
                     }
@@ -1469,7 +1473,7 @@ impl Stage {
             }
             jacks
         } else {
-            front.iter().map(|(name, at)| map::Jack { name: name.clone(), rate: port(name).map(|p| p.rate.clone()).unwrap_or_default(), others: port(name).map_or(0, |p| p.macs.iter().filter(|m| !known(m)).count()), new_sparks: port(name).map_or(0, |p| new_sparks(&p.macs)), at: Some(*at), linked: port(name).is_some() }).collect()
+            front.iter().map(|(name, at, dy, cage)| map::Jack { name: name.clone(), rate: port(name).map(|p| p.rate.clone()).unwrap_or_default(), others: port(name).map_or(0, |p| p.macs.iter().filter(|m| !known(m)).count()), new_sparks: port(name).map_or(0, |p| new_sparks(&p.macs)), at: Some(*at), linked: port(name).is_some(), dy: *dy, cage: *cage }).collect()
         };
         let mut units: Vec<map::Unit> = devices
             .iter()
@@ -3017,11 +3021,16 @@ impl Stage {
                 let plan = self.plan.lock().unwrap().clone();
                 let board = plan.as_ref().filter(|s| s.mikrotik).map(|s| s.board.clone()).unwrap_or_default();
                 // The port each device was last seen on: a device that is off keeps its cable there.
+                // Kept in the app's folder, so a device that is off keeps its place after a restart too.
                 if let (Some(sw), Some(rack)) = (&plan, &self.rack) {
+                    let before = self.last_port.clone();
                     for d in rack.device.iter().filter(|d| !d.mac.is_empty()) {
                         if let Some(p) = sw.ports.iter().find(|p| p.macs.iter().any(|m| m.eq_ignore_ascii_case(&d.mac))) {
                             self.last_port.insert(d.address.clone(), p.name.clone());
                         }
+                    }
+                    if self.last_port != before {
+                        keep_ports(&self.last_port);
                     }
                 }
                 if let (Some(named), Some(rack)) = (rack::switch_name(&board), &mut self.rack) {
@@ -5018,6 +5027,12 @@ impl Stage {
         column![cables, row_].spacing(if large { 6 } else { 2 }).align_x(Alignment::Center).into()
     }
 
+    /// The switch port a device is plugged into: where the switch sees it now, else where it was
+    /// last seen (kept while it is off, and across restarts of the app).
+    fn port_of(&self, d: &rack::Device, plan: Option<&switch::Switch>) -> Option<String> {
+        plan.and_then(|sw| sw.ports.iter().find(|p| !d.mac.is_empty() && p.macs.iter().any(|m| m.eq_ignore_ascii_case(&d.mac)))).map(|p| p.name.clone()).or_else(|| self.last_port.get(&d.address).cloned())
+    }
+
     /// The devices in the order of the switch jacks they are plugged into, as the rack page draws
     /// them (a CRS312 by its real front: ether1-4, 5-8, combo1-4, the management port).
     fn jack_order(&self) -> Vec<String> {
@@ -5028,11 +5043,8 @@ impl Stage {
             sw.ports.iter().map(|p| p.name.clone()).collect()
         };
         let devices = self.rack.as_ref().map(|r| r.device.clone()).unwrap_or_default();
-        let mut out: Vec<(usize, String)> = devices
-            .iter()
-            .filter(|d| !d.mac.is_empty())
-            .filter_map(|d| names.iter().position(|n| sw.ports.iter().any(|p| p.name == *n && p.macs.iter().any(|m| m.eq_ignore_ascii_case(&d.mac)))).map(|i| (i, d.address.clone())))
-            .collect();
+        // Where it is seen now, else where it was last seen: a device that is off keeps its place.
+        let mut out: Vec<(usize, String)> = devices.iter().filter_map(|d| self.port_of(d, Some(&sw)).and_then(|port| names.iter().position(|n| *n == port)).map(|i| (i, d.address.clone()))).collect();
         out.sort();
         out.into_iter().map(|(_, a)| a).collect()
     }
@@ -7131,6 +7143,15 @@ const ZOOM_ROOM: f32 = 760.0;
 
 /// A look at a device that failed because it did not answer (off, starting, or not on the network),
 /// as against one that found something wrong there.
+/// The switch port each device was last seen on, by address: one `address port` a line, in the app's folder.
+fn ports_seen() -> BTreeMap<String, String> {
+    std::fs::read_to_string(rack::folder().join("switch-ports")).unwrap_or_default().lines().filter_map(|l| l.split_once(' ')).map(|(a, p)| (a.trim().to_string(), p.trim().to_string())).filter(|(a, p)| !a.is_empty() && !p.is_empty()).collect()
+}
+
+fn keep_ports(ports: &BTreeMap<String, String>) {
+    let _ = std::fs::write(rack::folder().join("switch-ports"), ports.iter().map(|(a, p)| format!("{a} {p}\n")).collect::<String>());
+}
+
 fn silent(s: &engine::State) -> bool {
     matches!(s, engine::State::Failed(why) if why.starts_with("The app cannot"))
 }
