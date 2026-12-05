@@ -7216,6 +7216,8 @@ fn main() -> iced::Result {
         Some("uninstall" | "--uninstall") => std::process::exit(uninstall::cli(&args[1..])),
         Some("--power") => std::process::exit(bar::power_cmd(args.get(1).map_or("", String::as_str), args.get(2).map_or("", String::as_str))),
         Some("--shell") => std::process::exit(bar::shell_cmd(args.get(1).map_or("", String::as_str))),
+        // The bar's >_ and make icons: a coding agent on the rack's model, in a terminal.
+        Some("--agent") => std::process::exit(term::agent_cmd(args.get(1).map_or("", String::as_str))),
         None if bar::forward("open") => return Ok(()),
         Some("--scan") => {
             scan_cmd();

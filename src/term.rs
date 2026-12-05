@@ -73,6 +73,37 @@ pub fn open(head: &Device, words: &str) -> Result<(), String> {
     spawn(&argv(head, words))
 }
 
+/// The line a terminal runs for `orbit code`: in your home folder, this very program, the agent,
+/// and what goes to it.
+fn agent_line(me: &str, agent: &str, more: &[String]) -> String {
+    let words: Vec<String> = std::iter::once(agent.to_string()).chain(more.iter().cloned()).map(|w| quoted(&w)).collect();
+    format!("cd ~ && {} code {}; {PAUSE}", quoted(me), words.join(" "))
+}
+
+/// The bar's >_ and make icons (`orbit-app --agent [theme|plugin|app|game]`): Omarchy's default
+/// agent, when Orbit can start it, on the rack's model, in a terminal in your home folder; with a
+/// kind, asked to make one in Omarchy's own words, as the Agents panel's make icons ask.
+pub fn agent_cmd(kind: &str) -> i32 {
+    let agent = crate::code::default_agent();
+    let more = match kind {
+        "" => Vec::new(),
+        k => match crate::code::make_prompt(k) {
+            Some(p) => crate::code::prompt_args(agent, p),
+            None => {
+                eprintln!("Orbit makes a theme, a plugin, an app or a game.");
+                return 2;
+            }
+        },
+    };
+    match spawn(&["bash".into(), "-lc".into(), agent_line(&crate::updates::exe(), agent, &more)]) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 fn spawn(run: &[String]) -> Result<(), String> {
     // The desktop's chosen terminal first, then the common ones by name.
     for (term, flag) in [("xdg-terminal-exec", None), ("foot", None), ("alacritty", Some("-e")), ("kitty", None), ("ghostty", Some("-e")), ("gnome-terminal", Some("--")), ("konsole", Some("-e")), ("xterm", Some("-e"))] {
@@ -107,5 +138,11 @@ mod tests {
             }
         }
         assert!(open(&head, "chat; rm -rf x").is_err());
+        // The bar's make icons: the prompt reaches the agent whole, quotes and all.
+        let p = crate::code::make_prompt("game").unwrap();
+        let line = agent_line("/home/u/.local/bin/orbit-app", "claude", &crate::code::prompt_args("claude", p));
+        assert!(line.starts_with("cd ~ && '/home/u/.local/bin/orbit-app' code 'claude' '--' 'Make me a new game"));
+        let out = std::process::Command::new("bash").args(["-c", &format!("printf '%s\\n' {}", line.split(" code ").nth(1).unwrap().split("; echo").next().unwrap())]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).lines().nth(2), Some(p));
     }
 }
