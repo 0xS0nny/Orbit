@@ -58,6 +58,12 @@ pub struct Status {
     /// Vade could not check every Spark: another of its operations held one ("Retry shortly").
     /// Its `ready` is then no answer either way.
     pub unsure: bool,
+    /// Vade says the model is not healthy (its `errors`, other than a Spark busy for a moment):
+    /// it is not loading, and waiting does not help; Vade's advice is to stop it before it is
+    /// started again. Its first error, and whether the failed check is the head's connection to
+    /// the Sparks (it does not come back when the head restarts while the Sparks keep running).
+    pub trouble: String,
+    pub tunnel: bool,
     /// Requests the engine is answering right now, by its own count.
     pub active: u32,
     /// The engine's own counters (`/metrics`): requests waiting, answers finished, tokens read
@@ -282,7 +288,18 @@ fn parse_status(text: &str) -> Option<Status> {
     let word = |k: &str| v[k].as_str().unwrap_or("").to_string();
     let servers = v["server_sets"].as_array().map_or(0, |a| a.len());
     let unsure = busy(&v);
-    Some(Status { phase: word("phase"), ready: v["ready"].as_bool().unwrap_or(false), model: word("model"), endpoint: word("endpoint"), copies: if servers > 1 { servers } else { 0 }, unsure, ..Status::default() })
+    let trouble = trouble(&v).unwrap_or_default();
+    let tunnel = !trouble.is_empty() && v["checks"].as_array().is_some_and(|c| c.iter().any(|c| c["name"].as_str() == Some("tunnel") && c["ok"].as_bool() == Some(false)));
+    Some(Status { phase: word("phase"), ready: v["ready"].as_bool().unwrap_or(false), model: word("model"), endpoint: word("endpoint"), copies: if servers > 1 { servers } else { 0 }, unsure, trouble, tunnel, ..Status::default() })
+}
+
+/// Vade's first error when it says the model is not healthy; none while a Spark was only busy
+/// with another of its operations (that passes by itself).
+pub fn trouble(v: &serde_json::Value) -> Option<String> {
+    if busy(v) {
+        return None;
+    }
+    v["errors"].as_array()?.iter().filter_map(|e| e.as_str()).map(str::trim).find(|e| !e.is_empty()).map(str::to_string)
 }
 
 /// Whether Vade's status says one of its Sparks was busy with another of its operations.
@@ -1187,7 +1204,21 @@ mod tests {
         assert_eq!(parse_status(r#"{"phase":"stopped"}"#).unwrap().copies, 0);
         let busy = r#"{"phase":"running","ready":false,"model":"inkling-2-mini","errors":["spark-e221: Another vade operation is using this machine. Retry shortly."]}"#;
         assert!(parse_status(busy).unwrap().unsure && !parse_status(two).unwrap().unsure);
+        assert!(parse_status(busy).unwrap().trouble.is_empty() && parse_status(two).unwrap().trouble.is_empty());
         assert!(std::process::Command::new("bash").args(["-n", "-c", &status_cmd()]).status().unwrap().success());
+    }
+
+    #[test]
+    fn a_model_vade_says_needs_attention_is_not_loading() {
+        // Vade 0.2.8 after the head restarted while the Sparks kept the model: the engine runs on
+        // every Spark, the head's tunnel to it is gone, and Vade asks for a stop before a start.
+        let lost = r#"{"schema":"vade.status.v1","phase":"running","ready":false,"model":"inkling-2-small","endpoint":"http://localhost:18080/v1","ranks":[{"name":"a","attempted":true,"alive":true}],"checks":[{"name":"process_identity","target":"a","ok":true,"error":null},{"name":"tunnel","target":"localhost","ok":false,"error":null},{"name":"health","target":"localhost","ok":false,"error":null}],"errors":["Vade needs attention. Run vade logs or vade doctor; use vade down before another start."]}"#;
+        let s = parse_status(lost).unwrap();
+        assert!(s.tunnel && !s.ready && !s.unsure && s.trouble.starts_with("Vade needs attention"));
+        // Unhealthy for another reason: trouble, but not the tunnel.
+        let other = r#"{"phase":"running","ready":false,"model":"m","checks":[{"name":"health","target":"localhost","ok":false}],"errors":["spark-a: engine exited"]}"#;
+        let s = parse_status(other).unwrap();
+        assert!(!s.tunnel && s.trouble == "spark-a: engine exited");
     }
 
     #[test]
