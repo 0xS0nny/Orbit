@@ -129,7 +129,7 @@ pub fn status(f: &Facts) -> Value {
     };
     json!({
         "set_up": true, "reachable": f.away.is_none(), "at": now(), "headline": headline,
-        "model": if on { name } else { String::new() }, "ready": on && f.ready, "loading": on && !f.ready && !stopping && !f.trouble,
+        "model": if on { name } else { String::new() }, "ready": on && f.ready, "loading": on && !f.ready && !stopping && !f.trouble, "trouble": on && !f.ready && !stopping && f.trouble,
         "serving": serving, "writing": f.writing, "answering": if on { f.answering } else { 0 },
         "sparks": f.sparks.iter().map(|s| {
             // Short, as on the rack page: it fits beside the buttons in the panel.
@@ -431,6 +431,7 @@ mod tests {
         // Vade says it is not healthy: not loading.
         let s = status(&Facts { trouble: true, ..rack("qwen", "running", false) });
         assert_eq!((s["headline"].as_str(), s["loading"].as_bool()), (Some("Qwen3.8 Flash-Next FP4-Local needs attention"), Some(false)));
+        assert_eq!(s["trouble"].as_bool(), Some(true));
     }
 
     #[test]

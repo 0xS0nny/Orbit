@@ -373,12 +373,13 @@ Panel {
               key: "model"
               glyph: "󰚩"
               name: root.status.model
-              detail: root.status.loading === true ? "Loading"
+              detail: root.status.trouble === true ? "Needs attention  ·  click to see"
+                : root.status.loading === true ? "Loading"
                 : (Number(root.status.serving) > 0 ? root.status.serving + (Number(root.status.serving) === 1 ? " Spark" : " Sparks") : "Running")
                   + (root.doing !== "" ? "  ·  " + root.doing : "") + "  ·  click to chat"
               canStop: true
               onStop: root.stop()
-              onActivated: root.show(root.status.ready === true ? "chat" : "models")
+              onActivated: root.show(root.status.ready === true ? "chat" : root.status.trouble === true ? "rack" : "models")
             }
             Entry {
               visible: !root.running && String(root.status.locked || "") === ""
