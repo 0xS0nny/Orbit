@@ -9,7 +9,7 @@ set -e
 cd "$(dirname "$0")"
 HERE="$PWD"
 . "$HERE/desktop-bits.sh"
-BIN="$HOME/.local/bin"; APPS="$HOME/.local/share/applications"; ICONS="$HOME/.local/share/icons/hicolor/scalable/apps"
+BIN="$HOME/.local/bin"; APPS="$HOME/.local/share/applications"; ICONS="$HOME/.local/share/icons/hicolor/256x256/apps"
 if [ "${1:-}" = "--remove" ]; then
   # Everything of Orbit's on this computer (the same list as `orbit uninstall --here`). Orbit's parts on the
   # rack's devices stay: remove those first with `orbit uninstall` (or Setup -> Uninstall in the app).
@@ -21,7 +21,14 @@ mkdir -p "$BIN" "$APPS" "$ICONS"
 install -m 755 orbit-app "$BIN/orbit-app.new" && mv -f "$BIN/orbit-app.new" "$BIN/orbit-app"
 # The launcher starts this program by its place: a package's older copy in /usr/bin would come first by name.
 sed "s|^Exec=orbit-app\$|Exec=\"$BIN/orbit-app\"|" orbit-app.desktop > "$APPS/orbit-app.desktop.new" && chmod 644 "$APPS/orbit-app.desktop.new" && mv -f "$APPS/orbit-app.desktop.new" "$APPS/orbit-app.desktop"
-install -m 644 orbit-app.svg "$ICONS/orbit-app.svg"
+# Its own icon where Omarchy's web apps keep theirs: the scalable place is left to the icon style
+# Omarchy draws (Papercraft, Arcade), which takes no icon of an app's own there. An older Orbit's
+# own svg there goes (a link would be Omarchy's drawing, and stays).
+install -m 644 orbit-app.png "$ICONS/orbit-app.png"
+OLD="$HOME/.local/share/icons/hicolor/scalable/apps/orbit-app.svg"
+[ -f "$OLD" ] && [ ! -L "$OLD" ] && rm -f "$OLD"
+icon_styles_install
+command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q "$APPS" 2>/dev/null || true
 # The short name `orbit` (orbit code, orbit help), where no other program has that name.
 if [ -L "$BIN/orbit" ] && [ "$(readlink "$BIN/orbit")" = orbit-app ]; then :

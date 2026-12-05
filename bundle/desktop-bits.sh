@@ -23,6 +23,33 @@ P
   return 0
 }
 
+# Orbit's icon in Omarchy's icon styles (Original is every app's own icon): a set of the user's with a
+# built-in set's name is laid over it icon by icon, so Orbit's drawing for each style goes there, and
+# the style in use is drawn again in the theme's colours.
+STYLES="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/icons"
+icon_styles_install() {
+  command -v omarchy-theme-set-icons >/dev/null 2>&1 && [ -d "$HERE/omarchy-icons" ] || return 0
+  for set in "$HERE"/omarchy-icons/*; do
+    [ -f "$set/orbit-app.svg.tpl" ] || continue
+    mkdir -p "$STYLES/${set##*/}" && install -m 644 "$set/orbit-app.svg.tpl" "$STYLES/${set##*/}/orbit-app.svg.tpl"
+  done
+  omarchy-theme-set-icons >/dev/null 2>&1 || true
+  return 0
+}
+
+icon_styles_remove() {
+  gone=0
+  for f in "$STYLES"/*/orbit-app.svg.tpl; do
+    [ -f "$f" ] || continue
+    rm -f "$f" && gone=1 && echo "removed $f"
+    rmdir "${f%/*}" 2>/dev/null
+  done
+  rmdir "$STYLES" 2>/dev/null
+  # Drawn again without Orbit: its drawing and the link to it go.
+  [ "$gone" = 1 ] && command -v omarchy-theme-set-icons >/dev/null 2>&1 && { omarchy-theme-set-icons >/dev/null 2>&1 || true; }
+  return 0
+}
+
 desktop_bits_install() {
   old_name_remove
   command -v omarchy >/dev/null 2>&1 || return 0
@@ -97,14 +124,16 @@ orbit_app_remove_here() {
       [ -x "$b" ] && "$b" --quit >/dev/null 2>&1 && { i=0; while [ -S "$OR/orbit-app.sock" ] && [ $i -lt 40 ]; do sleep 0.25; i=$((i + 1)); done; break; }
     done
   fi
-  for f in "$OB/orbit-app" "$OB/orbit-app.new" "$OA/orbit-app.desktop" "$OA/orbit-app.desktop.new" "$OI/orbit-app.svg"; do
+  icon_styles_remove
+  O2="$HOME/.local/share/icons/hicolor/256x256/apps"
+  for f in "$OB/orbit-app" "$OB/orbit-app.new" "$OA/orbit-app.desktop" "$OA/orbit-app.desktop.new" "$OI/orbit-app.svg" "$O2/orbit-app.png"; do
     [ -e "$f" ] && rm -f "$f" && echo "removed $f"
   done
   [ -L "$OB/orbit" ] && [ "$(readlink "$OB/orbit")" = orbit-app ] && rm -f "$OB/orbit" && echo "removed $OB/orbit (the short name)"
   command -v update-desktop-database >/dev/null 2>&1 && { update-desktop-database -q "$OA" 2>/dev/null || true; }
   # The folders the installer made for these, where nothing else is in them now (rmdir takes empty ones only).
   [ -d "$OA" ] && [ -z "$(ls -A "$OA" 2>/dev/null | grep -vx 'mimeinfo.cache')" ] && rm -f "$OA/mimeinfo.cache"
-  for d in "$OI" "${OI%/apps}" "${OI%/scalable/apps}" "$HOME/.local/share/icons" "$OA"; do rmdir "$d" 2>/dev/null; done
+  for d in "$OI" "${OI%/apps}" "$O2" "${O2%/apps}" "${OI%/scalable/apps}" "$HOME/.local/share/icons" "$OA"; do rmdir "$d" 2>/dev/null; done
   [ -d "$PLUGINS/orbit-app.bar" ] && echo "removed $PLUGINS/orbit-app.bar (the bar widget)"
   desktop_bits_remove
   old_name_remove

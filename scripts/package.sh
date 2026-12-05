@@ -47,8 +47,9 @@ fi
 D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
 mkdir "$D/$NAME"
 install -m 755 "$BIN" "$D/$NAME/orbit-app"
-cp bundle/install.sh bundle/desktop-bits.sh bundle/orbit-app.desktop bundle/orbit-app.svg bundle/orbit-app-mark.svg bundle/orbit-app-mark-light.svg NOTICE LICENSE "$D/$NAME/"
+cp bundle/install.sh bundle/desktop-bits.sh bundle/orbit-app.desktop bundle/orbit-app.svg bundle/orbit-app.png bundle/orbit-app-mark.svg bundle/orbit-app-mark-light.svg NOTICE LICENSE "$D/$NAME/"
 cp docs/guide.md "$D/$NAME/README.md"
 cp -r bar-plugin/orbit-app.bar "$D/$NAME/orbit-app.bar"
+cp -r bundle/omarchy-icons "$D/$NAME/omarchy-icons"
 tar -C "$D" -czf "$OUT" "$NAME"
 echo "$OUT"
