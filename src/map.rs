@@ -50,7 +50,41 @@ pub struct Jack {
     /// app knows), and whether a cable with a link is in it.
     pub at: Option<f32>,
     pub linked: bool,
+    /// On a known front: its height from the middle of the front (an upper or lower row), and
+    /// whether it is an SFP+ cage rather than an RJ45 socket.
+    pub dy: f32,
+    pub cage: bool,
 }
+
+/// A CRS312-4C+8XG's front as MikroTik's photo shows it, by share of its width from the left
+/// (the rack ears left out): ether1-4, ether5-8, the combo ports' RJ45 sockets 1T-4T, then their
+/// SFP+ cages as a block of four (2F 4F above, 1F 3F below), the console above MGMT (ether9),
+/// the reset button, USB and the LEDs, and the maker's words on the right.
+pub const CRS312_RJ45: [(&str, f32); 13] = [
+    ("ether1", 0.051),
+    ("ether2", 0.086),
+    ("ether3", 0.121),
+    ("ether4", 0.156),
+    ("ether5", 0.202),
+    ("ether6", 0.237),
+    ("ether7", 0.272),
+    ("ether8", 0.307),
+    ("combo1", 0.357),
+    ("combo2", 0.392),
+    ("combo3", 0.428),
+    ("combo4", 0.463),
+    ("ether9", 0.597),
+];
+/// The RJ45 row sits low on the front, as the sockets do under the printed pattern.
+pub const ROW: f32 = 5.0;
+/// Each combo port's SFP+ cage: its share and its height from the middle.
+pub const CRS312_CAGES: [(&str, f32, f32); 4] = [("combo1", 0.515, 6.0), ("combo2", 0.515, -7.0), ("combo3", 0.550, 6.0), ("combo4", 0.550, -7.0)];
+const CONSOLE: (f32, f32) = (0.597, -9.0);
+const RESET: f32 = 0.627;
+const USB: f32 = 0.647;
+const LEDS: f32 = 0.667;
+/// Where the name stands: the free right end, where the maker's words are.
+const NAME_AT: f32 = 0.72;
 
 pub struct Map<M> {
     pub pal: Palette,
@@ -205,7 +239,7 @@ impl<M> canvas::Program<M> for Map<M> {
             if known_front {
                 // Its name on the free right end of the front, where the maker's mark is: in the room
                 // that is left there, which a narrow window makes small.
-                let x = r.x + r.width * 0.83;
+                let x = r.x + r.width * NAME_AT;
                 let room = r.x + r.width - 8.0 - x;
                 let (name, name_size) = fit(name, room, 12.0);
                 let (said, said_size) = fit(if self.switch_off && wide(said, 10.5) > room { "offline" } else { said }, room, 10.5);
@@ -219,10 +253,37 @@ impl<M> canvas::Program<M> for Map<M> {
             // neighbours do not run into each other.
             let labelled: Vec<(f32, f32)> = jacks.iter().zip(&l.jacks).filter(|(j, _)| j.linked).map(|(j, at)| (at.x, wide(&j.rate.replace("bps", ""), 1.0))).collect();
             let rate_size = labelled.windows(2).map(|w| ((w[1].0 - w[0].0).abs() - 3.0) / ((w[0].1 + w[1].1) / 2.0)).fold(9.5f32, f32::min).max(6.5);
+            // On a known front: the sockets as small as their neighbours leave room for.
+            let socket = (r.width * 0.035 - 3.0).clamp(7.0, 13.0);
+            let mid = r.y + r.height / 2.0;
+            if known_front {
+                // What stands on the front besides the jacks: every combo port's other socket (the
+                // RJ45 one, and the four SFP+ cages), the console, the reset button, USB, the LEDs.
+                let faint = rgb(p.ink1, a);
+                for (_, share) in CRS312_RJ45.iter().filter(|(n, _)| n.starts_with("combo")) {
+                    let at = Point::new(r.x + r.width * share, mid + ROW);
+                    f.stroke(&Path::rounded_rectangle(Point::new(at.x - socket / 2.0, at.y - socket * 0.46), Size::new(socket, socket * 0.92), 2.0.into()), Stroke::default().with_color(faint).with_width(1.0));
+                }
+                for (_, share, dy) in CRS312_CAGES {
+                    let at = Point::new(r.x + r.width * share, mid + dy);
+                    f.stroke(&Path::rectangle(Point::new(at.x - socket * 0.6, at.y - 4.0), Size::new(socket * 1.2, 8.0)), Stroke::default().with_color(faint).with_width(1.0));
+                }
+                let at = Point::new(r.x + r.width * CONSOLE.0, mid + CONSOLE.1);
+                f.stroke(&Path::rounded_rectangle(Point::new(at.x - socket / 2.0, at.y - socket * 0.4), Size::new(socket, socket * 0.8), 2.0.into()), Stroke::default().with_color(faint).with_width(1.0));
+                f.fill(&Path::circle(Point::new(r.x + r.width * RESET, mid + ROW), 1.6), rgb(p.ink1, a));
+                f.stroke(&Path::rectangle(Point::new(r.x + r.width * USB - 2.5, mid + ROW - 5.0), Size::new(5.0, 10.0)), Stroke::default().with_color(rgb(p.ink1, a)).with_width(1.0));
+                for i in 0..4 {
+                    f.fill(&Path::circle(Point::new(r.x + r.width * LEDS, mid - 9.0 + i as f32 * 5.5), 1.2), rgb(if self.switch_off { p.ink1 } else if i == 0 { p.ink3 } else { p.ink1 }, a));
+                }
+            }
             for (k, (jack, at)) in jacks.iter().zip(&l.jacks).enumerate() {
                 let used = self.units.iter().any(|u| u.jack == Some(k));
-                let (w, h) = if known_front { (13.0, 12.0) } else { (18.0, 14.0) };
-                let at = Point::new(at.x, if known_front { r.y + r.height / 2.0 } else { at.y });
+                let (w, h) = match (known_front, jack.cage) {
+                    (true, true) => (socket * 1.2, 8.0),
+                    (true, false) => (socket, socket * 0.92),
+                    _ => (18.0, 14.0),
+                };
+                let at = Point::new(at.x, if known_front { mid + jack.dy } else { at.y });
                 f.fill(&Path::rounded_rectangle(Point::new(at.x - w / 2.0, at.y - h / 2.0), Size::new(w, h), 2.0.into()), rgb(p.bg, a));
                 f.stroke(&Path::rounded_rectangle(Point::new(at.x - w / 2.0, at.y - h / 2.0), Size::new(w, h), 2.0.into()), Stroke::default().with_color(rgb(if used { p.ink3 } else if jack.linked { p.muted } else { p.ink1 }, a)).with_width(1.0));
                 if jack.linked {
@@ -246,7 +307,7 @@ impl<M> canvas::Program<M> for Map<M> {
             }
             if known_front {
                 // The groups as printed on the front.
-                for (label, share) in [("1–4", 0.141), ("5–8", 0.341), ("combo 1–4", 0.541), ("mgmt", 0.765)] {
+                for (label, share) in [("1–4", 0.103), ("5–8", 0.254), ("combo 1–4", 0.453), ("mgmt", 0.597)] {
                     words(&mut f, label, Point::new(r.x + r.width * share, r.y - 13.0), 9.5, rgb(p.faint, a));
                 }
             }
@@ -257,8 +318,8 @@ impl<M> canvas::Program<M> for Map<M> {
             let hot = over.as_deref() == Some(u.address.as_str());
             let foot = Point::new(r.center_x(), r.y + r.height + 58.0);
             if let Some((_, jacks)) = &self.switch {
-                let to = u.jack.and_then(|j| l.jacks.get(j)).map(|at| Point::new(at.x, if jacks.iter().any(|j| j.at.is_some()) { l.panel.y + l.panel.height / 2.0 - 6.0 } else { at.y - 7.0 }));
-                let _ = jacks;
+                // Into the top of its socket: on a known front, the row it is in.
+                let to = u.jack.and_then(|j| Some((l.jacks.get(j)?, jacks.get(j)?))).map(|(at, jack)| Point::new(at.x, if jack.at.is_some() { l.panel.y + l.panel.height / 2.0 + jack.dy - if jack.cage { 4.0 } else { 6.0 } } else { at.y - 7.0 }));
                 if let Some(to) = to {
                     let mid = foot.y + (to.y - foot.y) * 0.5;
                     let (b0, c0) = (Point::new(foot.x, mid), Point::new(to.x, mid));

@@ -17,6 +17,8 @@ pub struct Port {
     pub rate: String,
     /// Network cards seen on it.
     pub macs: Vec<String>,
+    /// A combo port whose SFP+ cage is the one in use (RouterOS's `combo-state`), not its RJ45 socket.
+    pub sfp: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -39,13 +41,22 @@ const ASK: &str = "/interface ethernet monitor [find where running] once; /inter
 fn parse(text: &str) -> Switch {
     let mut sw = Switch { mikrotik: true, ..Switch::default() };
     let (mut names, mut rates): (Vec<String>, Vec<String>) = (vec![], vec![]);
+    // Where each port's column starts: `combo-state` has words under the combo ports only.
+    let mut columns: Vec<usize> = vec![];
+    let mut sfp: Vec<String> = vec![];
     let mut seen: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for line in text.lines() {
         let line = line.trim();
         if let Some((key, rest)) = line.split_once(": ") {
             let words = || rest.split_whitespace().map(str::to_string).collect::<Vec<_>>();
             match key.trim() {
-                "name" => names = words(),
+                "name" => {
+                    names = words();
+                    // Each column's start, counted from where the values start (the keys are right-aligned).
+                    columns = rest.char_indices().filter(|(i, c)| !c.is_whitespace() && (*i == 0 || rest[..*i].ends_with(' '))).map(|(i, _)| i).collect();
+                }
+                // The word that starts right at each column; none where the column is empty.
+                "combo-state" => sfp = columns.iter().map(|&c| rest.get(c..).filter(|r| r.starts_with(|ch: char| !ch.is_whitespace()) && (c == 0 || rest[..c].ends_with(' '))).and_then(|r| r.split_whitespace().next()).unwrap_or("").to_string()).collect(),
                 "rate" => rates = words(),
                 "version" => sw.version = rest.split_whitespace().next().unwrap_or("").to_string(),
                 "board-name" => sw.board = rest.trim().to_string(),
@@ -59,7 +70,7 @@ fn parse(text: &str) -> Switch {
             seen.entry(port.to_string()).or_default().push(mac.to_lowercase());
         }
     }
-    sw.ports = names.into_iter().enumerate().map(|(i, name)| Port { rate: rates.get(i).cloned().unwrap_or_default(), macs: seen.remove(&name).unwrap_or_default(), name }).collect();
+    sw.ports = names.into_iter().enumerate().map(|(i, name)| Port { rate: rates.get(i).cloned().unwrap_or_default(), macs: seen.remove(&name).unwrap_or_default(), sfp: sfp.get(i).is_some_and(|w| !w.is_empty() && w != "copper"), name }).collect();
     sw
 }
 
@@ -157,7 +168,7 @@ fn gather(heard: &[Heard], rack_macs: &[String]) -> Option<Switch> {
     for h in &mine {
         match ports.iter_mut().find(|p| p.name == h.port) {
             Some(p) => p.macs.push(h.mac.clone()),
-            None => ports.push(Port { name: h.port.clone(), rate: rate(h.speed), macs: vec![h.mac.clone()] }),
+            None => ports.push(Port { name: h.port.clone(), rate: rate(h.speed), macs: vec![h.mac.clone()], sfp: false }),
         }
     }
     // In the switch's own order: ether2 before ether10.
@@ -225,9 +236,13 @@ mod tests {
         let sw = parse(text);
         assert_eq!((sw.board.as_str(), sw.version.as_str(), sw.uptime.as_str()), ("CRS312-4C+8XG", "7.25.2", "4d6h39m49s"));
         assert_eq!(sw.ports.len(), 3);
-        assert_eq!(sw.ports[1], Port { name: "combo3".into(), rate: "2.5Gbps".into(), macs: vec!["00:1d:63:00:00:02".into()] });
+        assert_eq!(sw.ports[1], Port { name: "combo3".into(), rate: "2.5Gbps".into(), macs: vec!["00:1d:63:00:00:02".into()], sfp: false });
         assert_eq!(sw.ports[2].macs, vec!["4c:bb:47:00:00:01"]);
         assert!(sw.ports[0].macs.is_empty());
+        // `combo-state` stands under the combo ports only: an SFP+ cage in use is told apart from the RJ45 socket.
+        let text = "                      name: ether1          combo1          combo4\n                      rate: 10Gbps          10Gbps          10Gbps\n               combo-state:                 fiber           copper\n";
+        let sw = parse(text);
+        assert_eq!(sw.ports.iter().map(|p| p.sfp).collect::<Vec<_>>(), vec![false, true, false]);
     }
 
     /// Against the real rack in `ORBIT_APP_HOME`: `cargo test heard_live -- --ignored --nocapture`.
