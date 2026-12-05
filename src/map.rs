@@ -201,14 +201,14 @@ impl<M> canvas::Program<M> for Map<M> {
                 badge(&mut f, Point::new(r.x + r.width - 4.0, r.y + 2.0), self.switch_news, p, a, self.time);
             }
             let known_front = jacks.iter().any(|j| j.at.is_some());
-            let (said, said_color) = if self.switch_off { ("switch · not answering", ALERT) } else { ("switch", p.muted) };
+            let (said, said_color) = if self.switch_off { ("switch · offline", ALERT) } else { ("switch", p.muted) };
             if known_front {
                 // Its name on the free right end of the front, where the maker's mark is: in the room
                 // that is left there, which a narrow window makes small.
                 let x = r.x + r.width * 0.83;
                 let room = r.x + r.width - 8.0 - x;
                 let (name, name_size) = fit(name, room, 12.0);
-                let (said, said_size) = fit(if self.switch_off && wide(said, 10.5) > room { "not answering" } else { said }, room, 10.5);
+                let (said, said_size) = fit(if self.switch_off && wide(said, 10.5) > room { "offline" } else { said }, room, 10.5);
                 write(&mut f, sw, Text { content: name, position: Point::new(x, r.y + 7.0), color: rgb(p.text, a), size: name_size.into(), font: MONO, ..Text::default() });
                 write(&mut f, sw, Text { content: said, position: Point::new(x, r.y + 22.0), color: rgb(said_color, a), size: said_size.into(), font: MONO, ..Text::default() });
             } else {

@@ -54,7 +54,7 @@ fn knock(at: &str, port: u16) -> bool {
 }
 
 /// Whether a device answers at this address. The head only to pings (see above).
-fn there(at: &str, head: bool) -> bool {
+pub(crate) fn there(at: &str, head: bool) -> bool {
     ping(at) || (!head && std::thread::scope(|s| [22, 80, 443].map(|p| s.spawn(move || knock(at, p))).into_iter().any(|k| k.join().unwrap_or(false))))
 }
 
