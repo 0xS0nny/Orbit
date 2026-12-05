@@ -89,25 +89,6 @@ Panel {
     Quickshell.execDetached(orbit(["--open", "device", String(address)]))
     root.close()
   }
-  // A coding agent on the model (Omarchy's default agent, when Orbit can start it), in a
-  // terminal in your home folder; with a kind, asked to make one in Omarchy's own words.
-  readonly property string agentName: String(status.agent || "OpenCode")
-  property bool makesOpen: false
-  readonly property var makes: [
-    { glyph: "󰏘", label: "a theme", kind: "theme" },
-    { glyph: "󰐱", label: "a plugin", kind: "plugin" },
-    { glyph: "󰣆", label: "an app", kind: "app" },
-    { glyph: "󰊴", label: "a game", kind: "game" }
-  ]
-  function agent(kind) {
-    if (["", "theme", "plugin", "app", "game"].indexOf(String(kind)) < 0) return
-    root.makesOpen = false
-    Quickshell.execDetached(orbit(kind === "" ? ["--agent"] : ["--agent", String(kind)]))
-    root.close()
-  }
-  // The make icons fold back when another line is pointed at.
-  onHoveredChanged: if (root.hovered !== "" && root.hovered !== "model") root.makesOpen = false
-
   // The head waits for its disk password: a terminal at its unlock door.
   function unlock() {
     Quickshell.execDetached(orbit(["--unlock"]))
@@ -202,8 +183,6 @@ Panel {
     property string detail: ""
     property bool faded: false
     property bool canStop: false
-    // The model that answers: a coding agent on it (>_), and the make icons (sparkles).
-    property bool canAgent: false
     // A device: its address, and which of terminal / restart / power off it offers.
     property string device: ""
     property bool canShell: false
@@ -274,35 +253,6 @@ Panel {
       anchors.verticalCenter: parent.verticalCenter
       spacing: Style.space(2)
 
-      // Making something with the agent on this model, as the Agents panel's make icons do:
-      // the sparkles open into a theme, a plugin, an app and a game.
-      PanelActionButton {
-        visible: entry.canAgent && !root.makesOpen
-        iconText: "󰙴"
-        tooltipText: "Make something with " + root.agentName + " on this model"
-        foreground: root.foreground
-        fontFamily: root.fontFamily
-        onClicked: root.makesOpen = true
-      }
-      Repeater {
-        model: entry.canAgent && root.makesOpen ? root.makes : []
-        PanelActionButton {
-          required property var modelData
-          iconText: modelData.glyph
-          tooltipText: "Make " + modelData.label + " with " + root.agentName + " on this model"
-          foreground: root.foreground
-          fontFamily: root.fontFamily
-          onClicked: root.agent(modelData.kind)
-        }
-      }
-      PanelActionButton {
-        visible: entry.canAgent
-        iconText: "󰞷"
-        tooltipText: "Open " + root.agentName + " on this model"
-        foreground: root.foreground
-        fontFamily: root.fontFamily
-        onClicked: root.agent("")
-      }
       PanelActionButton {
         visible: entry.canStop
         iconText: "󰓛"
@@ -428,7 +378,6 @@ Panel {
                 : (Number(root.status.serving) > 0 ? root.status.serving + (Number(root.status.serving) === 1 ? " Spark" : " Sparks") : "Running")
                   + (root.doing !== "" ? "  ·  " + root.doing : "") + "  ·  click to chat"
               canStop: true
-              canAgent: root.status.ready === true
               onStop: root.stop()
               onActivated: root.show(root.status.ready === true ? "chat" : root.status.trouble === true ? "rack" : "models")
             }
