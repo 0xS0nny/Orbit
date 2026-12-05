@@ -16,6 +16,8 @@ pub enum State {
     Checking,
     /// The app's key is not on it yet: the owner's login is needed once.
     NeedsLogin,
+    /// Nothing answers at its address: it is switched off, or not on the network.
+    Offline,
     Working(String),
     Ready,
     Failed(String),
@@ -67,6 +69,13 @@ fn plain_ip(s: &str) -> bool {
 
 fn last_line(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("failed").trim().to_string()
+}
+
+/// Whether ssh's error says nothing answered at that address at all: the device is switched off
+/// or not on the network. Not a refused login, and not a device that is on while its SSH has not
+/// started yet ("Connection refused").
+pub(crate) fn no_answer(e: &str) -> bool {
+    ["No route to host", "Host is down", "Network is unreachable", "Connection timed out", "Operation timed out"].iter().any(|w| e.contains(w))
 }
 
 pub(crate) fn output(cmd: &mut Command, input: Option<&[u8]>) -> Result<String, String> {
@@ -403,7 +412,8 @@ fn user_for(d: &Device, typed: &str) -> String {
 fn check_one(shared: &Shared, d: &Device, typed: &str) {
     let ip = d.address.as_str();
     let Some((line, fp)) = host_key(ip) else {
-        set(shared, ip, |p| p.state = State::Failed("It does not answer on SSH.".into()));
+        let state = if held_off(ip).is_none() && !crate::here::there(ip, false) { State::Offline } else { State::Failed("It does not answer on SSH.".into()) };
+        set(shared, ip, |p| p.state = state);
         return;
     };
     let before = trusted(ip);
@@ -412,8 +422,12 @@ fn check_one(shared: &Shared, d: &Device, typed: &str) {
     if d.kind == "switch" {
         // A switch runs no shell: it is asked in its own words, over the way saved for it.
         let has_way = !d.own.is_empty() || (!d.user.is_empty() && how == Trust::Same);
-        let facts = if has_way { switch_ask(d, SWITCH_LOOK).map(|t| switch_facts(&t)).unwrap_or_default() } else { vec![] };
-        set(shared, ip, |p| if facts.is_empty() { p.state = State::NeedsLogin } else { (p.facts, p.state) = (facts, State::Ready) });
+        let said = if has_way { switch_ask(d, SWITCH_LOOK).map(|t| switch_facts(&t)) } else { Ok(vec![]) };
+        set(shared, ip, |p| match said {
+            Err(e) if no_answer(&e) => p.state = State::Offline,
+            Ok(facts) if !facts.is_empty() => (p.facts, p.state) = (facts, State::Ready),
+            _ => p.state = State::NeedsLogin,
+        });
         return;
     }
     let user = user_for(d, typed);
@@ -425,8 +439,13 @@ fn check_one(shared: &Shared, d: &Device, typed: &str) {
         let mut cmd = Command::new("ssh");
         cmd.args(["-F", "/dev/null", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=6", "-o", "LogLevel=ERROR"]);
         cmd.arg("-i").arg(path("id_ed25519")).arg("-o").arg(format!("UserKnownHostsFile={}", known.display())).arg(format!("{user}@{ip}")).arg("true");
-        let works = output(&mut cmd, None).is_ok();
+        let said = output(&mut cmd, None);
         let _ = std::fs::remove_file(&known);
+        if said.as_ref().is_err_and(|e| no_answer(e)) {
+            set(shared, ip, |p| p.state = State::Offline);
+            return;
+        }
+        let works = said.is_ok();
         if works && trust(ip, &line).is_ok() {
             match look(ip, &user) {
                 Ok(facts) => set(shared, ip, |p| (p.facts, p.state, p.trusted, p.device.user) = (facts, State::Ready, Trust::Same, user)),
@@ -441,6 +460,8 @@ fn check_one(shared: &Shared, d: &Device, typed: &str) {
     }
     match look(ip, &user) {
         Ok(facts) => set(shared, ip, |p| (p.facts, p.state, p.device.user) = (facts, State::Ready, user)),
+        // A key it trusts already, and no answer: it is off, not missing the app's key.
+        Err(e) if no_answer(&e) => set(shared, ip, |p| p.state = State::Offline),
         Err(_) => set(shared, ip, |p| p.state = State::NeedsLogin),
     }
 }
@@ -647,6 +668,18 @@ pub fn login(shared: &Shared, user: String, password: String, only: Option<&str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_that_does_not_answer_at_all_is_offline_not_waiting_for_a_login() {
+        // As ssh says it, from here or from the head.
+        assert!(no_answer("ssh: connect to host 192.168.178.38 port 22: No route to host"));
+        assert!(no_answer("ssh: connect to host 10.0.0.5 port 22: Connection timed out"));
+        assert!(no_answer("ssh: connect to host 10.0.0.5 port 22: Host is down"));
+        // On, but its SSH not started yet, or the key not there: not offline.
+        assert!(!no_answer("ssh: connect to host 10.0.0.5 port 22: Connection refused"));
+        assert!(!no_answer("s0nny@10.0.0.5: Permission denied (publickey)."));
+        assert!(!no_answer("Host key verification failed."));
+    }
 
     #[test]
     fn names_and_addresses_are_checked() {

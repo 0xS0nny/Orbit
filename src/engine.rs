@@ -40,6 +40,8 @@ pub enum Access {
     /// The head reaches it, typing this after `ssh` (a plain `user@address`, or its own alias).
     Yes(String),
     No(String),
+    /// Nothing answers the head at its address: it is switched off, or not on the network.
+    Off,
 }
 
 #[derive(Clone, Debug)]
@@ -235,6 +237,10 @@ fn head_reaches(head: &Device, other: &Device, names: &BTreeMap<String, String>)
         Ok(_) => return Access::Yes(plain),
         Err(e) => e,
     };
+    // Nothing answered at the Spark's address (not at the head's: then the head is what is off).
+    if crate::prep::no_answer(&first) && first.contains(&format!("host {} ", other.address)) {
+        return Access::Off;
+    }
     if let Some(name) = names.get(&other.address) {
         if ask(name).is_ok() {
             return Access::Yes(name.clone());

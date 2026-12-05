@@ -2213,7 +2213,7 @@ impl Stage {
 
     /// The devices whose look failed because they did not answer, or that the head did not reach.
     fn unanswered(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.vade.nodes.iter().filter(|n| silent(&n.state) || matches!(n.access, engine::Access::No(_))).map(|n| n.device.address.clone()).collect();
+        let mut out: Vec<String> = self.vade.nodes.iter().filter(|n| silent(&n.state) || matches!(n.access, engine::Access::No(_) | engine::Access::Off)).map(|n| n.device.address.clone()).collect();
         if let (Some(h), Some(s)) = (&self.vade.head, &self.vade.head_state)
             && silent(s)
         {
@@ -2230,7 +2230,7 @@ impl Stage {
     fn answered(&self, d: &rack::Device) -> bool {
         use engine::{Access, State as Vade};
         if let Some(n) = self.vade.nodes.iter().find(|n| n.device.address == d.address) {
-            return !matches!(n.state, Vade::Checking) && !silent(&n.state) && !matches!(n.access, Access::Checking | Access::No(_));
+            return !matches!(n.state, Vade::Checking) && !silent(&n.state) && !matches!(n.access, Access::Checking | Access::No(_) | Access::Off);
         }
         if self.vade.head.as_ref().is_some_and(|h| h.address == d.address) {
             return self.vade.head_state.as_ref().is_some_and(|s| !matches!(s, Vade::Checking) && !silent(s));
@@ -2243,6 +2243,12 @@ impl Stage {
     fn not_answering(&self, d: &rack::Device) -> bool {
         let head = self.rack.as_ref().is_some_and(|r| r.head == d.address);
         !d.this && self.there.get(&d.address) == Some(&false) && !(head && self.locked_door.is_some())
+    }
+
+    /// Offline as far as anything can tell: it does not answer here, or nothing answered at its
+    /// address when it was looked at (from here or from the head). Switched off, or not on the network.
+    fn offline(&self, d: &rack::Device) -> bool {
+        self.not_answering(d) || self.vade.nodes.iter().any(|n| n.device.address == d.address && (n.access == engine::Access::Off || matches!(&n.state, engine::State::Failed(why) if prep::no_answer(why))))
     }
 
     /// Away from home with the head off: what is behind the head cannot be asked at all. Not "off",
@@ -4071,6 +4077,7 @@ impl Stage {
             let (state, colour) = match &p.state {
                 State::Checking => ("looking…".to_string(), pal.muted),
                 State::NeedsLogin => ("needs your login once".to_string(), pal.text),
+                State::Offline => ("offline · switched off or not on the network".to_string(), pal.muted),
                 State::Working(step) => (format!("{step}…"), pal.text),
                 State::Ready => ("ready".to_string(), pal.ink3),
                 State::Failed(why) => (why.clone(), pal.text),
@@ -4900,7 +4907,7 @@ impl Stage {
             return (word, false);
         }
         if self.not_answering(d) {
-            return ("not answering".into(), false);
+            return ("offline".into(), false);
         }
         if self.out_of_reach(d) {
             return ("out of reach".into(), false);
@@ -4913,10 +4920,13 @@ impl Stage {
         match v.nodes.iter().find(|n| n.device.address == d.address) {
             Some(n) => match (&n.state, &n.access) {
                 (Vade::Checking, _) | (_, Access::Checking) => ("looking…".to_string(), false),
+                // Nothing answered at its address: switched off, not unprepared.
+                (Vade::Failed(why), _) if prep::no_answer(why) => ("offline".to_string(), false),
                 (Vade::Failed(_), _) => ("not prepared".to_string(), false),
                 (Vade::Missing, _) => ("no Vade".to_string(), false),
                 // The head is off or locked: it cannot reach anything, and that is not this Spark's fault.
-                (_, Access::No(_)) if self.locked_door.is_some() || self.unlocked.is_some() || self.head().is_some_and(|h| self.not_answering(&h)) => ("waits for the head".to_string(), false),
+                (_, Access::No(_) | Access::Off) if self.locked_door.is_some() || self.unlocked.is_some() || self.head().is_some_and(|h| self.not_answering(&h)) => ("waits for the head".to_string(), false),
+                (_, Access::Off) => ("offline".to_string(), false),
                 (_, Access::No(_)) => ("the head cannot reach it".to_string(), false),
                 _ if serving && self.in_setup(&d.address) => ("serving".to_string(), true),
                 // Vade says the model is not healthy: not "ready", which reads as the model ready.
@@ -5538,9 +5548,9 @@ impl Stage {
             2 => format!("{} and {}", list[0], list[1]),
             n => format!("{}, {} and {} more", list[0], list[1], n - 2),
         };
-        let silent: Vec<String> = self.rack.as_ref().map(|r| r.device.iter().filter(|d| self.not_answering(d)).map(|d| if d.name.is_empty() { d.address.clone() } else { d.name.clone() }).collect()).unwrap_or_default();
-        let all_off = self.rack.as_ref().is_some_and(|r| r.device.iter().filter(|d| !d.this).count() > 0 && r.device.iter().filter(|d| !d.this).all(|d| self.not_answering(d)));
-        let sparks_off = self.rack.as_ref().is_some_and(|r| r.device.iter().any(|d| d.kind == "spark" && !d.this) && r.device.iter().filter(|d| d.kind == "spark" && !d.this).all(|d| self.not_answering(d)));
+        let silent: Vec<String> = self.rack.as_ref().map(|r| r.device.iter().filter(|d| self.offline(d)).map(|d| if d.name.is_empty() { d.address.clone() } else { d.name.clone() }).collect()).unwrap_or_default();
+        let all_off = self.rack.as_ref().is_some_and(|r| r.device.iter().filter(|d| !d.this).count() > 0 && r.device.iter().filter(|d| !d.this).all(|d| self.offline(d)));
+        let sparks_off = self.rack.as_ref().is_some_and(|r| r.device.iter().any(|d| d.kind == "spark" && !d.this) && r.device.iter().filter(|d| d.kind == "spark" && !d.this).all(|d| self.offline(d)));
         let back = self.coming_back();
         let serving_now = self.ran.status.as_ref().is_some_and(|s| s.ready);
         let what = match &self.ran.status {
@@ -5567,8 +5577,8 @@ impl Stage {
             Some(s) if self.ran.running() => format!("{} is getting ready{}", bar::title(&s.model), dots(self.field.time())),
             Some(s) if !s.model.is_empty() && !matches!(s.phase.as_str(), "" | "stopped") => format!("{} is loading{}", bar::title(&s.model), dots(self.field.time())),
             Some(_) => "Nothing is running.".to_string(),
-            None if !silent.is_empty() => format!("{} {} not answering", named(silent.clone()), if silent.len() == 1 { "is" } else { "are" }),
-            None if self.vade.nodes.iter().any(|n| matches!(n.state, Vade::Failed(_))) => "The rack is not prepared yet.".to_string(),
+            None if !silent.is_empty() => format!("{} {} offline", named(silent.clone()), if silent.len() == 1 { "is" } else { "are" }),
+            None if self.vade.nodes.iter().any(|n| matches!(&n.state, Vade::Failed(why) if !prep::no_answer(why))) => "The rack is not prepared yet.".to_string(),
             None => format!("Asking the rack{}", dots(self.field.time())),
         };
         // The Sparks' graphics cards together, and their memory.
@@ -5580,7 +5590,7 @@ impl Stage {
         let under = sum;
         // One thing to do next, said as a button: finish the setup, start a model, or talk to the one that runs.
         // A device that is off or coming back is not a step of the setup: it is asked again by itself.
-        let waited = |d: &rack::Device| self.not_answering(d) || self.came_back.contains_key(&d.address) || self.unlocked.is_some() || (self.failed_for_silence(&d.address) && self.there.get(&d.address) != Some(&true));
+        let waited = |d: &rack::Device| self.offline(d) || self.came_back.contains_key(&d.address) || self.unlocked.is_some() || (self.failed_for_silence(&d.address) && self.there.get(&d.address) != Some(&true));
         let unprepared = self.vade.nodes.iter().any(|n| !waited(&n.device) && (matches!(n.state, Vade::Failed(_) | Vade::Missing) || matches!(n.access, engine::Access::No(_))));
         let serving = self.ran.status.as_ref().is_some_and(|s| s.ready);
         let next: Element<'_, Msg> = if self.locked_door.is_some() {
@@ -6534,7 +6544,7 @@ impl Stage {
             if has {
                 // A device that is off has no terminal to open.
                 if self.not_answering(d) || self.out_of_reach(d) {
-                    body = body.push(small("It does not answer now: a terminal can be opened on it once it is back.".to_string()));
+                    body = body.push(small("It is offline now: a terminal can be opened on it once it is back.".to_string()));
                 } else {
                     body = body.push(Space::with_height(4)).push(act("Open a terminal on it", false, 1.0, pal, Some(Msg::Shell)));
                 }
@@ -6593,6 +6603,7 @@ impl Stage {
             Vade::Old => (format!("{vade} · newest is {newest}"), pal.text),
             Vade::Missing => ("Vade is not installed".to_string(), pal.text),
             Vade::Working(line) => (line.clone(), pal.text),
+            Vade::Failed(why) if prep::no_answer(why) => ("offline · switched off or not on the network".to_string(), pal.muted),
             Vade::Failed(why) => (why.clone(), pal.text),
         };
         let line = |kind: Shape, name: String, address: String, state: (String, [u8; 3]), under: String, action: Element<'static, Msg>, on: bool| {
@@ -6630,6 +6641,7 @@ impl Stage {
                 (Access::Checking, _) => "asking the head…".to_string(),
                 // The address stands beside it already: the user is what is new.
                 (Access::Yes(as_what), _) => format!("the head logs in as {}", as_what.split('@').next().unwrap_or(as_what)),
+                (Access::Off, _) => "offline · nothing answers the head there".to_string(),
                 (Access::No(why), _) => format!("the head cannot reach it: {why}"),
             };
             let under = if n.busy > 0 { format!("{reach} · graphics card in use") } else { reach };
