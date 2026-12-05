@@ -128,6 +128,8 @@ pub struct Icon {
     pub lit: bool,
     /// A thin line around the drawing while the pointer is on it (where the drawing can be clicked).
     pub outline: bool,
+    /// Drawn against the left edge of its box, where the text under it starts, not in its middle.
+    pub left: bool,
 }
 
 impl Icon {
@@ -246,17 +248,30 @@ pub fn draw_in(f: &mut Frame, kind: Shape, at: Rectangle, p: Palette, shown: f32
     let look = Look { body: rgb(p.ink1, 0.85 * a), edge: rgb(if hot { p.ink3 } else { p.faint }, a), detail: rgb(p.text, a), state: if lit { rgb(p.ink3, a) } else { rgb(p.faint, a) } };
     f.with_save(|f| {
         f.translate(iced::Vector::new(at.x, at.y));
-        shape(f, kind, at.size(), &look);
+        shape(f, kind, at.size(), &look, false);
     });
 }
 
-fn shape(f: &mut Frame, kind: Shape, size: Size, look: &Look) {
-    let c = Point::new(size.width / 2.0, size.height / 2.0);
+fn shape(f: &mut Frame, kind: Shape, size: Size, look: &Look, left: bool) {
     let k = (size.height - 6.0) / 25.0 * 0.82;
+    let (spark_k, storage_k) = ((size.width - 16.0) / 65.0, (size.height - 2.0) / 40.0);
+    // How far each drawing reaches left of its middle (as the drawings below are built).
+    let half = match kind {
+        Shape::Spark => 29.0 * spark_k + 2.0,
+        Shape::Storage => 21.0 * storage_k,
+        Shape::Switch => size.width / 2.0 - 8.0,
+        Shape::Mac | Shape::Laptop => 26.0 * k,
+        Shape::Desktop | Shape::Router => 20.0 * k,
+        Shape::Printer => 18.0 * k,
+        Shape::Thing => 11.0 * k,
+        Shape::Phone => 7.0 * k,
+    };
+    let c = Point::new(if left { half + 1.0 } else { size.width / 2.0 }, size.height / 2.0);
+    let x0 = c.x - (size.width / 2.0 - 8.0);
     match kind {
-        Shape::Spark => spark(f, Point::new(c.x - 2.0, c.y + 3.0), (size.width - 16.0) / 65.0, look),
-        Shape::Storage => storage(f, c, (size.height - 2.0) / 40.0, look),
-        Shape::Switch => switch(f, Rectangle::new(Point::new(8.0, c.y - 7.0), Size::new(size.width - 16.0, 14.0)), look),
+        Shape::Spark => spark(f, Point::new(c.x - 2.0, c.y + 3.0), spark_k, look),
+        Shape::Storage => storage(f, c, storage_k, look),
+        Shape::Switch => switch(f, Rectangle::new(Point::new(x0, c.y - 7.0), Size::new(size.width - 16.0, 14.0)), look),
         Shape::Mac => computer(f, c, k, look),
         Shape::Laptop => laptop(f, c, k, look),
         Shape::Desktop => desktop(f, c, k, look),
@@ -370,7 +385,7 @@ impl<M> canvas::Program<M> for Icon {
         let size = bounds.size();
         vec![kept.draw(renderer, bounds, key(self.kind, Rectangle::with_size(size), p, a, self.lit, hot), |f| {
             let look = Look { body: rgb(p.ink1, 0.85 * a), edge: rgb(if hot { p.ink3 } else { p.faint }, a), detail: rgb(p.text, a), state: if self.lit { rgb(p.ink3, a) } else { rgb(p.faint, a) } };
-            shape(f, self.kind, size, &look);
+            shape(f, self.kind, size, &look, self.left);
         })]
     }
 }

@@ -3886,7 +3886,7 @@ impl Stage {
                 Space::with_width(Length::Fill),
                 text(fx(&kind.to_uppercase(), 1, shown, time)).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0)),
             ],
-            container(canvas(Icon { kind: Shape::of(f.kind, &f.name, f.this, ""), pal, shown, lit: on, outline: false }).width(Icon::W).height(Icon::H)).width(Length::Fill).align_x(Alignment::Center).padding([6, 0]),
+            container(canvas(Icon { kind: Shape::of(f.kind, &f.name, f.this, ""), pal, shown, lit: on, outline: false, left: false }).width(Icon::W).height(Icon::H)).width(Length::Fill).align_x(Alignment::Center).padding([6, 0]),
             text(fx(&name, 2, shown, time)).font(MONO).size(BODY).color(rgb(pal.text, 1.0)),
             text(fx(&if f.also.is_empty() { f.ip.clone() } else { format!("{} · also {}", f.ip, f.also.iter().map(|a| a.rsplit('.').next().map(|n| format!(".{n}")).unwrap_or_default()).collect::<Vec<_>>().join(" ")) }, 3, shown, time)).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0)),
             Space::with_height(4),
@@ -3974,7 +3974,7 @@ impl Stage {
             };
             let name = if f.name.is_empty() { f.ip.clone() } else { f.name.clone() };
             let line = row![
-                canvas(Icon { kind: Shape::of(kind, &f.name, f.this, ""), pal, shown: 1.0, lit: on, outline: false }).width(62).height(28),
+                canvas(Icon { kind: Shape::of(kind, &f.name, f.this, ""), pal, shown: 1.0, lit: on, outline: false, left: false }).width(62).height(28),
                 column![text(name).font(MONO).size(BODY).color(rgb(pal.text, 1.0)), text(if f.this { format!("{} · this computer", f.ip) } else { f.ip.clone() }).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0))].width(210),
                 container(kinds).width(Length::Fill),
                 container(runs).width(170).align_x(Alignment::End),
@@ -4231,7 +4231,7 @@ impl Stage {
                 None => button_,
             };
             let line = row![
-                canvas(Icon { kind: Shape::of(kind, &p.device.name, p.device.this, &p.device.drawing), pal, shown: 1.0, lit: on, outline: false }).width(62).height(28),
+                canvas(Icon { kind: Shape::of(kind, &p.device.name, p.device.this, &p.device.drawing), pal, shown: 1.0, lit: on, outline: false, left: false }).width(62).height(28),
                 column![text(name).font(MONO).size(BODY).color(rgb(pal.text, 1.0)), text(p.device.address.as_str()).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0))].width(200),
                 info,
                 button_,
@@ -4999,7 +4999,7 @@ impl Stage {
                 Some((_, last)) if !large && name.len() > 12 => last.to_string(),
                 _ => name,
             };
-            let mut col = column![canvas(Icon { kind: Shape::of(kind, &d.name, d.this, &d.drawing), pal, shown: o, lit, outline: !large }).width(w).height(h), text(name).font(MONO).size(if large { WORD } else { SMALL }).color(rgb(if on { pal.ink3 } else { pal.text }, o))].spacing(3).align_x(Alignment::Center).width(slot);
+            let mut col = column![canvas(Icon { kind: Shape::of(kind, &d.name, d.this, &d.drawing), pal, shown: o, lit, outline: !large, left: false }).width(w).height(h), text(name).font(MONO).size(if large { WORD } else { SMALL }).color(rgb(if on { pal.ink3 } else { pal.text }, o))].spacing(3).align_x(Alignment::Center).width(slot);
             if large {
                 let off = self.not_answering(d);
                 col = col.push(text(state).font(MONO).size(SMALL).color(rgb(if off { look::ALERT } else if lit { pal.ink3 } else { pal.muted }, o)));
@@ -6261,8 +6261,10 @@ impl Stage {
                     }
                 }
             }
+            // Off: its header says so already.
+            Some(Err(e)) if self.offline(d) || prep::no_answer(e) => {}
             Some(Err(e)) => facts.push(("a fresh look".into(), format!("failed: {e}"))),
-            None if !d.this && d.kind != "switch" && !d.user.is_empty() => facts.push(("a fresh look".into(), "looking…".into())),
+            None if !d.this && d.kind != "switch" && !d.user.is_empty() && !self.offline(d) => facts.push(("a fresh look".into(), "looking…".into())),
             None => {}
         }
         // The Orbit installed there, and whether a newer one is out (updated from the updates mark).
@@ -6275,11 +6277,12 @@ impl Stage {
             list = list.push(row![text(fx(k, i, shown, time)).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0)).width(230), text(fx(v, i + 40, shown, time)).font(MONO).size(WORD).color(rgb(pal.text, 1.0))].spacing(12));
         }
         let name = if d.name.is_empty() { d.address.clone() } else { d.name.clone() };
+        // The picture over the labels below, the name over their values: one edge each.
         let head = row![
-            canvas(Icon { kind: Shape::of(kind, &d.name, d.this, &d.drawing), pal, shown: 1.0, lit, outline: false }).width(124).height(56),
+            container(canvas(Icon { kind: Shape::of(kind, &d.name, d.this, &d.drawing), pal, shown: 1.0, lit, outline: false, left: true }).width(124).height(56)).width(230),
             column![text(fx(&name, 90, shown, time)).font(MONO).size(LEAD).color(rgb(pal.text, 1.0)), text(format!("{} · {}", d.kind, if !state.is_empty() { state } else if d.kind == "switch" { "connects the rack's devices".to_string() } else if d.kind == "storage" { "holds weights".to_string() } else { "part of the rack".to_string() })).font(MONO).size(SMALL).color(rgb(if lit { pal.ink3 } else { pal.muted }, 1.0))].spacing(3),
         ]
-        .spacing(18)
+        .spacing(12)
         .align_y(Alignment::Center);
         // Its actions as small icons on the right of its name: the same on every device.
         let head = row![head, Space::with_width(Length::Fill), self.device_icons(d)].align_y(Alignment::Center);
@@ -6503,15 +6506,17 @@ impl Stage {
                 body = body.push(small(line));
             }
         }
-        // Restart and power off for a device that is not a Spark (a Spark has its helper above).
-        if d.kind != "spark" && !d.this && (!d.user.is_empty() || !d.own.is_empty()) {
+        // Restart and power off for a device that is not a Spark (a Spark has its helper above):
+        // said here only while there is something to do for them. Once allowed, they are the icons
+        // at the top (and in the bar), which need no words; a device that is off has nothing to allow.
+        let allowed = self.powered.contains(&d.address);
+        if allowed && let Some(said) = &self.powered_said {
+            body = body.push(Space::with_height(8)).push(text(said.clone()).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0)));
+        }
+        if d.kind != "spark" && !d.this && (!d.user.is_empty() || !d.own.is_empty()) && !allowed && !self.offline(d) {
             let small = |s: String| text(s).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0));
             body = body.push(Space::with_height(16)).push(text("POWER").font(MONO).size(SMALL).color(rgb(pal.ink3, 1.0)));
-            let head = self.rack.as_ref().is_some_and(|r| r.head == d.address);
-            let _ = head;
-            if self.powered.contains(&d.address) {
-                body = body.push(small("Restart and power off: the icons at the top. Also in the bar's Orbit panel.".into()));
-            } else if d.kind == "switch" {
+            if d.kind == "switch" {
                 body = body.push(small("Its login is not allowed to restart it. On the switch, the login's group needs the reboot right (RouterOS: /user group, policy reboot).".into()));
             } else {
                 let field = move |_: &Theme, status: text_input::Status| text_input::Style {
@@ -6620,7 +6625,7 @@ impl Stage {
         };
         let line = |kind: Shape, name: String, address: String, state: (String, [u8; 3]), under: String, action: Element<'static, Msg>, on: bool| {
             let content = row![
-                canvas(Icon { kind, pal, shown: 1.0, lit: on, outline: false }).width(62).height(28),
+                canvas(Icon { kind, pal, shown: 1.0, lit: on, outline: false, left: false }).width(62).height(28),
                 column![text(name).font(MONO).size(BODY).color(rgb(pal.text, 1.0)), text(address).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0))].width(150),
                 column![text(state.0).font(MONO).size(WORD).color(rgb(state.1, 1.0)), text(under).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0))].width(Length::Fill),
                 container(action).align_x(Alignment::End),
