@@ -2559,7 +2559,8 @@ impl Stage {
                         let to = match wish.as_str() {
                             "open models" => Some(Scene::Run),
                             "open chat" => Some(Scene::Chat),
-                            "open history" => Some(Scene::History),
+                            // `history`: the page's old name, which the bar and older scripts still use.
+                            "open usage" | "open history" => Some(Scene::History),
                             "open rack" => Some(Scene::Home),
                             "open setup" => Some(Scene::Prepare),
                             "open uninstall" => Some(Scene::Uninstall),
@@ -5141,7 +5142,7 @@ impl Stage {
     fn words_line(&self, o: f32) -> Element<'_, Msg> {
         let pal = self.field.palette().content();
         let mut line = row![].align_y(Alignment::Center);
-        for (i, (label, to)) in [("Rack", Scene::Home), ("Models", Scene::Run), ("Chat", Scene::Chat), ("History", Scene::History), ("Setup", Scene::Prepare)].into_iter().enumerate() {
+        for (i, (label, to)) in [("Rack", Scene::Home), ("Models", Scene::Run), ("Chat", Scene::Chat), ("Usage", Scene::History), ("Setup", Scene::Prepare)].into_iter().enumerate() {
             if i > 0 {
                 line = line.push(text("   ·   ").font(MONO).size(BODY).color(rgb(pal.faint, o)));
             }
@@ -5914,7 +5915,7 @@ impl Stage {
         let waiting = k.looking && k.lines.is_empty() && k.days.is_empty();
         let mut body = column![].spacing(12).width(width);
         if empty {
-            body = body.push(small(format!("Nothing has been written down yet. History needs something that stays on: the keeper, a small script that runs on {head} as your own service there (no root). Once a minute it writes one line: what is running, the tokens written and read (from Vade's own counters), and the watts of the Sparks' graphics cards. It can also bring the model back after a power cut.")));
+            body = body.push(small(format!("Nothing has been written down yet. Usage needs something that stays on: the keeper, a small script that runs on {head} as your own service there (no root). Once a minute it writes one line: what is running, the tokens written and read (from Vade's own counters), and the watts of the Sparks' graphics cards. It can also bring the model back after a power cut.")));
         } else {
             let dash = |s: String| if waiting { "–".to_string() } else { s };
             let tile = |title: &'static str, value: String, under: String| column![text(title).font(MONO).size(11.5).color(rgb(pal.muted, 1.0)), text(dash(value)).font(MONO).size(20).color(rgb(pal.text, 1.0)), text(under).font(MONO).size(11.5).color(rgb(pal.muted, 1.0))].spacing(2).width(Length::Fill);
@@ -7120,7 +7121,7 @@ fn scan_cmd() {
 const HELP: &str = "Orbit: your Sparks, run with Vade. (`orbit` and `orbit-app` are the same program.)
 
   orbit                         open the app (or bring it to the front)
-  orbit open rack|models|chat|history|setup|uninstall
+  orbit open rack|models|chat|usage|setup|uninstall
                                 open the app on that view
   orbit open device ADDRESS     open the app on one device
   orbit code                    OpenCode in this folder, on the model the rack runs

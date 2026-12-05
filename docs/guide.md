@@ -35,13 +35,13 @@ Spark, and the head's own access to the Sparks, which Vade needs.
 | Rack | The devices drawn in a row, their cables as Vade names them, and what runs. Click a device for its readings and a fresh look; its power, cool mode and screen memory are icons on its title line. A Spark: its updates and the weights on its disk (delete what you no longer need). A switch (MikroTik): ports, speeds, which device is on which. A storage box: where it keeps the models |
 | Models | Vade's models and where each is held; weights downloaded with Vade's own `vade pull`, copied from storage or from another Spark over the cables; Vade's plan before a start; start on the Sparks you choose (pairs that are cabled together) and stop; logs, benchmark, verify; the coding agents ("Open in"), in a terminal. Jobs run side by side; each has its own card with progress and log |
 | Chat | Talk to the model that runs |
-| History | Tokens and energy of the last 24 hours and in all, written down by the keeper on the head; whether a model comes back after a power cut |
+| Usage | Tokens and energy of the last 24 hours and in all, written down by the keeper on the head; whether a model comes back after a power cut |
 | Setup | Devices (keys, logins, updates for each, Orbit on other computers), Vade (its version everywhere, install and update), Cables (live traffic, health, a speed test, `vade cable`, addresses for cables that have none), Scan devices; at the foot of Devices, Remove Orbit from the rack |
 
 ## On the desktop
 
 - **Updates** wait somewhere: a mark in the upper right corner with a heartbeat and their number. Pointing at it lists them; a click opens the list with a button for each (a Spark's system updates are installed by its helper; not on Sparks a model runs on). Setup → Devices has the same buttons and "Update all".
-- **Pointing at a device** (on the rack, or in the strip above every view) unfolds a card with what matters about it; pointing at a day of History does the same for that day.
+- **Pointing at a device** (on the rack, or in the strip above every view) unfolds a card with what matters about it; pointing at a day of Usage does the same for that day.
 - **One window.** A second `orbit-app` hands its wish to the one that runs and ends.
 - **Omarchy's bar** (`bar-plugin/orbit-app.bar`, put on the bar by the installer): Orbit's mark. It turns while a model serves, faster while the model answers. Its panel shows the model (Stop on a
   second click; a click opens the chat), every Spark with its readings, the other devices and the
@@ -116,7 +116,7 @@ program is called `orbit`). `orbit help` prints this list.
 | Command | What it does |
 |---|---|
 | `orbit` | open the app, or bring it to the front |
-| `orbit open rack\|models\|chat\|history` | open the app on that view; `orbit open device ADDRESS` on one device |
+| `orbit open rack\|models\|chat\|usage` | open the app on that view; `orbit open device ADDRESS` on one device |
 | `orbit code` | OpenCode in the folder you are in, on the model the rack runs (its own settings and server; yours stay untouched) |
 | `orbit code pi\|codex\|claude\|hermes` | the same with Pi, Codex, Claude Code or Hermes; words after the name go to the agent (`orbit code claude -p "…"`). Each gets Orbit's own settings (provider "Orbit"); your own settings and logins of these programs are not used |
 | `orbit connect URL KEY` | on a computer without the rack set up: keep the way to its remote access, for `orbit code` there |
@@ -184,14 +184,14 @@ In a second profile (`ORBIT_APP_HOME`), step 2 removes only that profile's files
 | Option | For |
 |---|---|
 | `ORBIT_APP_HOME=<folder>` | Another folder than `~/.config/orbit-app`: a fresh profile |
-| `ORBIT_APP_HISTORY=<file>` | Read the history from another file on the head (for trying the History view) |
+| `ORBIT_APP_HISTORY=<file>` | Read the history from another file on the head (for trying the Usage view) |
 | `ORBIT_APP_ENDPOINT=<url>` | Chat against another address than the head's (a stand-in, for trying it) |
 | `code [opencode\|pi]` | A coding agent in the folder you are in, on the model the rack runs (a tunnel when the head is another computer; your own agent settings are not touched) |
 | `--power ADDRESS restart\|off` | Restart or power off a Spark (needs its helper; the bar asks twice) |
 | `--shell ADDRESS` | A terminal on a device |
 | `--status` | What the rack does, as one JSON object (for the bar) |
 | `--stop` | Vade's own stop, on the head |
-| `--open rack\|models\|chat\|history\|setup\|uninstall` | Show that view in the app that runs, or open the app |
+| `--open rack\|models\|chat\|usage\|setup\|uninstall` | Show that view in the app that runs, or open the app |
 | `--welcome` | Show the welcome although a rack is declared |
 | `--scan` | The network search in the terminal, no window |
 | `--bench [W H SCALE]`, `--still FILE` | The cost of the background, and one picture of it |

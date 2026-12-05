@@ -453,7 +453,7 @@ Panel {
               glyph: "󱐋"
               name: Math.round(Number(root.status.watts) || 0) + " W on the graphics cards"
               detail: Math.round(Number(root.status.memory_used) || 0) + " of " + Math.round(Number(root.status.memory_total) || 0) + " GB memory in use"
-              onActivated: root.show("history")
+              onActivated: root.show("usage")
             }
           }
         }
