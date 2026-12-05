@@ -49,6 +49,10 @@ Spark, and the head's own access to the Sparks, which Vade needs.
   closed, what the head answers to `vade status`.
 - **Omarchy's Agents panel:** while the app is open, a section "Orbit" with the model and Spark count,
   memory and load (`~/.local/state/omarchy/agents/usage/orbit-app.json`; removed when the app closes).
+- **Omarchy's icon styles:** Orbit's icon follows the style picked in Omarchy (Papercraft, Arcade, or Original,
+  its own icon), in the theme's colours. The installer puts Orbit's drawing for each style in
+  `~/.config/omarchy/icons/<style>/`, where Omarchy lays a user's icons over its own sets, and its own icon in
+  `~/.local/share/icons/hicolor/256x256/apps`, as Omarchy's web apps do.
 
 ## A head with an encrypted disk
 
@@ -162,7 +166,8 @@ leaves nothing of its own behind. It says first what goes where and what stays, 
    `~/.ssh/authorized_keys` last (only that line; every other line and the file's permissions stay). A switch
    gets MikroTik's own commands for the imported key. A device that is off or refuses is listed with the
    commands to type there by hand, and does not stop the others.
-2. **This computer:** the program and the `orbit` link, the launcher entry and icon, the bar widget and its
+2. **This computer:** the program and the `orbit` link, the launcher entry and icon (and Orbit's drawing in
+   Omarchy's icon styles, `~/.config/omarchy/icons/<style>/orbit-app.svg.tpl`), the bar widget and its
    place on the bar, the Agents panel's record and Orbit's mark there, `~/.config/orbit-app` (the rack file,
    the app's key, its trusted devices), what it keeps in `$XDG_RUNTIME_DIR` and its open SSH connections,
    and the `orbit-app` package where sudo needs no password (else the command is said). The window closes;
