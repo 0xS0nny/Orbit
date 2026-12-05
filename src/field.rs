@@ -15,6 +15,8 @@ const BG_RAMP: [char; 7] = [' ', '.', '·', ':', '-', '~', '='];
 const LET_RAMP: [char; 9] = ['.', ':', '-', '=', '+', '*', '#', '%', '@'];
 const NOISE: &str = "0123456789abcdef#%&*+=-:;<>/\\|{}[]?$@~^";
 const LEVELS: usize = 64;
+/// Each half of a change of background (out, then in), in seconds.
+const FADE: f32 = 0.45;
 /// What moves behind everything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
@@ -219,6 +221,9 @@ pub struct Field {
     since: f32,
     /// What moves behind everything (see `Style`).
     style: Style,
+    /// A change of background under way: when it began and the style it goes to. The old one
+    /// fades out, then the new one fades in.
+    fade: Option<(f32, Style)>,
     /// One stream per column (head row, rows a second, length), and the quick ones the pointer sets off.
     rain: Vec<(f32, f32, f32)>,
     bursts: Vec<(usize, f32, f32, f32)>,
@@ -428,6 +433,7 @@ impl Field {
             from: NEBULA,
             since: -10.0,
             style: Style::Origin,
+            fade: None,
             rain: vec![],
             bursts: vec![],
             in_col: vec![],
@@ -451,12 +457,44 @@ impl Field {
         smooth(0.0, 1.0, (self.t - self.since) / SLIDE)
     }
 
-    /// What moves behind everything.
+    /// What moves behind everything: the one shown now fades out, then this one fades in.
     pub fn set_style(&mut self, style: Style) {
-        if self.style != style {
-            self.style = style;
+        match self.fade {
+            // Still fading out: it goes to this one instead.
+            Some((at, _)) if self.t - at < FADE => self.fade = Some((at, style)),
+            // Fading in: from as bright as it is now, out again, unless it is this one already.
+            Some((at, to)) => {
+                if to != style {
+                    let shown = smooth(0.0, 1.0, (self.t - at - FADE) / FADE);
+                    self.fade = Some((self.t - (1.0 - shown) * FADE, style));
+                }
+            }
+            None if self.style != style => self.fade = Some((self.t, style)),
+            None => {}
+        }
+    }
+
+    /// Whether a change of background is under way (it is drawn every frame until it is done).
+    pub fn fading(&self) -> bool {
+        self.fade.is_some()
+    }
+
+    /// How bright the background is drawn, 0..1, and the style is switched halfway through a change.
+    fn fade_step(&mut self) -> f32 {
+        let Some((at, to)) = self.fade else { return 1.0 };
+        let k = (self.t - at) / FADE;
+        if k < 1.0 {
+            return 1.0 - smooth(0.0, 1.0, k);
+        }
+        if self.style != to {
+            self.style = to;
             self.seed_rain();
         }
+        if k >= 2.0 {
+            self.fade = None;
+            return 1.0;
+        }
+        smooth(0.0, 1.0, k - 1.0)
     }
 
     pub fn style(&self) -> Style {
@@ -984,6 +1022,8 @@ impl Field {
         }
 
         let l1 = (LEVELS - 1) as f32;
+        // The background's own levels (not the wordmark's), lower while it changes.
+        let lb = l1 * self.fade_step();
         let (cw, ch, cols, rows) = (self.cw, self.ch, self.cols, self.rows);
         let (sx, sy) = (cw / 95.0, ch / 95.0);
         let (lx, ly) = self.light;
@@ -1134,14 +1174,14 @@ impl Field {
                         if lit > 0.04 {
                             let flick = ((hash[i] * 7.0 + t * (1.5 + hash[i] * 3.0)).floor() as usize).wrapping_mul(2654435761) >> 7;
                             let ci = if g >= 0 { g as usize } else { noi[flick % noi.len()] as usize };
-                            let lv = ((0.12 + lit * 0.82).min(1.0) * quiet[i].max(0.25) * keep * l1).round() as usize;
+                            let lv = ((0.12 + lit * 0.82).min(1.0) * quiet[i].max(0.25) * keep * lb).round() as usize;
                             break 'cell Some((lv, ci));
                         }
                     }
                     let swell = 0.5 + 0.5 * (x * 0.21 - y * 0.33 + tt * 0.07 + qx * 0.35).sin();
                     let bv = ((0.19 + v * v * (0.66 + 0.5 * swell)) * quiet[i] + halo[i] * prog * 0.24 + fl * 0.22 * quiet[i]) * if matrix { 0.55 } else { 1.0 };
                     if g >= 0 {
-                        let lv = ((0.1 + bv * 0.22 + h * 0.5).min(0.58) * keep * l1).round() as usize;
+                        let lv = ((0.1 + bv * 0.22 + h * 0.5).min(0.58) * keep * lb).round() as usize;
                         break 'cell Some((lv, g as usize));
                     }
                     let (ci, lv);
@@ -1150,18 +1190,18 @@ impl Field {
                         if hs < 0.0045 && quiet[i] > 0.9 {
                             // A far star, twinkling slowly.
                             ci = if hs < 0.0015 { self.star_star } else { self.star_plus };
-                            lv = ((0.17 + 0.07 * (t * (0.4 + hs * 160.0) + hs * 4000.0).sin()) * l1).round() as usize;
+                            lv = ((0.17 + 0.07 * (t * (0.4 + hs * 160.0) + hs * 4000.0).sin()) * lb).round() as usize;
                         } else {
                             // Sparse dust so the dark never reads as empty.
                             if hs > (bv - 0.14) * 2.6 {
                                 break 'cell None;
                             }
                             ci = bgi[1];
-                            lv = 4;
+                            lv = (4.0 * lb / l1).round() as usize;
                         }
                     } else {
                         ci = bgi[(1 + ((bv - 0.32) * 10.0).floor() as usize).min(6)];
-                        lv = ((0.05 + bv * 0.24).min(0.34) * keep * l1).round() as usize;
+                        lv = ((0.05 + bv * 0.24).min(0.34) * keep * lb).round() as usize;
                     }
                     Some((lv, ci))
                 };
@@ -1177,5 +1217,33 @@ impl Field {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_background_fades_in_after_the_old_one_fades_out() {
+        let mut f = Field::new(320.0, 200.0, 1.0, 0.0);
+        f.set_style(Style::Matrix);
+        assert!(f.fading());
+        // The old one first, on its way out.
+        f.frame(0.03);
+        assert_eq!(f.style(), Style::Origin);
+        // Changed back while it fades out: the change goes to Vade's again.
+        f.set_style(Style::Origin);
+        for _ in 0..(2.0 * FADE / 0.03) as usize + 2 {
+            f.frame(0.03);
+        }
+        assert!(!f.fading());
+        assert_eq!(f.style(), Style::Origin);
+        f.set_style(Style::Matrix);
+        for _ in 0..(2.0 * FADE / 0.03) as usize + 2 {
+            f.frame(0.03);
+        }
+        assert!(!f.fading());
+        assert_eq!(f.style(), Style::Matrix);
     }
 }
