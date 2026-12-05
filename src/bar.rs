@@ -97,6 +97,17 @@ fn running(f: &Facts) -> bool {
     !f.model.is_empty() && !matches!(f.phase.as_str(), "" | "stopped")
 }
 
+/// An agent's name as people know it.
+fn agent_name(agent: &str) -> &'static str {
+    match agent {
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "pi" => "Pi",
+        "hermes" => "Hermes",
+        _ => "OpenCode",
+    }
+}
+
 /// What the bar shows, as one JSON object.
 pub fn status(f: &Facts) -> Value {
     let serving = f.sparks.iter().filter(|s| s.state == "serving").count();
@@ -139,6 +150,8 @@ pub fn status(f: &Facts) -> Value {
         "others": f.others.iter().map(|(n, k, a, p, st)| json!({ "name": n, "kind": k, "address": a, "can_power": p, "state": st })).collect::<Vec<_>>(),
         "watts": watts, "memory_used": used, "memory_total": total,
         "locked": f.locked.clone().unwrap_or_default(),
+        // The agent the panel's >_ and make icons open (Omarchy's default, when Orbit starts it).
+        "agent": agent_name(crate::code::default_agent()),
     })
 }
 
