@@ -4402,7 +4402,7 @@ impl Stage {
         // What runs, as the first thing read.
         let state: Element<'_, Msg> = match &v.status {
             _ if v.checking => text(format!("Asking Vade what is running{}", dots(time))).font(MONO).size(WORD).color(rgb(pal.muted, 1.0)).into(),
-            Some(s) if s.ready => column![text(format!("{} is running{}", bar::title(&s.model), if s.copies > 1 { format!(" as {} copies", s.copies) } else { String::new() })).font(MONO).size(BODY).color(rgb(pal.ink3, 1.0)), text(if s.endpoint.is_empty() { "on the head".to_string() } else { format!("at {} on the head", s.endpoint) }).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0))].spacing(2).into(),
+            Some(s) if s.ready => column![text(format!("{} is running{}", bar::title(&s.model), if s.copies > 1 { format!(" as {} replicas", s.copies) } else { String::new() })).font(MONO).size(BODY).color(rgb(pal.ink3, 1.0)), text(if s.endpoint.is_empty() { "on the head".to_string() } else { format!("at {} on the head", s.endpoint) }).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0))].spacing(2).into(),
             Some(s) if v.running() => text(format!("{} is {}{}", bar::title(&s.model), s.phase, dots(time))).font(MONO).size(BODY).color(rgb(pal.text, 1.0)).into(),
             Some(_) => text("Nothing is running.").font(MONO).size(WORD).color(rgb(pal.muted, 1.0)).into(),
             None => text(v.error.clone().unwrap_or_default()).font(MONO).size(WORD).color(rgb(pal.text, 1.0)).into(),
@@ -4430,7 +4430,7 @@ impl Stage {
             // As one server on them, or as a copy on each (Vade's replicas).
             if self.copyable() {
                 let mut ways = row![text("as").font(MONO).size(WORD).color(rgb(pal.muted, 1.0)), Space::with_width(10)].align_y(Alignment::Center);
-                for (word, copies) in [("one", false), ("copies", true)] {
+                for (word, copies) in [("one", false), ("replicas", true)] {
                     let on = copies == self.copies;
                     ways = ways.push(button(text(word).font(MONO).size(WORD)).padding([4, 11]).on_press(Msg::Copies(copies)).style(move |_, status| button::Style {
                         background: Some(Background::Color(rgb(pal.ink1, if on { 0.9 } else { 0.0 }))),
@@ -4442,7 +4442,7 @@ impl Stage {
                 }
                 right = right.push(ways);
                 if self.copies {
-                    right = right.push(small(format!("Each Spark runs its own copy of {}, all at one address. One chat runs at one Spark's speed; more chats run at once.", k.title)));
+                    right = right.push(small(format!("Each Spark runs its own replica of {}, all at one address (Vade's replicas). One chat runs at one Spark's speed; more chats run at once.", k.title)));
                 }
             }
             // Which ones, when not all of them: click the Sparks that should run it.
@@ -4488,7 +4488,7 @@ impl Stage {
         if this_runs {
             right = right.push(row![act("Chat with it", true, 1.0, pal, Some(Msg::Go(Scene::Chat))), look::sure("Stop", armed("stop"), pal, (!busy).then_some(Msg::Stop))].spacing(10));
             if self.copyable() && v.setup.len() < total {
-                right = right.push(small("To run it on more Sparks as copies, stop it, then choose “as copies” and start it again.".into()));
+                right = right.push(small("To run it on more Sparks as replicas, stop it, then choose “as replicas” and start it again.".into()));
             }
         } else if v.running() {
             right = right.push(small("Another model is running. Stop it before starting this one.".into()));
@@ -5556,7 +5556,7 @@ impl Stage {
             // A stop under way (from here, or Vade's own phase says so): it says that, not running or loading.
             Some(s) if !s.model.is_empty() && (self.ran.running_jobs().any(|j| j.kind == "stop") || (s.phase.contains("stop") && s.phase != "stopped")) => format!("{} is stopping{}", bar::title(&s.model), dots(self.field.time())),
             Some(s) if s.ready && s.active > 0 => format!("{} is answering", bar::title(&s.model)),
-            Some(s) if s.ready => format!("{} is running{}", bar::title(&s.model), if s.copies > 1 { format!(" as {} copies", s.copies) } else { String::new() }),
+            Some(s) if s.ready => format!("{} is running{}", bar::title(&s.model), if s.copies > 1 { format!(" as {} replicas", s.copies) } else { String::new() }),
             // A start from here: loading until the engine itself answers as ready.
             // With a percentage that moves, the dots are not needed (as on Models).
             _ if starting => format!("{} is loading{}", run::KNOWN[self.model].title, if self.progress > 0.01 { format!(" · {:.0} %", self.progress * 100.0) } else { dots(self.field.time()).to_string() }),
