@@ -1224,7 +1224,12 @@ impl Stage {
                 (other, _) => {
                     if let Some(to) = other.strip_prefix("cable ") {
                         match self.cable_plan(to) {
-                            Some((from, chain, check)) => run::ring_copy(shared, &c, k, &from, &chain, check),
+                            Some((from, chain, check)) => {
+                                let setup = self.stage_setup(std::iter::once(&from).chain(chain.iter().map(|(r, _)| r)));
+                                if !run::ring_copy(shared, &c, k, &from, &chain, check, &setup) {
+                                    self.note = Some("The Sparks' names are not plain enough to run this safely.".into());
+                                }
+                            }
                             None => self.note = Some("No way over the cables was found: the app does not know the cables between these Sparks yet. Open Setup → Cables once, then try again.".into()),
                         }
                     } else if let Some(way) = other.strip_prefix("spread ") {
@@ -1237,7 +1242,8 @@ impl Stage {
                                     ("store", Some(s)) => run::Seed::Store(s),
                                     _ => run::Seed::Hub,
                                 };
-                                if !run::spread(shared, &c, k, seed, &first, &chain) {
+                                let setup = self.stage_setup(std::iter::once(&first).chain(chain.iter().map(|(r, _)| r)));
+                                if !run::spread(shared, &c, k, seed, &first, &chain, &setup) {
                                     self.note = Some("The Sparks' names are not plain enough to run this safely.".into());
                                 }
                             }
@@ -1371,7 +1377,8 @@ impl Stage {
         // Checked at the copy's end: the Sparks it went to, and its source when unchecked.
         let covered: Vec<String> = copy.as_ref().map(|(f, chain, check)| chain.iter().map(|(r, _)| r.device.address.clone()).chain(check.then(|| f.device.address.clone())).collect()).unwrap_or_default();
         let check: Vec<run::Reach> = unchecked.into_iter().filter(|r| !covered.contains(&r.device.address)).collect();
-        let script = run::ready_script(k, seed.as_ref().map(|(s, r)| (run::Seed::Store(s), r)), copy.as_ref().map(|(f, chain, c)| (f, chain.as_slice(), *c)), &check, &chosen).ok_or_else(|| "The Sparks' names are not plain enough to run this safely.".to_string())?;
+        let setup = copy.as_ref().map(|(f, chain, _)| self.stage_setup(std::iter::once(f).chain(chain.iter().map(|(r, _)| r)))).unwrap_or_default();
+        let script = run::ready_script(k, seed.as_ref().map(|(s, r)| (run::Seed::Store(s), r)), copy.as_ref().map(|(f, chain, c)| (f, chain.as_slice(), *c, setup.as_str())), &check, &chosen).ok_or_else(|| "The Sparks' names are not plain enough to run this safely.".to_string())?;
         let mut said = vec![];
         if let Some((s, r)) = &seed {
             said.push(format!("copies {} GB from {} to {}", k.gb, s.name, r.device.name));
@@ -1394,6 +1401,23 @@ impl Stage {
             let chain = self.chain_from(&first, left.iter().filter(|t| *t != f).cloned().collect())?;
             chain.iter().all(|(r, ip)| *ip != r.device.address && !ip.is_empty()).then_some((first, chain))
         })
+    }
+
+    /// These Sparks in Vade's setup format, for `vade stage`: each one's login and its own address
+    /// on the cable to each of the others it is joined to.
+    fn stage_setup<'a>(&self, sparks: impl Iterator<Item = &'a run::Reach>) -> String {
+        let sparks: Vec<&run::Reach> = sparks.collect();
+        let mut s = String::from("# Written by Orbit in vade setup's format, for vade stage.\n");
+        for r in &sparks {
+            s.push_str(&format!("[machine {}]\nssh = {}\n", run::label(r), r.name));
+            for p in sparks.iter().filter(|p| p.device.address != r.device.address) {
+                if let Some(ip) = self.cable_ip(&p.device.address, &r.device.address) {
+                    s.push_str(&format!("fabric.{} = {ip}\n", run::label(p)));
+                }
+            }
+            s.push('\n');
+        }
+        s
     }
 
     /// The line of Sparks a copy goes along from `from` to every one of `left`: each next one

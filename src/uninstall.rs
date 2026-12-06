@@ -83,6 +83,15 @@ for s in "$h"/.ssh/orbit-app-*; do
   [ ${#n} -eq 40 ] && case "$n" in *[!0-9a-f]*) ;; *) ssh -O exit -o ControlPath="$s" orbit-app >/dev/null 2>&1; rm -f -- "$s" ;; esac
 done
 for p in /tmp/orbit-copy-*; do [ -p "$p" ] && [ -O "$p" ] && rm -f -- "$p"; done
+# What let one Spark reach the others for Vade's stage: the marked lines, and the key Orbit made for it.
+for f in "$h/.ssh/authorized_keys" "$h/.ssh/known_hosts"; do
+  if [ -f "$f" ] && grep -q ' orbit-app-spark-trust$' "$f"; then
+    t=$(mktemp "$h/.ssh/.orbit-app-trust.XXXXXX") || exit 4
+    { grep -v ' orbit-app-spark-trust$' "$f" || true; } > "$t" && cat "$t" > "$f" && echo "removed the other Sparks' lines from ~/.ssh/${f##*/}"
+    rm -f -- "$t"
+  fi
+done
+if [ -e "$h/.orbit-app/spark-key-by-orbit" ]; then rm -f -- "$h/.ssh/id_ed25519" "$h/.ssh/id_ed25519.pub"; echo "removed the key Orbit made for copies between the Sparks"; fi
 for d in "$h/.orbit-app" "$h/.vade-app"; do if [ -e "$d" ]; then rm -rf -- "$d" && echo "removed ~/${d##*/}"; fi; done
 k="$h/.ssh/authorized_keys"
 n=0; [ -n "$blob" ] && [ -f "$k" ] && n=$(awk -v b="$blob" '{ for (i = 1; i <= NF; i++) if ($i == b) { c++; next } } END { print c + 0 }' "$k")
@@ -179,6 +188,7 @@ pub fn parts(d: &Device, head: bool) -> String {
     let mut p = vec![if d.this { "nothing in ~/.ssh (this computer)".to_string() } else { "the app's key line in ~/.ssh/authorized_keys (last)".into() }, "~/.orbit-app".into()];
     if d.kind == "spark" {
         p.push("the helper, its sudo rule and cool mode's unit (root; the clock goes back to normal)".into());
+        p.push("what let it reach the other Sparks for copies (marked lines in ~/.ssh, a key Orbit made)".into());
     } else {
         p.push("the rule for restart and power off, if allowed (root)".into());
     }
@@ -486,6 +496,28 @@ mod tests {
         assert_eq!(c.len(), 2);
         assert!(Command::new("bash").args(["-n", "-c", &c[0]]).status().unwrap().success() && Command::new("bash").args(["-n", "-c", &c[1]]).status().unwrap().success());
         assert!(switch_words("admin")[1].contains(r#"user="admin" and key-owner="orbit-app""#));
+    }
+
+    /// A Spark that sent copies with Vade's stage: its key Orbit made and the marked lines go; the
+    /// owner's own lines stay.
+    #[test]
+    fn the_sparks_trust_of_each_other_goes_and_nothing_else() {
+        let h = std::env::temp_dir().join(format!("orbit-trust-{}", std::process::id()));
+        let ssh = h.join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::create_dir_all(h.join(".orbit-app")).unwrap();
+        std::fs::write(h.join(".orbit-app/spark-key-by-orbit"), "").unwrap();
+        std::fs::write(ssh.join("id_ed25519"), "k").unwrap();
+        std::fs::write(ssh.join("id_ed25519.pub"), "ssh-ed25519 AAAk orbit-app-spark-trust").unwrap();
+        std::fs::write(ssh.join("authorized_keys"), "ssh-ed25519 AAAowner me@laptop\nssh-ed25519 AAAspark orbit-app-spark-trust\n").unwrap();
+        std::fs::write(ssh.join("known_hosts"), "10.0.0.2 ssh-ed25519 AAAhost orbit-app-spark-trust\n").unwrap();
+        let out = Command::new("bash").args(["-c", USER, "orbit-app-uninstall", ""]).env("HOME", &h).env("XDG_RUNTIME_DIR", &h).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{said}{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(std::fs::read_to_string(ssh.join("authorized_keys")).unwrap(), "ssh-ed25519 AAAowner me@laptop\n");
+        assert_eq!(std::fs::read_to_string(ssh.join("known_hosts")).unwrap(), "");
+        assert!(!ssh.join("id_ed25519").exists() && !ssh.join("id_ed25519.pub").exists() && !h.join(".orbit-app").exists(), "{said}");
+        std::fs::remove_dir_all(&h).unwrap();
     }
 
     /// The app's last step, run against a made-up home (every place it touches is under a temporary
