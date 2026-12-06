@@ -2059,6 +2059,10 @@ impl Stage {
             self.passing(Some("A model runs on the Sparks: stop it first, then install the engine.".into()));
             return;
         }
+        if self.ran.status.is_none() {
+            self.passing(Some("Vade has not said yet whether a model runs: try again in a moment.".into()));
+            return;
+        }
         if let Some(shared) = &self.engine {
             engine::install_stage(shared);
             self.vade = shared.lock().unwrap().clone();
@@ -2078,7 +2082,8 @@ impl Stage {
         if v.stage_looking || v.nodes.iter().any(|n| working(&n.state)) || v.head_state.as_ref().is_some_and(working) || v.stage_state.as_ref().is_some_and(working) {
             return;
         }
-        let due = step == VadeAfter::Update && v.stage_behind() && v.behind().is_empty() && !self.ran.running();
+        // Only once Vade has said what runs (before that, nothing is known to be stopped).
+        let due = step == VadeAfter::Update && v.stage_behind() && v.behind().is_empty() && self.ran.status.is_some() && !self.ran.running();
         if let Some(shared) = self.engine.as_ref().filter(|_| due) {
             engine::install_stage(shared);
             self.vade = shared.lock().unwrap().clone();
