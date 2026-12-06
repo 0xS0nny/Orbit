@@ -7,7 +7,7 @@
 <p align="center">
   <b>Your rack of NVIDIA DGX Sparks, from one window.</b><br>
   Find the devices, start a model across the Sparks, chat with it or open your coding agent on it.<br>
-  Runs on <a href="https://github.com/wappy-x/Vade">Vade</a>.
+  Runs on <a href="https://vade.lol">Vade</a>.
 </p>
 
 <p align="center">
