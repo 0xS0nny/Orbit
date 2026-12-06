@@ -1,7 +1,7 @@
 # Orbit guide
 
 Orbit (`orbit-app`) is a desktop app for a rack of NVIDIA DGX Sparks that runs on
-[Vade](https://github.com/wappy-x/Vade). Vade is the engine; Orbit sets the rack up, starts and stops models,
+[Vade](https://vade.lol). Vade is the engine; Orbit sets the rack up, starts and stops models,
 moves weights and shows what happens. The program is `orbit-app`, because `vade` is Vade's own command line;
 the installer adds the short name `orbit`.
 
