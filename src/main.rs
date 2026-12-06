@@ -301,6 +301,8 @@ impl std::fmt::Display for Choice {
 /// `from` is "cables", "store" or "hub".
 fn get_job(to: &str, from: &str) -> String {
     match (to, from) {
+        ("all", "store") => "spread store".to_string(),
+        ("all", "hub") => "spread hub".to_string(),
         ("all", _) => "cable ".to_string(),
         (t, _) if t.starts_with("store:") => format!("store-pull {}", &t[6..]),
         (t, "cables") => format!("cable {t}"),
@@ -1052,6 +1054,7 @@ impl Stage {
             Some(("remove", key)) => self.holders().into_iter().filter(|r| key == "all" || r.device.address == key).map(|r| r.device.address).collect(),
             None if what == "check-all" => self.reach.iter().filter(|r| self.ran.held.get(&r.device.address).and_then(|h| h.get(self.model)) == Some(&run::Held::Other) && self.usable(r)).map(|r| r.device.address.clone()).collect(),
             Some(("copy", ip)) => store_of().into_iter().chain(std::iter::once(ip.to_string())).collect(),
+            Some(("spread", way)) => (way == "store").then(store_of).flatten().into_iter().chain(self.reach.iter().filter(|r| !self.usable(r)).map(|r| r.device.address.clone())).collect(),
             _ => sparks(),
         }
     }
@@ -1224,6 +1227,21 @@ impl Stage {
                             Some((from, chain, check)) => run::ring_copy(shared, &c, k, &from, &chain, check),
                             None => self.note = Some("No way over the cables was found: the app does not know the cables between these Sparks yet. Open Setup → Cables once, then try again.".into()),
                         }
+                    } else if let Some(way) = other.strip_prefix("spread ") {
+                        let store = self.ran.sources.get(self.model).and_then(|s| s.iter().find(|s| !s.dir.starts_with("models/"))).cloned();
+                        match (self.spread_plan(), way, &store) {
+                            (None, _, _) => self.note = Some("No line over the cables through these Sparks was found: the app does not know the cables between them yet. Open Setup → Cables once, then try again.".into()),
+                            (Some(_), "store", None) => self.note = Some("The storage box does not hold it (any more): look again.".into()),
+                            (Some((first, chain)), _, _) => {
+                                let seed = match (way, &store) {
+                                    ("store", Some(s)) => run::Seed::Store(s),
+                                    _ => run::Seed::Hub,
+                                };
+                                if !run::spread(shared, &c, k, seed, &first, &chain) {
+                                    self.note = Some("The Sparks' names are not plain enough to run this safely.".into());
+                                }
+                            }
+                        }
                     } else if let Some(key) = other.strip_prefix("remove ") {
                         let holders = self.holders();
                         let targets: Vec<run::Reach> = holders.into_iter().filter(|r| key == "all" || r.device.address == key).collect();
@@ -1263,9 +1281,19 @@ impl Stage {
             w.push(choice("hub", "Hugging Face (download)".into()));
             w
         };
-        if let (true, Some(h)) = (missing.len() > 1, &holder) {
+        // Every Spark that lacks it: over the cables from one that has it; else first to one of
+        // them (from the storage box, or Vade's download) and from there over the cables.
+        if missing.len() > 1 {
+            let mut w = vec![];
+            if let Some(h) = &holder {
+                w.push(choice("cables", format!("{h} over the cables")));
+            }
+            if let Some(s) = &store {
+                w.push(choice("store", format!("{s} (storage), then over the cables")));
+            }
+            w.push(choice("hub", "Hugging Face (download), then over the cables".into()));
             targets.push(choice("all", format!("all {} that lack it", missing.len())));
-            ways.insert("all".to_string(), vec![choice("cables", format!("{h} over the cables"))]);
+            ways.insert("all".to_string(), w);
         }
         for r in missing {
             targets.push(choice(&r.device.address, r.device.name.clone()));
@@ -1343,7 +1371,7 @@ impl Stage {
         // Checked at the copy's end: the Sparks it went to, and its source when unchecked.
         let covered: Vec<String> = copy.as_ref().map(|(f, chain, check)| chain.iter().map(|(r, _)| r.device.address.clone()).chain(check.then(|| f.device.address.clone())).collect()).unwrap_or_default();
         let check: Vec<run::Reach> = unchecked.into_iter().filter(|r| !covered.contains(&r.device.address)).collect();
-        let script = run::ready_script(k, seed.as_ref().map(|(s, r)| (s, r)), copy.as_ref().map(|(f, chain, c)| (f, chain.as_slice(), *c)), &check, &chosen).ok_or_else(|| "The Sparks' names are not plain enough to run this safely.".to_string())?;
+        let script = run::ready_script(k, seed.as_ref().map(|(s, r)| (run::Seed::Store(s), r)), copy.as_ref().map(|(f, chain, c)| (f, chain.as_slice(), *c)), &check, &chosen).ok_or_else(|| "The Sparks' names are not plain enough to run this safely.".to_string())?;
         let mut said = vec![];
         if let Some((s, r)) = &seed {
             said.push(format!("copies {} GB from {} to {}", k.gb, s.name, r.device.name));
@@ -1354,6 +1382,18 @@ impl Stage {
         let to_check: Vec<String> = seed.iter().map(|(_, r)| r.device.address.clone()).chain(covered.iter().cloned()).chain(check.iter().map(|r| r.device.address.clone())).collect();
         said.push(format!("has Vade check every file on {}", names(&to_check)));
         Ok(Some((script, format!("Start first {}, then loads it.", said.join(" and ")))))
+    }
+
+    /// For a copy to every Spark that lacks the chosen model: the one that gets it first, and the
+    /// line on from it, every step over a cable (the home network would take hours for these
+    /// sizes). The first is the one from which such a line reaches all the others.
+    fn spread_plan(&self) -> Option<(run::Reach, Vec<(run::Reach, String)>)> {
+        let left: Vec<String> = self.reach.iter().filter(|r| !self.usable(r)).map(|r| r.device.address.clone()).collect();
+        left.iter().find_map(|f| {
+            let first = self.reach.iter().find(|r| r.device.address == *f)?.clone();
+            let chain = self.chain_from(&first, left.iter().filter(|t| *t != f).cloned().collect())?;
+            chain.iter().all(|(r, ip)| *ip != r.device.address && !ip.is_empty()).then_some((first, chain))
+        })
     }
 
     /// The line of Sparks a copy goes along from `from` to every one of `left`: each next one
@@ -4666,6 +4706,16 @@ impl Stage {
             Some("check-all") => Some("Click again: Vade hashes every file of those copies, all Sparks at once, and fetches only what differs from its pinned revision.".to_string()),
             Some(a) if a.starts_with("pull ") => Some(format!("Click again to download {} GB from the Hugging Face Hub to that Spark and check every file.", k.gb)),
             Some(a) if a.starts_with("cable ") => Some(format!("Click again: {} GB will go over the 200G cables from a Spark that holds it (each Spark in line stores it and passes it on), then Vade checks every copy.", k.gb)),
+            Some(a) if a.starts_with("spread ") => Some(match self.spread_plan() {
+                Some((first, chain)) => format!(
+                    "Click again: {} GB go {} to {}, then over the 200G cables to {} (each Spark in line stores it and passes it on); then Vade checks every copy.",
+                    k.gb,
+                    if a == "spread store" { "from the storage box" } else { "with Vade's download from Hugging Face" },
+                    first.device.name,
+                    chain.iter().map(|(r, _)| r.device.name.as_str()).collect::<Vec<_>>().join(", ")
+                ),
+                None => "No line over the cables through these Sparks is known yet: open Setup → Cables once.".to_string(),
+            }),
             Some(a) if a.starts_with("store-pull ") => Some(format!("Click again to download {} GB from the Hugging Face Hub into the storage folder and check every file; the Sparks then copy it from there.", k.gb)),
             Some(a) if a.starts_with("copy ") => Some(format!("Click again to copy {} GB to that Spark.", k.gb)),
             _ => None,
