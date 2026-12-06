@@ -33,6 +33,18 @@ impl Known {
         if self.pull.is_empty() { format!("{}@{}", self.repo, self.revision) } else { self.pull.to_string() }
     }
 
+    /// Who made the model (not who packed this copy: NVIDIA's FP4-Local builds are of Alibaba's
+    /// Qwen and Z.ai's GLM). The model list is grouped by it.
+    pub fn maker(&self) -> &'static str {
+        match self.title.split(' ').next().unwrap_or("") {
+            t if t.starts_with("Qwen") => "Alibaba",
+            "Inkling" => "Thinking Machines",
+            "GLM" => "Z.ai",
+            "Ergo" => "Amazon",
+            _ => "Others",
+        }
+    }
+
     /// Vade's own name for it, as its setup and its plan spell it.
     pub fn name(&self) -> String {
         self.repo.rsplit('/').next().unwrap_or("").to_lowercase()
@@ -1451,6 +1463,13 @@ mod tests {
         let k = Known { title: "test", repo: "orbit-test/cable-copy", revision: "0", gb: 0.0, sparks: &[1], up: &[], note: "", pull: "" };
         let chain: Vec<(Reach, String)> = [("spark-b2", "10.20.0.12"), ("spark-c3", "10.20.2.13"), ("spark-d4", "10.20.4.14")].iter().map(|(n, ip)| (reach(n), ip.to_string())).collect();
         std::fs::write(std::env::var("ORBIT_CABLE_SCRIPT").unwrap(), ring_copy_script(&k, &reach("spark-a1"), &chain, 29993, false)).unwrap();
+    }
+
+    #[test]
+    fn every_model_has_its_maker() {
+        let makers: Vec<&str> = KNOWN.iter().map(Known::maker).collect();
+        assert!(!makers.contains(&"Others"), "{makers:?}");
+        assert_eq!(KNOWN.iter().filter(|k| k.maker() == "Alibaba").count(), 3);
     }
 
     fn reach(name: &str) -> Reach {
