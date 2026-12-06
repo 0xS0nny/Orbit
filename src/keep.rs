@@ -62,6 +62,14 @@ pub fn kwh(days: &[Day], other_watts: f32) -> f64 {
         .sum()
 }
 
+/// Only what a meter measured at the wall, over every day written down: its kWh, and the first day
+/// it measured (None before there was a meter). No estimate is in it: minutes the meter did not
+/// answer, and the days before it, are left out, not guessed.
+pub fn measured(days: &[Day]) -> (f64, Option<i64>) {
+    let from = days.iter().filter(|d| d.wall_minutes > 0.0).map(|d| d.day).min();
+    (days.iter().filter(|d| d.wall_minutes > 0.0).map(|d| d.wall).sum(), from)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Keep {
     pub looking: bool,
@@ -156,7 +164,7 @@ echo "zone=$OFF"
 echo ==
 tail -n 2900 "$H" 2>/dev/null
 echo ==
-awk -v off="$OFF" 'NR == 1 { po = ($2 == 1 && $4 > 0) ? $4 + 0 : 0; pi = ($2 == 1 && $5 > 0) ? $5 + 0 : 0 } NR > 1 && $1 >= pa { d = int(($1 + off) / 86400); if ($2 == 1 && $4 > 0) { w[d] += ($4 >= po ? $4 - po : $4); po = $4 + 0 } if ($2 == 1 && $5 > 0) { r[d] += ($5 >= pi ? $5 - pi : $5); pi = $5 + 0 } dt = $1 - pa; if (dt > 120) dt = 120; k[d] += $6 * dt / 3600000; m[d] += dt / 60; if ($2 == 1) y[d] += dt / 60; if (NF >= 7 && $7 != "-") { if ($1 - pa > 120 && NF >= 8 && $8 != "-" && pc != "" && $8 + 0 >= pc) { g = ($1 - pa) / 60; wk[d] += $8 - pc; wm[d] += g; m[d] += g - dt / 60 } else { wk[d] += $7 * dt / 3600000; wm[d] += dt / 60 } } } { pa = $1; pc = (NF >= 8 && $8 != "-") ? $8 + 0 : "" } END { for (d in m) print d, w[d] + 0, r[d] + 0, k[d] + 0, y[d] + 0, m[d], wk[d] + 0, wm[d] + 0 }' "$H" 2>/dev/null | sort -n | tail -n 400
+awk -v off="$OFF" 'NR == 1 { po = ($2 == 1 && $4 > 0) ? $4 + 0 : 0; pi = ($2 == 1 && $5 > 0) ? $5 + 0 : 0 } NR > 1 && $1 >= pa { d = int(($1 + off) / 86400); if ($2 == 1 && $4 > 0) { w[d] += ($4 >= po ? $4 - po : $4); po = $4 + 0 } if ($2 == 1 && $5 > 0) { r[d] += ($5 >= pi ? $5 - pi : $5); pi = $5 + 0 } dt = $1 - pa; if (dt > 120) dt = 120; k[d] += $6 * dt / 3600000; m[d] += dt / 60; if ($2 == 1) y[d] += dt / 60; if (NF >= 7 && $7 != "-") { if ($1 - pa > 120 && NF >= 8 && $8 != "-" && pc != "" && $8 + 0 >= pc) { g = ($1 - pa) / 60; wk[d] += $8 - pc; wm[d] += g; m[d] += g - dt / 60 } else { wk[d] += $7 * dt / 3600000; wm[d] += dt / 60 } } } { pa = $1; pc = (NF >= 8 && $8 != "-") ? $8 + 0 : "" } END { for (d in m) print d, w[d] + 0, r[d] + 0, k[d] + 0, y[d] + 0, m[d], wk[d] + 0, wm[d] + 0 }' "$H" 2>/dev/null | sort -n
 true"#;
 
 fn parse_days(text: &str) -> Vec<Day> {
@@ -288,6 +296,16 @@ mod tests {
         assert_eq!(days.len(), 2);
         // 0.6 kWh of the cards, plus 100 W for 36 hours of writing.
         assert!((kwh(&days, 100.0) - (0.6 + 3.6)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn in_all_counts_only_what_the_wall_meter_measured() {
+        // A day before the meter (cards only), a day it measured half of, a day it measured whole.
+        let days = parse_days("20789 0 0 2.0 0 1440 0 0\n20790 0 0 1.0 0 1440 3.0 720\n20791 0 0 1.0 0 1440 6.5 1440\n");
+        let (kwh, from) = measured(&days);
+        assert!((kwh - 9.5).abs() < 1e-9, "{kwh}");
+        assert_eq!(from, Some(20790));
+        assert_eq!(measured(&days[..1]), (0.0, None));
     }
 
     #[test]

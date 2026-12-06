@@ -5935,6 +5935,13 @@ impl Stage {
             let pairing = matches!(self.meter_job, Some("pair" | "connect")) && k.doing.is_some();
             let turning = |title: &'static str, under: String| column![text(title).font(MONO).size(11.5).color(rgb(pal.muted, 1.0)), container(look::spinner(self.field.time(), 18.0, rgb(pal.ink3, 1.0))).height(26).center_y(26), text(format!("{under}{}", dots(self.field.time()))).font(MONO).size(11.5).color(rgb(pal.muted, 1.0))].spacing(2).width(Length::Fill);
             let written_month: f64 = month.iter().map(|d| d.written).sum();
+            // In all: only what the meter measured at the wall, from its first day.
+            let (kwh_all, all_from) = keep::measured(&k.days);
+            let from_day = all_from.map(|d| {
+                let ((y, mo, dd), (ty, _, _)) = (grid::civil(d), grid::civil(today));
+                let m = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(mo as usize).clamp(1, 12) - 1];
+                if y == ty { format!("{dd} {m}") } else { format!("{dd} {m} {y}") }
+            });
             let day = keep::sum(&k.lines, now - 86_400);
             let mut power = column![
                 row![label("POWER AND WHAT IT COSTS"), act("i", self.energy_info, 1.0, pal, Some(Msg::EnergyInfo))].spacing(10).align_y(Alignment::Center),
@@ -5948,6 +5955,7 @@ impl Stage {
                         ("today, 30 days", format!("the keeper on {head} writes down the wall's watts once a minute; each minute counts its watts for its length. Days before the meter (and minutes it did not answer) count the graphics cards plus your estimate, as before. Days run in {head}'s time zone.")),
                         ("cost", "the kWh times your price.".into()),
                         ("per M tokens", "the cost of the last 30 days, idle time included, divided by the tokens written in those 30 days.".into()),
+                        ("in all", format!("only what the meter measured at the wall{}, times your price: no estimate. Days before the meter and minutes it did not answer are left out.", from_day.as_ref().map(|d| format!(", since {d}")).unwrap_or_default())),
                         ("gaps", format!("while {head} is off or waits for its disk password, nothing is written down: such a gap counts two minutes at most.")),
                     ]
                 } else { vec![
@@ -5955,6 +5963,7 @@ impl Stage {
                     ("today, 30 days", format!("the keeper on {head} writes down the graphics cards' watts once a minute; each minute counts its watts for its length. Your estimate is added for every minute written down. Days run in {head}'s time zone.")),
                     ("cost", "the kWh times your price.".into()),
                     ("per M tokens", "the cost of the last 30 days, idle time included, divided by the tokens written in those 30 days.".into()),
+                    ("in all", "only what a meter measures at the wall, so nothing until there is one.".into()),
                     ("not measured", "the rest of each Spark (processor, memory, network cards, SSD, fan, its power supply) and every other device (switch, storage, the head): the Sparks only report their graphics cards. These are in the numbers only as your estimate, so the bill at the wall is higher than the graphics cards alone.".into()),
                     ("gaps", format!("while {head} is off or waits for its disk password, nothing is written down: such a gap counts two minutes at most.")),
                 ] };
@@ -5976,6 +5985,10 @@ impl Stage {
                     tile("today", format!("{kwh_today:.2} kWh"), money(kwh_today)),
                     tile("30 days", format!("{kwh_month:.1} kWh"), money(kwh_month)),
                     tile("per M tokens", if energy.price > 0.0 && written_month > 0.0 { format!("{}{:.2}", energy.sign(), kwh_month * energy.price as f64 / written_month * 1e6) } else { "–".into() }, "written, 30 days".into()),
+                    match &from_day {
+                        Some(d) => tile("in all", format!("{kwh_all:.1} kWh"), format!("{} · since {d}", money(kwh_all))),
+                        None => tile("in all", "–".into(), "needs a meter at the wall".into()),
+                    },
                 ]
                 .spacing(10),
             );
@@ -6108,7 +6121,7 @@ impl Stage {
             let legend = row![words("less"), swatch(pal.ink1, 0.45), swatch(pal.ink2, 0.55), swatch(pal.ink2, 1.0), swatch(pal.ink3, 0.85), swatch(pal.sel, 1.0), words("more")].spacing(4).align_y(Alignment::Center);
             let grid_side = column![label("TOKENS · DAY BY DAY"), squares, row![Space::with_width(grid::LEFT), legend]].spacing(8);
             // Under the squares, as tiles: they fit any width.
-            let days_with = k.days.iter().filter(|d| d.written > 0.0).count();
+            let days_with = k.days.iter().filter(|d| d.written > 0.0 && d.day > today - 400).count();
             let sums = row![
                 tile("in all", count(total), "tokens written".into()),
                 tile("busiest day", if busiest > 0.0 { count(busiest) } else { "–".into() }, busiest_day.map(|d| d.to_string()).unwrap_or_default()),
