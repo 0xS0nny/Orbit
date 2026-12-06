@@ -1178,7 +1178,7 @@ fn stage_script(k: &Known, from: &Reach, chain: &[(Reach, String)], check_source
     let dir = format!("~/models/{}", k.repo);
     let mut s = String::from("set -o pipefail\n");
     if check_source {
-        s.push_str(&vade_check(ssh, &[from.clone()], k));
+        s.push_str(&vade_check(ssh, std::slice::from_ref(from), k));
         s.push('\n');
     }
     // The key it reaches the others with: its own, or one made for this (and marked, so that the
@@ -1380,7 +1380,8 @@ mod tests {
         let (a, b, c) = (reach("spark-a"), reach("spark-b"), reach("spark-c"));
         let both = ready_script(&KNOWN[4], None, Some((&a, &[(b.clone(), "10.20.0.12".to_string())], true, "[machine a]\n")), &[c.clone()], &[a.clone(), b.clone(), c.clone()]).unwrap();
         assert!(std::process::Command::new("bash").args(["-n", "-c", &both]).status().unwrap().success(), "{both}");
-        assert!(both.contains("vade stage ~/models/nvidia/GLM-5.3-Flash-FP4-Local --hosts spark-b") && both.contains("vade pull nvidia/GLM-5.3-Flash-FP4-Local@76348ddb2be2e35e39ecfc00e75dc07703f4f3d5") && both.matches("vade models --json").count() == 3);
+        // Vade's own list says it holds the revision: after the stage on spark-b, and on every chosen Spark before the start.
+        assert!(both.contains("vade stage ~/models/nvidia/GLM-5.3-Flash-FP4-Local --hosts spark-b") && both.contains("vade pull nvidia/GLM-5.3-Flash-FP4-Local@76348ddb2be2e35e39ecfc00e75dc07703f4f3d5") && both.matches("vade models --json").count() == 4);
         let only = ready_script(&KNOWN[4], None, None, &[a.clone()], &[a.clone(), b]).unwrap();
         assert!(std::process::Command::new("bash").args(["-n", "-c", &only]).status().unwrap().success() && !only.contains("vade stage"));
         assert!(ready_script(&KNOWN[4], None, None, &[reach("a; rm -rf x")], &[a]).is_none());
