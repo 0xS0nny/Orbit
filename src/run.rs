@@ -33,6 +33,18 @@ impl Known {
         if self.pull.is_empty() { format!("{}@{}", self.repo, self.revision) } else { self.pull.to_string() }
     }
 
+    /// Who made the model (not who packed this copy: NVIDIA's FP4-Local builds are of Alibaba's
+    /// Qwen and Z.ai's GLM). The model list is grouped by it.
+    pub fn maker(&self) -> &'static str {
+        match self.title.split(' ').next().unwrap_or("") {
+            t if t.starts_with("Qwen") => "Alibaba",
+            "Inkling" => "Thinking Machines",
+            "GLM" => "Z.ai",
+            "Ergo" => "Amazon",
+            _ => "Others",
+        }
+    }
+
     /// Vade's own name for it, as its setup and its plan spell it.
     pub fn name(&self) -> String {
         self.repo.rsplit('/').next().unwrap_or("").to_lowercase()
@@ -1464,6 +1476,13 @@ mod tests {
         let chain: Vec<(Reach, String)> = std::env::var("ORBIT_STAGE_TO").unwrap().split_whitespace().map(|t| { let w: Vec<&str> = t.split('=').collect(); (r(w[0], w[1]), w[2].to_string()) }).collect();
         let setup = std::fs::read_to_string(std::env::var("ORBIT_STAGE_SETUP").unwrap()).unwrap();
         std::fs::write(std::env::var("ORBIT_STAGE_SCRIPT").unwrap(), stage_script(&KNOWN[1], &from, &chain, false, &setup).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn every_model_has_its_maker() {
+        let makers: Vec<&str> = KNOWN.iter().map(Known::maker).collect();
+        assert!(!makers.contains(&"Others"), "{makers:?}");
+        assert_eq!(KNOWN.iter().filter(|k| k.maker() == "Alibaba").count(), 3);
     }
 
     fn reach(name: &str) -> Reach {

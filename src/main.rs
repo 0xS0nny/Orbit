@@ -109,7 +109,9 @@ impl Word {
     }
 }
 
-/// What the stage shows.
+/// A maker in the model list: its name, its models' rows, and what they do (shown when folded).
+type Maker<'a> = (&'static str, Vec<Element<'a, Msg>>, Vec<String>);
+
 /// Where an update of Vade started from here has got to: its installs, then `vade install` on the head.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum VadeAfter {
@@ -117,6 +119,7 @@ enum VadeAfter {
     Stage,
 }
 
+/// What the stage shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Scene {
     Welcome,
@@ -218,6 +221,8 @@ enum Msg {
     InstallHead,
     Grant,
     Model(usize),
+    /// A maker's models in the list, shown or folded away.
+    Maker(&'static str),
     Count(usize),
     /// The model as one server on the Sparks, or as a copy on each of them (Vade's replicas).
     Copies(bool),
@@ -480,6 +485,8 @@ struct Stage {
     armed_at: Instant,
     /// The Sparks picked to run the chosen model, in the order picked (empty: the first ones).
     picked: Vec<String>,
+    /// Makers whose models are folded away in the model list.
+    folded: BTreeSet<&'static str>,
     /// The Sparks the start under way loads the model onto (their addresses).
     starting: Vec<String>,
     /// What the pointer rests on, and a card that is closing (with the view it was on).
@@ -737,6 +744,7 @@ impl Stage {
             armed_seen: None,
             armed_at: Instant::now(),
             picked: vec![],
+            folded: BTreeSet::new(),
             starting: vec![],
             hover: None,
             hover_gone: None,
@@ -3525,6 +3533,11 @@ impl Stage {
             }
             Msg::GoOn if self.scene == Scene::Prepare => self.engine(),
             Msg::GoOn => self.run(),
+            Msg::Maker(m) => {
+                if !self.folded.remove(m) {
+                    self.folded.insert(m);
+                }
+            }
             Msg::Model(i) => {
                 self.picked.clear();
                 self.model = i.min(run::KNOWN.len() - 1);
@@ -4514,8 +4527,10 @@ impl Stage {
         // Side by side in a wide window, one above the other in a narrow one.
         let narrow = self.size.width < 1040.0;
 
-        // The models: one row each, with where its weights are.
+        // The models: one row each, with where its weights are, under who made them.
         let mut models = column![label("MODELS")].spacing(8).width(if narrow { Length::Fill } else { Length::Fixed(400.0) });
+        // Each maker's rows, and what stands on its line when they are folded away.
+        let mut makers: Vec<Maker<'_>> = vec![];
         for (i, k) in KNOWN.iter().enumerate() {
             let on = i == self.model;
             // Copies Vade starts from: checked ones, and complete ones it has not hashed.
@@ -4562,12 +4577,39 @@ impl Stage {
                 ("not here yet".to_string(), pal.faint)
             };
             let running = v.status.as_ref().is_some_and(|s| v.running() && s.model == k.name());
+            let said = if running { Some(format!("{} running", k.title)) } else if colour == pal.sel { Some(format!("{} {place}", k.title)) } else if on { Some(format!("{} chosen", k.title)) } else { None };
             let body = column![
                 row![text(k.title).font(MONO).size(BODY).color(rgb(if on { pal.sel } else { pal.text }, 1.0)), Space::with_width(Length::Fill), text(if running { "running".to_string() } else { format!("{} GB", k.gb) }).font(MONO).size(SMALL).color(rgb(if running { pal.ink3 } else { pal.muted }, 1.0))].align_y(Alignment::Center),
                 text(place).font(MONO).size(SMALL).color(rgb(colour, 1.0)),
             ]
             .spacing(3);
-            models = models.push(button(container(body).width(Length::Fill).padding([9, 14]).style(move |_| boxed(pal, on))).padding(0).on_press(Msg::Model(i)).style(|_, _| button::Style::default()));
+            let row_: Element<'_, Msg> = button(container(body).width(Length::Fill).padding([9, 14]).style(move |_| boxed(pal, on))).padding(0).on_press(Msg::Model(i)).style(|_, _| button::Style::default()).into();
+            match makers.iter_mut().find(|(m, _, _)| *m == k.maker()) {
+                Some((_, rows, says)) => {
+                    rows.push(row_);
+                    says.extend(said);
+                }
+                None => makers.push((k.maker(), vec![row_], said.into_iter().collect())),
+            }
+        }
+        for (maker, rows, says) in makers {
+            let folded = self.folded.contains(maker);
+            let n = rows.len();
+            let after = if folded && !says.is_empty() { says.join(" · ") } else { format!("{n} model{}", if n == 1 { "" } else { "s" }) };
+            let head = row![
+                text(format!("{} {}", if folded { "▸" } else { "▾" }, maker.to_uppercase())).font(MONO).size(SMALL).color(rgb(pal.ink3, 1.0)),
+                Space::with_width(Length::Fill),
+                text(after).font(MONO).size(SMALL).color(rgb(if folded && !says.is_empty() { pal.sel } else { pal.muted }, 1.0)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+            let hover = move |_: &iced::Theme, status: button::Status| button::Style { background: matches!(status, button::Status::Hovered).then(|| Background::Color(rgb(pal.sel, 0.08))), border: Border { radius: 6.0.into(), ..Border::default() }, ..button::Style::default() };
+            models = models.push(button(head).width(Length::Fill).padding([4, 6]).on_press(Msg::Maker(maker)).style(hover));
+            if !folded {
+                for r in rows {
+                    models = models.push(r);
+                }
+            }
         }
 
         if !v.unasked.is_empty() && !v.checking {
