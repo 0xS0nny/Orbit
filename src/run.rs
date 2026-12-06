@@ -994,6 +994,48 @@ pub fn down(shared: &Shared, c: &Ctx) {
     long(shared, c, &c.head, "stop", "vade down".into(), "rm -f ~/.orbit-app/wanted; vade down".into(), all_sparks(c));
 }
 
+/// The start of a model that runs, as an Orbit (this one or another) ran it on the head: the
+/// command it showed and its whole script, so that it can be run once more as it was.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Again {
+    pub label: String,
+    pub script: String,
+}
+
+/// What the head keeps of the last start Orbit ran there: its record, the model its launch plan
+/// named, and its script without the exit line `long` adds to every job.
+const LAST_START: &str = r#"d=~/.orbit-app; [ "$(sed -n 1p $d/start.job 2>/dev/null)" = start ] || exit 0
+echo "label=$(sed -n 3p $d/start.job)"
+echo "model=$(sed -n 's/^Launch plan: \([A-Za-z0-9._-]*\).*/\1/p' $d/start.log 2>/dev/null | tail -1)"
+echo "==script"; cat $d/start.sh"#;
+
+/// Reads what `LAST_START` printed: the start, when it was one of Vade's and its launch plan
+/// named `model` (the one that runs); none when the model was started some other way.
+fn read_last_start(text: &str, model: &str) -> Option<Again> {
+    let (head, script) = text.split_once("==script\n")?;
+    let get = |k: &str| head.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).unwrap_or("").trim().to_string();
+    let label = get("label");
+    let script: Vec<&str> = script.lines().filter(|l| !l.starts_with("printf '\\norbit-app-exit")).collect();
+    let script = script.join("\n").trim_end().to_string();
+    (!model.is_empty() && get("model") == model && label.starts_with("vade up ") && script.contains(label.as_str())).then_some(Again { label, script })
+}
+
+/// How the model that runs (`model`, as Vade's status names it) was started from Orbit, if it was.
+pub fn last_start(c: &Ctx, model: &str) -> Result<Option<Again>, String> {
+    output(&mut on_head(&c.head, LAST_START), None).map(|t| read_last_start(&t, model))
+}
+
+/// Stops what runs to start it again later (an update of Vade): unlike the owner's stop, the
+/// keeper's note of it (`wanted`) stays.
+pub fn pause(shared: &Shared, c: &Ctx) {
+    long(shared, c, &c.head, "stop", "vade down".into(), "vade down".into(), all_sparks(c));
+}
+
+/// Runs a start once more, as it ran before.
+pub fn start_again(shared: &Shared, c: &Ctx, a: &Again) {
+    long(shared, c, &c.head, "start", a.label.clone(), a.script.clone(), all_sparks(c));
+}
+
 /// Vade's proof that drafting changes no token: it needs an engine with no other requests.
 pub fn verify(shared: &Shared, c: &Ctx) {
     long_vade(shared, c, &c.head, "verify", "verify", all_sparks(c));
@@ -1283,6 +1325,20 @@ fn store_copy_script(k: &Known, from: &Source, to: &Reach) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_is_run_again_as_it_ran_and_only_for_the_model_that_runs() {
+        let words = "up inkling-2-small --sparks s@10.0.0.1,s@10.0.0.2";
+        let label = format!("vade {words}");
+        let body = format!("{}\nprintf '\\norbit-app-exit %s\\n' $?\n", up_script(&label, words));
+        let said = format!("label={label}\nmodel=inkling-2-small\n==script\n{body}");
+        let again = read_last_start(&said, "inkling-2-small").unwrap();
+        assert_eq!(again.label, label);
+        assert_eq!(again.script, up_script(&label, words).trim_end());
+        assert_eq!(read_last_start(&said, "qwen4"), None);
+        assert_eq!(read_last_start("", "inkling-2-small"), None);
+        assert!(std::process::Command::new("bash").args(["-n", "-c", &again.script]).status().unwrap().success());
+    }
 
     #[test]
     fn copies_are_read_from_vades_status() {

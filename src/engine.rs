@@ -503,13 +503,30 @@ if [ ! -e "$HOME/.local/bin/vade" ]; then printf '#!/bin/sh\n# Written by the Va
     ))
 }
 
+/// The head's update: Vade's own `vade upgrade` to the version the Sparks get, where the head's
+/// Vade has it and its dry run takes this computer (from 0.2.10 on it keeps the Vade it replaces,
+/// for `vade upgrade --rollback`); else, or when it does not go through, the steps of `head_script`.
+fn head_upgrade(l: &Latest) -> Option<String> {
+    let own = head_script(l)?;
+    let v = &l.version;
+    safe(v).then(|| {
+        format!(
+            r#"if vade upgrade --dry-run --version {v} >/dev/null 2>&1 && echo "vade upgrade --version {v}" && vade upgrade --version {v}; then vade version | head -1
+else echo "Vade's upgrade does not take this computer: its published build instead"; (
+{own}
+); fi"#
+        )
+    })
+}
+
 /// Puts Vade's newest published build on a head that is not a Spark (Linux on arm64 only).
 pub fn install_head(shared: &Shared) {
     let (head, latest, fits) = {
         let v = shared.lock().unwrap();
         (v.head.clone(), v.latest.clone(), v.head_takes_build())
     };
-    let (Some(head), Some(script)) = (head.filter(|h| h.kind != "spark"), latest.as_ref().and_then(head_script)) else { return };
+    let first = matches!(shared.lock().unwrap().head_state, Some(State::Missing));
+    let (Some(head), Some(script)) = (head.filter(|h| h.kind != "spark"), latest.as_ref().and_then(if first { head_script } else { head_upgrade })) else { return };
     if !fits {
         return;
     }
@@ -658,5 +675,8 @@ mod tests {
         let script = head_script(&parse_latest(FILE).unwrap()).unwrap();
         assert!(script.contains("6e87399265459876231eee2f6a9f50cfad8f7ea7273226f0ce9d5c4353d2b6f0  bundle.tgz"));
         assert!(Command::new("bash").args(["-n", "-c", &script]).status().unwrap().success());
+        let update = head_upgrade(&parse_latest(FILE).unwrap()).unwrap();
+        assert!(update.starts_with("if vade upgrade --dry-run --version "));
+        assert!(Command::new("bash").args(["-n", "-c", &update]).status().unwrap().success());
     }
 }

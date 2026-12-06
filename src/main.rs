@@ -112,11 +112,44 @@ impl Word {
 /// A maker in the model list: its name, its models' rows, and what they do (shown when folded).
 type Maker<'a> = (&'static str, Vec<Element<'a, Msg>>, Vec<String>);
 
-/// Where an update of Vade started from here has got to: its installs, then `vade install` on the head.
+/// Vade updated on the whole rack in one go (Update Vade), so that it is never left half done
+/// under a model: a newer Vade on the head cannot run or stop what an older one started on the
+/// Sparks (Vade 0.2.10's `vade down` did not find the tunnel 0.2.9 had opened). A fresh look
+/// first: every Spark answers, nothing else works on the rack, else nothing is changed. Then the
+/// model that runs is stopped by the Vade that started it; Vade's installer runs on every Spark,
+/// then the head is updated; `vade install` on the head gives the Sparks its engine; the model
+/// is started again as it was, and `vade doctor` checks everything.
+#[derive(Clone, Debug)]
+struct Upgrade {
+    step: Up,
+    /// When this step began, whether its work was started, and when the rack was last looked at.
+    since: Instant,
+    launched: bool,
+    looked: Instant,
+    /// The model that ran, by its title, and its start, to run it again at the end.
+    model: String,
+    again: Option<run::Again>,
+    /// The newest job of this session when the step began (its own job is a later one).
+    after: u64,
+    /// The start of the model that runs, being read on the head.
+    reading: Option<Reading>,
+}
+
+/// What the head says about the start of the model that runs, once it has said it.
+type Reading = Arc<Mutex<Option<Result<Option<run::Again>, String>>>>;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum VadeAfter {
-    Update,
-    Stage,
+enum Up {
+    Look,
+    Read,
+    Stop,
+    Free,
+    Sparks,
+    Head,
+    Engine,
+    Start,
+    Ready,
+    Doctor,
 }
 
 /// What the stage shows.
@@ -387,8 +420,10 @@ struct Stage {
     engine: Option<engine::Shared>,
     vade: engine::View,
     armed: Option<String>,
-    /// An update of Vade started from here, followed to its end and checked then.
-    vade_after: Option<VadeAfter>,
+    /// Vade being updated on the whole rack, and a model an update stopped that did not start
+    /// again (by its title): the next update starts it at its end.
+    upgrade: Option<Upgrade>,
+    paused: Option<(String, run::Again)>,
     /// Running a model: the Sparks as the head names them, the last look, the chosen model and Spark count.
     run: Option<run::Shared>,
     ran: run::View,
@@ -665,7 +700,8 @@ impl Stage {
             engine: None,
             vade: engine::View::default(),
             armed: None,
-            vade_after: None,
+            upgrade: None,
+            paused: None,
             run: None,
             ran: run::View::default(),
             reach: vec![],
@@ -972,7 +1008,7 @@ impl Stage {
         self.note = None;
         self.armed = None;
         // An install or the giving of access that is under way is not forgotten by looking again.
-        let working = self.engine.is_some() && (self.vade.granting.is_some() || self.vade.nodes.iter().any(|n| matches!(n.state, engine::State::Working(_))) || matches!(self.vade.head_state, Some(engine::State::Working(_))));
+        let working = self.engine.is_some() && (self.upgrade.is_some() || self.vade.granting.is_some() || self.vade.nodes.iter().any(|n| matches!(n.state, engine::State::Working(_))) || matches!(self.vade.head_state, Some(engine::State::Working(_))));
         if !working {
             self.engine = Some(engine::check(rack));
             self.rechecking = None;
@@ -1220,6 +1256,11 @@ impl Stage {
             return;
         }
         self.armed = None;
+        // While Vade is updated, the rack's model is the update's to stop and start.
+        if self.upgrade.is_some() && matches!(what, "start" | "stop" | "verify" | "bench") {
+            self.note = Some("Vade is being updated: wait until it is done.".into());
+            return;
+        }
         // Jobs run side by side unless they share a device; one that does waits.
         let touches = self.job_touches(what);
         if let Some(j) = self.ran.busy_on(&touches) {
@@ -2046,129 +2087,348 @@ impl Stage {
         format!("{model} is running on it right now.\nStop the model on Models, then {then}.")
     }
 
-    /// Vade's own installer on each device that is behind (second click), all at once. A Spark
-    /// whose graphics card is in use is left out by the installer step itself, and says so.
-    /// Why the head's Vade waits now, if it does. It is updated only together with every Spark:
-    /// a newer Vade on the head cannot run or stop what an older one started on the Sparks (Vade
-    /// 0.2.10's `vade down` did not find the tunnel 0.2.9 had opened).
-    fn head_vade_held(&self) -> Option<String> {
+    /// Why Vade cannot be updated on the rack now, if it cannot. It is updated on the head and
+    /// every Spark together (see `Upgrade`), so every Spark has to answer.
+    fn vade_blocked(&self) -> Option<String> {
+        if self.upgrade.is_some() {
+            return Some("Vade is being updated right now.".into());
+        }
+        self.rack_blocked()
+    }
+
+    /// What of the rack keeps Vade from being updated: a Spark that does not answer, or a head
+    /// Vade publishes no build for.
+    fn rack_blocked(&self) -> Option<String> {
         use engine::{Access, State as Vade};
         let v = &self.vade;
-        let head = v.head.as_ref().filter(|h| h.kind != "spark")?;
-        if !v.behind().iter().any(|(a, _)| *a == head.address) {
-            return None;
+        let off: Vec<String> = v.nodes.iter().filter(|n| matches!(n.access, Access::No(_) | Access::Off) || matches!(&n.state, Vade::Failed(w) if w.starts_with("The app cannot"))).map(|n| n.device.name.clone()).collect();
+        if !off.is_empty() {
+            return Some(format!("{} {} not answer. Vade is updated on the head and every Spark together, so it waits until all of them answer.", off.join(", "), if off.len() == 1 { "does" } else { "do" }));
         }
-        if self.ran.running() || v.nodes.iter().any(|n| n.busy > 0) {
-            return Some("A model is running. Vade on the head and the Sparks is updated together: stop the model first.".into());
-        }
-        let stuck: Vec<String> = v
-            .nodes
-            .iter()
-            .filter(|n| matches!(n.access, Access::No(_) | Access::Off | Access::Checking) || matches!(n.state, Vade::Checking) || matches!(&n.state, Vade::Failed(w) if w.starts_with("The app cannot")))
-            .map(|n| n.device.name.clone())
-            .collect();
-        (!stuck.is_empty()).then(|| format!("{} can't be updated right now, so the head waits too: Vade on the head and the Sparks is updated together.", stuck.join(", ")))
+        let head = v.head.as_ref().filter(|h| h.kind != "spark" && !v.head_takes_build() && v.behind().iter().any(|(a, _)| *a == h.address));
+        head.map(|h| format!("{} is not Linux on arm64: Vade publishes no build for it, so Orbit cannot update Vade there, and the Sparks wait with it. Update Vade on {} first.", self.named(&h.address), self.named(&h.address)))
     }
 
-    /// Devices whose Vade can be updated now: the Sparks no model uses, and the head only with them all.
-    fn vade_free(&self) -> Vec<String> {
-        let serving = self.serving_sparks();
-        let head = self.vade.head.as_ref().map(|h| h.address.clone());
-        let held = self.head_vade_held().is_some();
-        let busy = |a: &String| self.vade.nodes.iter().any(|n| n.device.address == *a && n.busy > 0);
-        self.vade_behind().into_iter().filter(|a| !serving.contains(a) && !busy(a) && !(held && Some(a) == head.as_ref())).collect()
+    /// A device of the rack by its name (its address where it has none).
+    fn named(&self, ip: &str) -> String {
+        self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.address == ip)).map(|d| if d.name.is_empty() { d.address.clone() } else { d.name.clone() }).unwrap_or_else(|| ip.to_string())
     }
 
-    fn update_vade(&mut self, ip: String) {
-        let key = format!("vade {ip}");
+    /// What Update Vade does, said before its second click.
+    fn upgrade_words(&self) -> String {
+        let v = &self.vade;
+        let n = v.nodes.len();
+        let head = v.head.as_ref().filter(|h| h.kind != "spark").map(|h| format!("{} and ", self.named(&h.address))).unwrap_or_default();
+        let all = format!("Vade is updated on {head}{} Spark{} together, then the Sparks get its engine (vade install) and vade doctor checks everything.", if n > 1 { format!("all {n}") } else { n.to_string() }, if n == 1 { "" } else { "s" });
+        match self.ran.status.as_ref().filter(|_| self.ran.running()) {
+            Some(s) => format!("Click again: {} stops first and starts again at the end; it does not answer in between. {all}", bar::title(&s.model)),
+            None => format!("Click again: {all}"),
+        }
+    }
+
+    /// Update Vade, from any of its buttons (second click): the whole rack in one go (`Upgrade`).
+    fn update_vade(&mut self, key: String) {
         if self.armed.as_deref() != Some(key.as_str()) {
             self.armed = Some(key);
             return;
         }
         self.armed = None;
-        let Some(shared) = self.engine.clone() else { return };
-        let head = self.vade.head.as_ref().filter(|h| h.kind != "spark").map(|h| h.address.clone());
-        // The head goes only with every Spark: asked for alone, it takes them along; held, it says why.
-        let with_head = Some(&ip) == head.as_ref();
-        if let Some(why) = self.head_vade_held().filter(|_| with_head) {
+        if let Some(why) = self.vade_blocked() {
             self.passing(Some(why));
             return;
         }
-        let held = self.head_vade_held().is_some();
-        // A Spark a running model uses is left out: Vade's installer needs its graphics card idle.
-        let serving = self.serving_sparks();
-        let (busy, targets): (Vec<String>, Vec<String>) = self
-            .vade_behind()
-            .into_iter()
-            .filter(|a| ip.is_empty() || with_head || *a == ip)
-            .filter(|a| !(held && Some(a) == head.as_ref()))
-            .partition(|a| serving.contains(a));
-        if !targets.is_empty() {
-            self.vade_after = Some(VadeAfter::Update);
+        if self.engine.is_none() || self.run.is_none() || self.ctx().is_none() {
+            self.passing(Some("The app does not reach the head right now: look again in a moment.".into()));
+            return;
         }
-        for a in &targets {
-            if Some(a) == head.as_ref() {
-                engine::install_head(&shared);
-            } else {
-                engine::install(&shared, a);
-            }
-        }
-        let s = |n: usize| if n == 1 { "" } else { "s" };
-        self.passing(match (targets.len(), busy.len()) {
-            (0, 0) => None,
-            (n, 0) => Some(format!("Updating Vade on {n} device{}.", s(n))),
-            (0, _) => Some("A model runs on these Sparks: stop it first, then update Vade there.".into()),
-            (n, m) => Some(format!("Updating Vade on {n} device{}; stop the model first to update the other {m}.", s(n))),
-        });
+        crate::note::note("vade update: asked for");
+        self.fresh_look();
+        let now = Instant::now();
+        self.upgrade = Some(Upgrade { step: Up::Look, since: now, launched: false, looked: now, model: String::new(), again: None, after: 0, reading: None });
+        self.drive_upgrade();
     }
 
-    /// `vade install` on the head (second click), so the Sparks start the engine of its Vade. Not
-    /// while a model runs: Vade's install wants their graphics cards idle.
-    fn stage_vade(&mut self) {
-        if self.armed.as_deref() != Some("stage") {
-            self.armed = Some("stage".into());
-            return;
-        }
-        self.armed = None;
-        if self.ran.running() {
-            self.passing(Some("A model runs on the Sparks: stop it first, then install the engine.".into()));
-            return;
-        }
-        if self.ran.status.is_none() {
-            self.passing(Some("Vade has not said yet whether a model runs: try again in a moment.".into()));
-            return;
-        }
-        if let Some(shared) = &self.engine {
-            engine::install_stage(shared);
-            self.vade = shared.lock().unwrap().clone();
-            self.vade_after = Some(VadeAfter::Stage);
-        }
+    /// Vade on the rack looked at anew, now (what is shown is replaced at once).
+    fn fresh_look(&mut self) {
+        let Some(rack) = &self.rack else { return };
+        let shared = engine::check(rack);
+        self.vade = shared.lock().unwrap().clone();
+        self.engine = Some(shared);
+        self.rechecking = None;
     }
 
-    /// After Vade was updated from here and every install has ended: Vade's own last step when it
-    /// is due (`vade install` on the head, when the engine it starts on the Sparks is older than
-    /// its Vade, all of them are current and no model runs), then one look at whether everything
-    /// is on the same Vade, said in a note.
-    fn after_vade_update(&mut self) {
-        use engine::State as Vade;
-        let Some(step) = self.vade_after else { return };
+    /// Whether the look at Vade on the rack is complete and nothing changes there now.
+    fn vade_still(&self) -> bool {
+        use engine::{Access, State as Vade};
         let v = &self.vade;
         let working = |s: &Vade| matches!(s, Vade::Checking | Vade::Working(_));
-        if v.stage_looking || v.nodes.iter().any(|n| working(&n.state)) || v.head_state.as_ref().is_some_and(working) || v.stage_state.as_ref().is_some_and(working) {
-            return;
+        v.head.is_some() && !v.stage_looking && !v.nodes.iter().any(|n| working(&n.state) || n.access == Access::Checking) && !v.head_state.as_ref().is_some_and(working) && !v.stage_state.as_ref().is_some_and(working)
+    }
+
+    /// Why the update cannot begin, from the fresh look: something else works on the rack, or a
+    /// graphics card is used by something Vade does not know of (it could not be stopped safely).
+    fn upgrade_refused(&self) -> Option<String> {
+        if let Some(why) = self.rack_blocked() {
+            return Some(why);
         }
-        // Only once Vade has said what runs (before that, nothing is known to be stopped).
-        let due = step == VadeAfter::Update && v.stage_behind() && v.behind().is_empty() && self.ran.status.is_some() && !self.ran.running();
-        if let Some(shared) = self.engine.as_ref().filter(|_| due) {
-            engine::install_stage(shared);
-            self.vade = shared.lock().unwrap().clone();
-            self.vade_after = Some(VadeAfter::Stage);
-            return;
+        let other = self.ran.running_jobs().map(|j| j.lines.first().cloned().unwrap_or_default()).chain(self.ran.head_jobs.iter().map(|h| h.label.clone())).next();
+        if let Some(label) = other {
+            return Some(format!("“{label}” is running: wait until it has ended, then Update Vade."));
         }
-        self.vade_after = None;
-        let said = self.vade_summary();
-        self.note_until = Some((Instant::now() + Duration::from_secs(60), said.clone()));
+        let busy: Vec<String> = self.vade.nodes.iter().filter(|n| n.busy > 0).map(|n| n.device.name.clone()).collect();
+        (!busy.is_empty() && !self.ran.running()).then(|| format!("A program uses the graphics card on {} although Vade says no model runs. Orbit cannot stop it safely: stop it there, then Update Vade.", busy.join(", ")))
+    }
+
+    fn step_to(&mut self, step: Up) {
+        let after = self.ran.jobs.iter().map(|j| j.id).max().unwrap_or(0);
+        if let Some(u) = &mut self.upgrade {
+            crate::note::note(&format!("vade update: {step:?}"));
+            (u.step, u.since, u.launched, u.looked, u.after) = (step, Instant::now(), false, Instant::now(), after);
+        }
+    }
+
+    /// Where the update is, said while it goes on.
+    fn upgrade_says(&mut self, what: &str) {
+        let said = format!("Updating Vade · {what}…");
+        if self.note.as_ref() != Some(&said) {
+            (self.note, self.note_until) = (Some(said), None);
+        }
+    }
+
+    /// The update ends: what it came to stays said (a minute when all went well, until the next
+    /// view when not).
+    fn end_upgrade(&mut self, said: String, ok: bool) {
+        crate::note::note(&format!("vade update: ended {}: {}", if ok { "well" } else { "short" }, said.replace('\n', " / ")));
+        self.upgrade = None;
+        self.note_until = ok.then(|| (Instant::now() + Duration::from_secs(60), said.clone()));
         self.note = Some(said);
+    }
+
+    /// An update that could not put Vade everywhere: nothing runs then, so nothing is half
+    /// running, and Update Vade again finishes it (and starts the model it stopped).
+    fn upgrade_short(&mut self, lines: Vec<String>) {
+        let again = self.upgrade.as_ref().filter(|u| u.again.is_some()).map(|u| format!(" {} starts again after that.", u.model)).unwrap_or_default();
+        self.end_upgrade(format!("Vade could not be updated everywhere.\n{}\nNothing runs now, so nothing is left half running: Update Vade again to finish.{again}", lines.join("\n")), false);
+    }
+
+    /// The update, one step further when its step is done (every tick).
+    fn drive_upgrade(&mut self) {
+        use engine::State as Vade;
+        let Some(u) = self.upgrade.clone() else { return };
+        let (Some(engine), Some(run), Some(c)) = (self.engine.clone(), self.run.clone(), self.ctx()) else {
+            if u.since.elapsed() > Duration::from_secs(300) {
+                self.end_upgrade("The app lost the head while updating Vade. Look at the Vade page, then Update Vade again.".into(), false);
+            }
+            return;
+        };
+        let model = if u.model.is_empty() { "The model".to_string() } else { u.model.clone() };
+        let waited = u.since.elapsed();
+        let newest = self.vade.latest.as_ref().map(|l| format!("Vade {}", l.version)).unwrap_or_else(|| "The newest Vade".into());
+        match u.step {
+            Up::Look => {
+                if !self.vade_still() || self.ran.status.is_none() {
+                    if waited > Duration::from_secs(120) {
+                        let why = if self.ran.status.is_none() { "Vade on the head did not say what runs" } else { "The rack did not answer in time" };
+                        return self.end_upgrade(format!("{why}. Nothing was changed."), false);
+                    }
+                    return self.upgrade_says("looking at the rack first");
+                }
+                if let Some(why) = self.upgrade_refused() {
+                    return self.end_upgrade(format!("{why} Nothing was changed."), false);
+                }
+                if self.ran.running() {
+                    // A model runs: one an earlier update stopped was started since.
+                    self.paused = None;
+                    if self.vade.behind().is_empty() && !self.vade.stage_behind() {
+                        return self.end_upgrade(self.vade_summary(), true);
+                    }
+                    let m = self.ran.status.as_ref().map(|s| s.model.clone()).unwrap_or_default();
+                    let slot = Arc::new(Mutex::new(None));
+                    let (to, c2, m2) = (slot.clone(), c.clone(), m.clone());
+                    std::thread::spawn(move || *to.lock().unwrap() = Some(run::last_start(&c2, &m2)));
+                    self.step_to(Up::Read);
+                    if let Some(u) = &mut self.upgrade {
+                        (u.model, u.reading) = (bar::title(&m), Some(slot));
+                    }
+                    return self.upgrade_says(&format!("stopping {}", bar::title(&m)));
+                }
+                // Nothing runs: a model an earlier update stopped is started at the end of this one.
+                if let (Some((m, a)), Some(u)) = (self.paused.clone(), &mut self.upgrade) {
+                    (u.model, u.again) = (m, Some(a));
+                }
+                if self.vade.behind().is_empty() && !self.vade.stage_behind() && self.paused.is_none() {
+                    return self.end_upgrade(self.vade_summary(), true);
+                }
+                self.step_to(Up::Sparks);
+            }
+            Up::Read => {
+                let got = u.reading.as_ref().and_then(|r| r.lock().unwrap().take());
+                match got {
+                    None => self.upgrade_says(&format!("stopping {model}")),
+                    Some(Ok(Some(a))) => {
+                        self.paused = Some((model.clone(), a.clone()));
+                        if let Some(u) = &mut self.upgrade {
+                            u.again = Some(a);
+                        }
+                        self.step_to(Up::Stop);
+                        run::pause(&run, &c);
+                        self.upgrade_says(&format!("stopping {model}"));
+                    }
+                    Some(Ok(None)) => self.end_upgrade(format!("{model} runs, but it was not started from Orbit, so Orbit could not start it again by itself. Stop it, then Update Vade. Nothing was changed."), false),
+                    Some(Err(e)) => self.end_upgrade(format!("The head did not answer: {e}. Nothing was changed."), false),
+                }
+            }
+            Up::Stop => match self.ran.jobs.iter().find(|j| j.kind == "stop" && j.id > u.after).map(|j| (j.ok, j.lines.last().cloned().unwrap_or_default())) {
+                Some((Some(true), _)) => {
+                    self.fresh_look();
+                    self.step_to(Up::Free);
+                    self.upgrade_says("waiting until the graphics cards are free");
+                }
+                Some((Some(false), last)) => {
+                    self.paused = None;
+                    self.end_upgrade(format!("Vade could not stop {model}: {last}\nNothing was updated. Look at Models to see what runs."), false)
+                }
+                _ => self.upgrade_says(&format!("stopping {model}")),
+            },
+            Up::Free => {
+                if !self.vade_still() {
+                    return self.upgrade_says("waiting until the graphics cards are free");
+                }
+                let busy: Vec<String> = self.vade.nodes.iter().filter(|n| n.busy > 0).map(|n| n.device.name.clone()).collect();
+                if busy.is_empty() {
+                    return self.step_to(Up::Sparks);
+                }
+                if waited > Duration::from_secs(120) {
+                    return self.end_upgrade(format!("{}: the graphics card is still in use two minutes after {model} was stopped. Nothing was updated; {model} stays stopped.", busy.join(", ")), false);
+                }
+                if u.looked.elapsed() > Duration::from_secs(10) {
+                    self.fresh_look();
+                    if let Some(u) = &mut self.upgrade {
+                        u.looked = Instant::now();
+                    }
+                }
+            }
+            Up::Sparks | Up::Head => {
+                let sparks = u.step == Up::Sparks;
+                let head = self.vade.head.clone().filter(|h| h.kind != "spark");
+                let v = &self.vade;
+                let behind: Vec<String> = v.nodes.iter().filter(|n| v.is_behind(&n.state, &n.vade)).map(|n| n.device.address.clone()).collect();
+                let head_behind = head.as_ref().is_some_and(|h| v.behind().iter().any(|(a, _)| *a == h.address));
+                let what = if sparks { "updating Vade on the Sparks".to_string() } else { format!("updating Vade on {}", head.as_ref().map(|h| self.named(&h.address)).unwrap_or_default()) };
+                if !u.launched {
+                    if sparks {
+                        for a in &behind {
+                            engine::install(&engine, a);
+                        }
+                    } else if head_behind {
+                        engine::install_head(&engine);
+                    }
+                    self.vade = engine.lock().unwrap().clone();
+                    if let Some(u) = &mut self.upgrade {
+                        u.launched = true;
+                    }
+                    return self.upgrade_says(&what);
+                }
+                if !self.vade_still() {
+                    return self.upgrade_says(&what);
+                }
+                let v = &self.vade;
+                let mut short: Vec<String> = vec![];
+                if sparks {
+                    for n in v.nodes.iter() {
+                        match &n.state {
+                            Vade::Failed(why) => short.push(format!("{}: {why}", n.device.name)),
+                            s if v.is_behind(s, &n.vade) => short.push(format!("{}: still {}", n.device.name, n.vade)),
+                            _ => {}
+                        }
+                    }
+                } else if let (Some(h), Some(state)) = (&head, &v.head_state) {
+                    match state {
+                        Vade::Failed(why) => short.push(format!("{}: {why}", self.named(&h.address))),
+                        s if v.is_behind(s, &v.head_vade) => short.push(format!("{}: still {}", self.named(&h.address), v.head_vade)),
+                        _ => {}
+                    }
+                }
+                if !short.is_empty() {
+                    return self.upgrade_short(short);
+                }
+                self.step_to(if sparks { Up::Head } else { Up::Engine });
+            }
+            Up::Engine => {
+                if !self.vade_still() {
+                    return self.upgrade_says("putting the new engine on the Sparks (vade install)");
+                }
+                if !u.launched {
+                    if !self.vade.stage_behind() {
+                        return self.step_to(Up::Start);
+                    }
+                    engine::install_stage(&engine);
+                    self.vade = engine.lock().unwrap().clone();
+                    if let Some(u) = &mut self.upgrade {
+                        u.launched = true;
+                    }
+                    return self.upgrade_says("putting the new engine on the Sparks (vade install)");
+                }
+                if let Some(Vade::Failed(why)) = &self.vade.stage_state {
+                    return self.upgrade_short(vec![format!("Engine on the Sparks: {why}")]);
+                }
+                if self.vade.stage_behind() {
+                    let still = self.vade.stage.as_ref().map(|st| self.vade_version_of(&st.engine)).unwrap_or_default();
+                    return self.upgrade_short(vec![format!("Engine on the Sparks: still {still}")]);
+                }
+                self.step_to(Up::Start);
+            }
+            Up::Start => {
+                let Some(a) = u.again.clone() else { return self.step_to(Up::Doctor) };
+                if !u.launched {
+                    run::start_again(&run, &c, &a);
+                    if let Some(u) = &mut self.upgrade {
+                        u.launched = true;
+                    }
+                    return self.upgrade_says(&format!("starting {model} again"));
+                }
+                match self.ran.jobs.iter().find(|j| j.kind == "start" && j.id > u.after).map(|j| (j.ok, j.lines.last().cloned().unwrap_or_default())) {
+                    Some((Some(true), _)) => {
+                        self.paused = None;
+                        self.step_to(Up::Ready);
+                        self.upgrade_says(&format!("{model} is loading"));
+                    }
+                    Some((Some(false), last)) => self.end_upgrade(format!("{newest} is on the head and every Spark now, but {model} did not start again: {last}\nStart it on Models."), false),
+                    _ => self.upgrade_says(&format!("starting {model} again")),
+                }
+            }
+            Up::Ready => {
+                if self.ran.status.as_ref().is_some_and(|s| s.ready) {
+                    return self.step_to(Up::Doctor);
+                }
+                if waited > Duration::from_secs(20 * 60) {
+                    return self.end_upgrade(format!("{newest} is on the head and every Spark now, and {model} was started again, but it is not ready after 20 minutes. Look at Models."), false);
+                }
+                self.upgrade_says(&format!("{model} is loading"));
+            }
+            Up::Doctor => {
+                if !u.launched {
+                    run::doctor(&run, &c);
+                    if let Some(u) = &mut self.upgrade {
+                        u.launched = true;
+                    }
+                    return self.upgrade_says("checking everything (vade doctor)");
+                }
+                let Some((ok, lines)) = self.ran.jobs.iter().find(|j| j.kind == "doctor" && j.id > u.after).and_then(|j| j.ok.map(|ok| (ok, j.lines.clone()))) else {
+                    return self.upgrade_says("checking everything (vade doctor)");
+                };
+                let mut said = vec![self.vade_summary()];
+                if u.again.is_some() {
+                    said.push(format!("{model} runs again."));
+                }
+                let verdict = lines.iter().rev().find(|l| l.starts_with("PASS") || l.starts_with("FAIL")).cloned();
+                let failed: Vec<String> = lines.iter().filter(|l| l.to_lowercase().starts_with("fail") && Some(*l) != verdict.as_ref()).take(3).cloned().collect();
+                said.push(format!("vade doctor: {}", verdict.clone().unwrap_or_else(|| lines.last().cloned().unwrap_or_default())));
+                said.extend(failed);
+                let well = ok && verdict.is_some_and(|v| v.starts_with("PASS")) && said[0].starts_with('✓');
+                self.end_upgrade(said.join("\n"), well);
+            }
+        }
     }
 
     /// Whether Vade is the same everywhere: on the head, on each Spark, and in the engine the
@@ -2276,6 +2536,10 @@ impl Stage {
             return Task::none();
         }
         self.armed = None;
+        if self.upgrade.is_some() {
+            self.passing(Some("Vade is being updated: install the system updates when it is done.".into()));
+            return Task::none();
+        }
         let targets: Vec<rack::Device> = self.rack.as_ref().map(|r| r.device.iter().filter(|d| (ip.is_empty() || d.address == ip) && self.installable().contains(&d.address)).cloned().collect()).unwrap_or_default();
         // A model that runs keeps its Sparks: updating under it can change the driver it uses.
         let serving = self.serving_sparks();
@@ -2507,6 +2771,10 @@ impl Stage {
     /// asked it, without leaving the view: Vade, the head's reach, the cables, the switch's jacks
     /// and what waits to be updated. What runs is asked again once Vade has answered.
     fn ask_rack_again(&mut self) {
+        // An update of Vade looks at the rack itself, when it needs to.
+        if self.upgrade.is_some() {
+            return;
+        }
         let Some(rack) = &self.rack else { return };
         let shared = engine::check(rack);
         // Quietly, where the rack was known: what is shown (the model that runs, each Spark's
@@ -2996,10 +3264,12 @@ impl Stage {
                 }
                 if let Some(shared) = &self.engine {
                     self.vade = shared.lock().unwrap().clone();
-                    self.after_vade_update();
                 }
                 if let Some(shared) = &self.run {
                     self.ran = shared.lock().unwrap().clone();
+                }
+                self.drive_upgrade();
+                if self.run.is_some() {
                     // The bar glides to how far the running job really is.
                     let used: f32 = self.lived.values().map(|r| r.used).sum();
                     // The size of the model being loaded (Vade names it from the start on), else the chosen one.
@@ -3397,8 +3667,8 @@ impl Stage {
             }
             Msg::UpdateDevice(ip) => return self.update_devices(ip),
             Msg::RestartSparks(ip) => self.restart_sparks(ip),
-            Msg::UpdateVade(ip) => self.update_vade(ip),
-            Msg::StageVade => self.stage_vade(),
+            Msg::UpdateVade(ip) => self.update_vade(format!("vade {ip}")),
+            Msg::StageVade => self.update_vade("stage".into()),
             Msg::GetTo(c) => {
                 self.get_to = c.key;
                 self.armed = None;
@@ -4041,13 +4311,14 @@ impl Stage {
             Msg::Go(_) => self.home(),
             Msg::Verify => self.go("verify"),
             // What changes a device runs on the second click.
+            // An update of a Spark's Vade goes with the whole rack (a first install stays its own).
+            Msg::Install(ip) if self.vade_behind().contains(&ip) => self.update_vade(format!("install {ip}")),
             Msg::Install(ip) => {
                 let key = format!("install {ip}");
                 if self.armed.as_deref() == Some(key.as_str()) {
                     self.armed = None;
                     if let Some(shared) = &self.engine {
                         engine::install(shared, &ip);
-                        self.vade_after = Some(VadeAfter::Update);
                     }
                 } else {
                     self.armed = Some(key);
@@ -4056,7 +4327,7 @@ impl Stage {
             // An update of the head's Vade goes with the Sparks (a first install stays its own).
             Msg::InstallHead if self.vade.head_state != Some(engine::State::Missing) => {
                 if let Some(ip) = self.vade.head.as_ref().map(|h| h.address.clone()) {
-                    self.update_vade(ip);
+                    self.update_vade(format!("vade {ip}"));
                 }
             }
             Msg::InstallHead => {
@@ -4064,7 +4335,6 @@ impl Stage {
                     self.armed = None;
                     if let Some(shared) = &self.engine {
                         engine::install_head(shared);
-                        self.vade_after = Some(VadeAfter::Update);
                     }
                 } else {
                     self.armed = Some("install head".into());
@@ -4297,7 +4567,7 @@ impl Stage {
         // "All" are the Sparks free to update now; those a model uses wait (their own button says why).
         let free = installable.iter().filter(|a| !serving.contains(a)).count();
         let update_all = free > 1 || (free > 0 && self.app_update.is_some());
-        let vade_free = self.vade_free().len();
+        let vade_free = if self.vade_blocked().is_none() { self.vade_behind().len() } else { 0 };
         if update_all || restartable.len() > 1 || vade_free > 1 {
             let all = self.armed.as_deref() == Some("update ");
             let restart_all = self.armed.as_deref() == Some("restart ");
@@ -4317,7 +4587,7 @@ impl Stage {
                 rows = rows.push(text("Click again: each Spark installs its pending system updates in the background (its helper does it). A running model is not safe to use while its Spark updates, so stop it first.").font(SANS).size(SMALL).color(rgb(pal.text, 1.0)).width(width));
             }
             if self.armed.as_deref().is_some_and(|a| a.starts_with("vade ")) {
-                rows = rows.push(text("Click again: Vade's own installer runs on each, side by side. A Spark whose graphics card is in use (a model running) is left out and says so.").font(SANS).size(SMALL).color(rgb(pal.text, 1.0)).width(width));
+                rows = rows.push(text(self.upgrade_words()).font(SANS).size(SMALL).color(rgb(pal.text, 1.0)).width(width));
             }
             if restart_all {
                 rows = rows.push(text("Click again: these Sparks restart at the same time and are back in a minute or two. Sparks running the model are left out.").font(SANS).size(SMALL).color(rgb(pal.text, 1.0)).width(width));
@@ -4464,8 +4734,8 @@ impl Stage {
                 look::sure("↻  Restart", self.armed.as_deref() == Some(format!("restart {}", p.device.address).as_str()), pal, Some(Msg::RestartSparks(p.device.address.clone())))
             } else if serving.contains(&p.device.address) && waits.iter().any(|w| w == "needs a restart") {
                 look::tip(act("↻  Restart", false, 1.0, pal, None::<Msg>), self.in_use_words("restart it"), pal)
-            } else if serving.contains(&p.device.address) && waits.iter().any(|w| w.starts_with("Vade ")) {
-                look::tip(act("↑  Vade", false, 1.0, pal, None::<Msg>), self.in_use_words("update Vade"), pal)
+            } else if let Some(why) = self.vade_blocked().filter(|_| waits.iter().any(|w| w.starts_with("Vade "))) {
+                look::tip(act("↑  Vade", false, 1.0, pal, None::<Msg>), why, pal)
             } else if waits.iter().any(|w| w.starts_with("Vade ")) {
                 look::sure("↑  Vade", self.armed.as_deref() == Some(format!("vade {}", p.device.address).as_str()), pal, Some(Msg::UpdateVade(p.device.address.clone())))
             } else if waits.iter().any(|w| w.contains("system update")) && p.device.kind == "spark" {
@@ -6955,7 +7225,7 @@ impl Stage {
             let under = if v.head_system.is_empty() { "runs the rack".to_string() } else { format!("runs the rack · {}", v.head_system) };
             let offered = if v.is_behind(state, &v.head_vade) { Vade::Old } else { state.clone() };
             let key = if offered == Vade::Missing { "install head".to_string() } else { format!("vade {}", h.address) };
-            let act_here = action(&offered, v.head_takes_build() && (offered == Vade::Missing || self.head_vade_held().is_none()), key, Msg::InstallHead);
+            let act_here = action(&offered, v.head_takes_build() && (offered == Vade::Missing || self.vade_blocked().is_none()), key, Msg::InstallHead);
             rows = rows.push(line(Shape::of(Kind::Computer, &h.name, h.this, &h.drawing), head_name.clone(), h.address.clone(), say(state, &v.head_vade), under, act_here, *state == Vade::Current));
         }
         for n in &v.nodes {
@@ -6972,14 +7242,18 @@ impl Stage {
             let under = if n.busy > 0 { format!("{reach} · graphics card in use") } else { reach };
             let on = n.state == Vade::Current && (is_head || matches!(n.access, Access::Yes(_)));
             let offered = if v.is_behind(&n.state, &n.vade) { Vade::Old } else { n.state.clone() };
-            let act_here = action(&offered, n.busy == 0, format!("install {}", n.device.address), Msg::Install(n.device.address.clone()));
+            let free = if offered == Vade::Old { self.vade_blocked().is_none() } else { n.busy == 0 };
+            let act_here = action(&offered, free, format!("install {}", n.device.address), Msg::Install(n.device.address.clone()));
             rows = rows.push(line(Shape::Spark, n.device.name.clone(), n.device.address.clone(), say(&n.state, &n.vade), under, act_here, on));
         }
         let unreached = v.nodes.iter().filter(|n| matches!(n.access, Access::No(_))).count();
         let working = |s: &Vade| matches!(s, Vade::Checking | Vade::Working(_));
         let busy = v.nodes.iter().any(|n| working(&n.state) || n.access == Access::Checking) || v.head_state.as_ref().is_some_and(working) || v.granting.is_some();
         let mut body = column![container(rows).width(width)].spacing(14).padding(iced::Padding { top: 6.0, ..iced::Padding::ZERO }).align_x(Alignment::Center).width(Length::Fill);
-        if let Some(why) = self.head_vade_held() {
+        let upgrading = self.armed.as_deref().is_some_and(|a| a.starts_with("vade ") || a.starts_with("install ") && self.vade_behind().iter().any(|ip| a.ends_with(ip.as_str())));
+        if upgrading {
+            body = body.push(text(self.upgrade_words()).font(SANS).size(SMALL).color(rgb(pal.text, 1.0)).width(width));
+        } else if let Some(why) = self.vade_blocked().filter(|_| !v.behind().is_empty() || v.stage_behind()) {
             body = body.push(text(why).font(SANS).size(SMALL).color(rgb(pal.text, 1.0)).width(width));
         }
         body = body.push(small(format!("On a Spark, install and update run Vade's own installer ({}). It needs no sudo, but it does need an idle graphics card.", engine::INSTALLER)));
@@ -7291,24 +7565,22 @@ impl Stage {
             // While a model runs on a Spark, what waits there stays, its button off; the pointer on it says why.
             let in_use = serving.contains(&ip);
             let held = |label: &'static str, then: &str| look::tip(act(label, false, 1.0, pal, None::<Msg>), self.in_use_words(then), pal);
-            let head_held = self.vade.head.as_ref().filter(|h| h.address == ip).and_then(|_| self.head_vade_held());
+            let blocked = self.vade_blocked();
             if vade_behind.contains(&ip) {
-                buttons = buttons.push(if self.busy_word_at(&ip).is_some_and(|w| w.contains("Vade")) {
+                buttons = buttons.push(if self.upgrade.is_some() || self.busy_word_at(&ip).is_some_and(|w| w.contains("Vade")) {
                     act("Updating Vade…", false, 1.0, pal, None)
-                } else if let Some(why) = head_held {
+                } else if let Some(why) = blocked.clone() {
                     look::tip(act("Update Vade", false, 1.0, pal, None::<Msg>), why, pal)
-                } else if in_use {
-                    held("Update Vade", "update Vade")
                 } else {
                     look::sure("Update Vade", self.armed.as_deref() == Some(format!("vade {ip}").as_str()), pal, Some(Msg::UpdateVade(ip.clone())))
                 });
             }
             if self.rack.as_ref().is_some_and(|r| r.head == ip) && self.vade.stage_behind() {
                 let staging = matches!(self.vade.stage_state, Some(engine::State::Working(_)));
-                buttons = buttons.push(if staging {
+                buttons = buttons.push(if staging || self.upgrade.is_some() {
                     act("Installing…", false, 1.0, pal, None)
-                } else if self.ran.running() {
-                    look::tip(act("Install engine", false, 1.0, pal, None::<Msg>), self.in_use_words("install the engine"), pal)
+                } else if let Some(why) = blocked {
+                    look::tip(act("Install engine", false, 1.0, pal, None::<Msg>), why, pal)
                 } else {
                     look::sure("Install engine", self.armed.as_deref() == Some("stage"), pal, Some(Msg::StageVade))
                 });
@@ -7335,15 +7607,12 @@ impl Stage {
             list = list.push(look::sure(&format!("Restart all {} Sparks", restartable.len()), self.armed.as_deref() == Some("restart "), pal, Some(Msg::RestartSparks(String::new()))));
         }
         // "All" are those free to update now; Sparks a model uses wait.
-        let vade_free = self.vade_free().len();
+        let vade_free = if self.vade_blocked().is_none() { self.vade_behind().len() } else { 0 };
         if vade_free > 1 {
             list = list.push(look::sure(&format!("Update Vade on all {vade_free}"), self.armed.as_deref() == Some("vade "), pal, Some(Msg::UpdateVade(String::new()))));
         }
-        if self.armed.as_deref().is_some_and(|a| a.starts_with("vade ")) {
-            list = list.push(text("Click again: Vade is updated on the head and every Spark together, then the new engine is put on the Sparks (vade install) and everything is checked.").font(SANS).size(SMALL).color(rgb(pal.text, 1.0)));
-        }
-        if self.armed.as_deref() == Some("stage") {
-            list = list.push(text("Click again: vade install on the head puts the engine of its Vade on every Spark (a few minutes), the way Vade's guide has it after an update. The next start uses it.").font(SANS).size(SMALL).color(rgb(pal.text, 1.0)));
+        if self.armed.as_deref().is_some_and(|a| a.starts_with("vade ") || a == "stage") {
+            list = list.push(text(self.upgrade_words()).font(SANS).size(SMALL).color(rgb(pal.text, 1.0)));
         }
         if let Some(note) = &self.note {
             list = list.push(text(note.as_str()).font(SANS).size(SMALL).color(rgb(pal.text, 1.0)));
