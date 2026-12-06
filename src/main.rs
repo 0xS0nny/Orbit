@@ -2090,11 +2090,9 @@ impl Stage {
         let head = self.vade.head.as_ref().filter(|h| h.kind != "spark").map(|h| h.address.clone());
         // The head goes only with every Spark: asked for alone, it takes them along; held, it says why.
         let with_head = Some(&ip) == head.as_ref();
-        if with_head {
-            if let Some(why) = self.head_vade_held() {
-                self.passing(Some(why));
-                return;
-            }
+        if let Some(why) = self.head_vade_held().filter(|_| with_head) {
+            self.passing(Some(why));
+            return;
         }
         let held = self.head_vade_held().is_some();
         // A Spark a running model uses is left out: Vade's installer needs its graphics card idle.
