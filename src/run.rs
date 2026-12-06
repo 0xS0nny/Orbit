@@ -1048,20 +1048,76 @@ pub fn check_all(shared: &Shared, c: &Ctx, k: &Known, sparks: &[Reach]) {
     long(shared, c, &c.head, "check", format!("check {} on {}", k.title, names.join(", ")), vade_check(ssh, sparks, k), sparks.iter().map(|r| r.device.address.clone()).collect());
 }
 
+/// Where the first Spark's copy comes from when no Spark holds the model yet.
+pub enum Seed<'a> {
+    /// A storage box's model folder.
+    Store(&'a Source),
+    /// Vade's own download from the Hugging Face Hub, on that Spark.
+    Hub,
+}
+
+/// Vade's download of the pinned revision onto one Spark, run from the head; how far it is, by
+/// the folder against the pinned size. Its failure is the script's.
+fn hub_seed_script(k: &Known, to: &Reach) -> Option<String> {
+    let ssh = "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPersist=60 -o ControlPath=~/.ssh/orbit-app-%C";
+    if !safe(&to.name) || !k.pull_words().split_whitespace().all(plain) {
+        return None;
+    }
+    let dst = format!("models/{}", k.repo);
+    Some(format!(
+        "set -o pipefail
+want=$(awk 'BEGIN{{printf \"%d\", {gb} * 1e9}}')
+{ssh} {to} \"bash -lc 'vade pull {words} 2>&1 | tail -n 3'\" | sed 's/^/{name}: /' &
+p=$!
+while kill -0 $p 2>/dev/null; do sleep 10; echo \"$({ssh} {to} \"du -sb {dst} 2>/dev/null | cut -f1\" | awk -v t=\"$want\" '{{printf \"%.1f GB of %.1f GB\", $1 / 1e9, t / 1e9}}') on {name}\"; done
+wait $p",
+        gb = k.gb,
+        to = to.name,
+        words = k.pull_words(),
+        name = to.device.name,
+    ))
+}
+
+/// Gets a model onto every Spark in `chain` and `first`: first onto `first` (from the storage
+/// box, or Vade's download), then over the fast cables from it along the line, each Spark storing
+/// it and passing it on, and Vade checks every copy. One job.
+pub fn spread(shared: &Shared, c: &Ctx, k: &Known, seed: Seed, first: &Reach, chain: &[(Reach, String)]) -> bool {
+    let all: Vec<Reach> = std::iter::once(first.clone()).chain(chain.iter().map(|(r, _)| r.clone())).collect();
+    let from = match &seed {
+        Seed::Store(s) => s.name.clone(),
+        Seed::Hub => "Hugging Face".to_string(),
+    };
+    let store = match &seed {
+        Seed::Store(s) => c.stores.iter().find(|d| d.ssh == s.ssh).map(|d| d.address.clone()),
+        Seed::Hub => None,
+    };
+    let Some(script) = ready_script(k, Some((seed, first)), (!chain.is_empty()).then_some((first, chain, false)), &[], &all) else { return false };
+    let names: Vec<&str> = all.iter().map(|r| r.device.name.as_str()).collect();
+    long(shared, c, &c.head, "copy", format!("copy {} from {from} to {}", k.title, names.join(", ")), script, store.into_iter().chain(all.iter().map(|r| r.device.address.clone())).collect());
+    true
+}
+
 /// What a start does first so that every chosen Spark holds the model as Vade checked it: a copy
 /// over the cables to those without it (Vade checks every copy at its end, the source too when
 /// it was not checked), Vade's check on chosen Sparks whose copy it has not checked, and then a
 /// look that Vade now knows the pinned revision on every chosen Spark. Any failure ends the job.
-pub fn ready_script(k: &Known, seed: Option<(&Source, &Reach)>, copy: Option<(&Reach, &[(Reach, String)], bool)>, check: &[Reach], all: &[Reach]) -> Option<String> {
+pub fn ready_script(k: &Known, seed: Option<(Seed, &Reach)>, copy: Option<(&Reach, &[(Reach, String)], bool)>, check: &[Reach], all: &[Reach]) -> Option<String> {
     let ssh = "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPersist=60 -o ControlPath=~/.ssh/orbit-app-%C";
     if all.iter().chain(check).any(|r| !safe(&r.name)) {
         return None;
     }
     let mut s = String::new();
-    // No Spark holds it: first from the storage box to one of them.
-    if let Some((from, to)) = seed {
-        s.push_str(&format!("echo \"First {} comes from {} to {}.\"\n", k.title, from.name, to.device.name));
-        s.push_str(&format!("( {}\n) || exit 1\n", store_copy_script(k, from, to)?));
+    // No Spark holds it: first from the storage box, or Vade's download, to one of them.
+    match seed {
+        Some((Seed::Store(from), to)) => {
+            s.push_str(&format!("echo \"First {} comes from {} to {}.\"\n", k.title, from.name, to.device.name));
+            s.push_str(&format!("( {}\n) || exit 1\n", store_copy_script(k, from, to)?));
+        }
+        Some((Seed::Hub, to)) => {
+            s.push_str(&format!("echo \"First Vade downloads {} from Hugging Face to {}.\"\n", k.title, to.device.name));
+            s.push_str(&format!("( {}\n) || exit 1\n", hub_seed_script(k, to)?));
+        }
+        None => {}
     }
     if let Some((from, chain, check_source)) = copy {
         if chain.is_empty() || !safe(&from.name) || chain.iter().any(|(r, ip)| !safe(&r.name) || !plain(ip)) {
@@ -1195,7 +1251,7 @@ fn store_copy_script(k: &Known, from: &Source, to: &Reach) -> Option<String> {
     // One connection to each side, kept for the progress questions too (a firewall may limit new ones).
     let ssh = "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPersist=60 -o ControlPath=~/.ssh/orbit-app-%C";
     let script = format!(
-        "set -o pipefail\ntotal=$({ssh} {src} \"du -sb {dir} | cut -f1\")\n{ssh} {src} \"tar -C {dir} -cf - .\" | {ssh} {to} \"mkdir -p {dst} && tar -C {dst} -xf -\" &\np=$!\nwhile kill -0 $p 2>/dev/null; do sleep 10; echo \"$({ssh} {to} \"du -sb {dst} | cut -f1\" | awk -v t=\"$total\" '{{printf \"%.1f GB of %.1f GB\", $1 / 1e9, t / 1e9}}') on {name}\"; done\nwait $p\n{check}",
+        "set -o pipefail\ntotal=$({ssh} {src} \"du -sb {dir} | cut -f1\")\n{ssh} {src} \"tar -C {dir} -cf - .\" | {ssh} {to} \"mkdir -p {dst} && tar -C {dst} -xf -\" &\np=$!\nwhile kill -0 $p 2>/dev/null; do sleep 10; echo \"$({ssh} {to} \"du -sb {dst} | cut -f1\" | awk -v t=\"$total\" '{{printf \"%.1f GB of %.1f GB\", $1 / 1e9, t / 1e9}}') on {name}\"; done\nwait $p || {{ echo \"The copy to {name} broke off.\"; exit 1; }}\n{check}",
         src = from.ssh,
         dir = from.dir,
         to = to.name,
@@ -1320,6 +1376,26 @@ mod tests {
         let only = ready_script(&KNOWN[4], None, None, &[a.clone()], &[a.clone(), b]).unwrap();
         assert!(std::process::Command::new("bash").args(["-n", "-c", &only]).status().unwrap().success() && !only.contains("nc -N"));
         assert!(ready_script(&KNOWN[4], None, None, &[reach("a; rm -rf x")], &[a]).is_none());
+    }
+
+    #[test]
+    fn a_copy_to_every_spark_starts_from_storage_or_a_download_then_goes_over_the_cables() {
+        let (a, b, c) = (reach("spark-a"), reach("spark-b"), reach("spark-c"));
+        let chain = [(b.clone(), "10.20.0.12".to_string()), (c.clone(), "10.20.2.13".to_string())];
+        let all = [a.clone(), b.clone(), c.clone()];
+        let nas = Source { name: "nas".into(), ssh: "u@10.0.0.9".into(), dir: "/volume1/models/Qwen/Qwen4-35B-A3B-FP8".into() };
+        let k = &KNOWN[5];
+        for (seed, first_step) in [(Seed::Store(&nas), "tar -C /volume1/models/Qwen/Qwen4-35B-A3B-FP8 -cf - ."), (Seed::Hub, "spark-a \"bash -lc 'vade pull qwen4")] {
+            let s = ready_script(k, Some((seed, &a)), Some((&a, &chain, false)), &[], &all).unwrap();
+            assert!(std::process::Command::new("bash").args(["-n", "-c", &s]).status().unwrap().success(), "{s}");
+            // First onto spark-a, then a over the cables to b, b on to c; every copy as Vade checked it.
+            let (seeded, cabled) = (s.find(first_step).unwrap(), s.find("nc -N 10.20.0.12").unwrap());
+            assert!(seeded < cabled && s.contains("nc -N 10.20.2.13") && s.matches("vade models --json").count() == 3, "{s}");
+        }
+        // A copy from storage that breaks off ends the job, before anything goes on.
+        let s = ready_script(k, Some((Seed::Store(&nas), &a)), None, &[], &[a.clone()]).unwrap();
+        assert!(s.contains("wait $p || { echo \"The copy to spark-a broke off.\"; exit 1; }"));
+        assert!(ready_script(k, Some((Seed::Hub, &reach("a; rm -rf x"))), None, &[], &[a]).is_none());
     }
 
     #[test]
