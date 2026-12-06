@@ -110,6 +110,9 @@ impl Word {
 }
 
 /// What the stage shows.
+/// A maker in the model list: its name, its models' rows, and what they do (shown when folded).
+type Maker<'a> = (&'static str, Vec<Element<'a, Msg>>, Vec<String>);
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Scene {
     Welcome,
@@ -4397,7 +4400,7 @@ impl Stage {
         // The models: one row each, with where its weights are, under who made them.
         let mut models = column![label("MODELS")].spacing(8).width(if narrow { Length::Fill } else { Length::Fixed(400.0) });
         // Each maker's rows, and what stands on its line when they are folded away.
-        let mut makers: Vec<(&'static str, Vec<Element<'_, Msg>>, Vec<String>)> = vec![];
+        let mut makers: Vec<Maker<'_>> = vec![];
         for (i, k) in KNOWN.iter().enumerate() {
             let on = i == self.model;
             // Copies Vade starts from: checked ones, and complete ones it has not hashed.
