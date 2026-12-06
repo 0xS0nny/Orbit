@@ -1,7 +1,7 @@
 # Orbit guide
 
 Orbit (`orbit-app`) is a desktop app for a rack of NVIDIA DGX Sparks that runs on
-[Vade](https://github.com/wappy-x/Vade). Vade is the engine; Orbit sets the rack up, starts and stops models,
+[Vade](https://vade.lol). Vade is the engine; Orbit sets the rack up, starts and stops models,
 moves weights and shows what happens. The program is `orbit-app`, because `vade` is Vade's own command line;
 the installer adds the short name `orbit`.
 
@@ -141,7 +141,7 @@ Everything that changes a device runs only when you ask, most of it on a second 
 | This computer | `~/.config/orbit-app/`: the rack file `rack.toml`, the app's own SSH key, its list of trusted devices |
 | Each prepared device | One line in `~/.ssh/authorized_keys` (the app's key) |
 | The head | Its own SSH key if it has none, known-hosts lines for the Sparks, and `~/.orbit-app/` (scripts and logs of long commands, benchmark tables). On a head that is not a Spark: Vade's build in `~/.vade`. If you install the keeper: `~/.orbit-app/keeper.sh`, its history, and the service `~/.config/systemd/user/orbit-app-keeper.service` |
-| Each Spark | The head's key in `~/.ssh/authorized_keys`; what Vade's installer and Vade itself write; weights under `~/models`. If you install the helper (your sudo password, once): `/usr/local/sbin/orbit-app-helper`, `/etc/sudoers.d/orbit-app`, `/etc/systemd/system/orbit-app-gpu-clock.service` |
+| Each Spark | The head's key in `~/.ssh/authorized_keys`; what Vade's installer and Vade itself write; weights under `~/models`. For copies over the cables (Vade's `vade stage`, run on the Spark that has the model): on that Spark a key of its own if it had none (`~/.ssh/id_ed25519`), the others' host keys in `~/.ssh/known_hosts` and Vade's setup for the copy in `~/.orbit-app/stage.conf`; on the others its key in `~/.ssh/authorized_keys` (lines marked `orbit-app-spark-trust`, taken away by the uninstall). If you install the helper (your sudo password, once): `/usr/local/sbin/orbit-app-helper`, `/etc/sudoers.d/orbit-app`, `/etc/systemd/system/orbit-app-gpu-clock.service` |
 
 Where Orbit switches linger on for the keeper or the gateway (their services then run without a login), it
 writes `~/.orbit-app/linger-by-orbit` there, so that an uninstall knows it may switch it off again.

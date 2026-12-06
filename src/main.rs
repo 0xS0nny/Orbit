@@ -109,10 +109,17 @@ impl Word {
     }
 }
 
-/// What the stage shows.
 /// A maker in the model list: its name, its models' rows, and what they do (shown when folded).
 type Maker<'a> = (&'static str, Vec<Element<'a, Msg>>, Vec<String>);
 
+/// Where an update of Vade started from here has got to: its installs, then `vade install` on the head.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum VadeAfter {
+    Update,
+    Stage,
+}
+
+/// What the stage shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Scene {
     Welcome,
@@ -178,6 +185,8 @@ enum Msg {
     RestartSparks(String),
     /// Update Vade on one device that runs an older build (its address), or on all of them (empty).
     UpdateVade(String),
+    /// `vade install` on the head: the engine of its Vade, staged on the Sparks (second click).
+    StageVade,
     /// The weights line: where to, from where, and its button (the job, as `go` takes it).
     GetTo(Choice),
     GetFrom(Choice),
@@ -378,6 +387,8 @@ struct Stage {
     engine: Option<engine::Shared>,
     vade: engine::View,
     armed: Option<String>,
+    /// An update of Vade started from here, followed to its end and checked then.
+    vade_after: Option<VadeAfter>,
     /// Running a model: the Sparks as the head names them, the last look, the chosen model and Spark count.
     run: Option<run::Shared>,
     ran: run::View,
@@ -654,6 +665,7 @@ impl Stage {
             engine: None,
             vade: engine::View::default(),
             armed: None,
+            vade_after: None,
             run: None,
             ran: run::View::default(),
             reach: vec![],
@@ -1232,7 +1244,12 @@ impl Stage {
                 (other, _) => {
                     if let Some(to) = other.strip_prefix("cable ") {
                         match self.cable_plan(to) {
-                            Some((from, chain, check)) => run::ring_copy(shared, &c, k, &from, &chain, check),
+                            Some((from, chain, check)) => {
+                                let setup = self.stage_setup(std::iter::once(&from).chain(chain.iter().map(|(r, _)| r)));
+                                if !run::ring_copy(shared, &c, k, &from, &chain, check, &setup) {
+                                    self.note = Some("The Sparks' names are not plain enough to run this safely.".into());
+                                }
+                            }
                             None => self.note = Some("No way over the cables was found: the app does not know the cables between these Sparks yet. Open Setup → Cables once, then try again.".into()),
                         }
                     } else if let Some(way) = other.strip_prefix("spread ") {
@@ -1245,7 +1262,8 @@ impl Stage {
                                     ("store", Some(s)) => run::Seed::Store(s),
                                     _ => run::Seed::Hub,
                                 };
-                                if !run::spread(shared, &c, k, seed, &first, &chain) {
+                                let setup = self.stage_setup(std::iter::once(&first).chain(chain.iter().map(|(r, _)| r)));
+                                if !run::spread(shared, &c, k, seed, &first, &chain, &setup) {
                                     self.note = Some("The Sparks' names are not plain enough to run this safely.".into());
                                 }
                             }
@@ -1379,7 +1397,8 @@ impl Stage {
         // Checked at the copy's end: the Sparks it went to, and its source when unchecked.
         let covered: Vec<String> = copy.as_ref().map(|(f, chain, check)| chain.iter().map(|(r, _)| r.device.address.clone()).chain(check.then(|| f.device.address.clone())).collect()).unwrap_or_default();
         let check: Vec<run::Reach> = unchecked.into_iter().filter(|r| !covered.contains(&r.device.address)).collect();
-        let script = run::ready_script(k, seed.as_ref().map(|(s, r)| (run::Seed::Store(s), r)), copy.as_ref().map(|(f, chain, c)| (f, chain.as_slice(), *c)), &check, &chosen).ok_or_else(|| "The Sparks' names are not plain enough to run this safely.".to_string())?;
+        let setup = copy.as_ref().map(|(f, chain, _)| self.stage_setup(std::iter::once(f).chain(chain.iter().map(|(r, _)| r)))).unwrap_or_default();
+        let script = run::ready_script(k, seed.as_ref().map(|(s, r)| (run::Seed::Store(s), r)), copy.as_ref().map(|(f, chain, c)| (f, chain.as_slice(), *c, setup.as_str())), &check, &chosen).ok_or_else(|| "The Sparks' names are not plain enough to run this safely.".to_string())?;
         let mut said = vec![];
         if let Some((s, r)) = &seed {
             said.push(format!("copies {} GB from {} to {}", k.gb, s.name, r.device.name));
@@ -1402,6 +1421,23 @@ impl Stage {
             let chain = self.chain_from(&first, left.iter().filter(|t| *t != f).cloned().collect())?;
             chain.iter().all(|(r, ip)| *ip != r.device.address && !ip.is_empty()).then_some((first, chain))
         })
+    }
+
+    /// These Sparks in Vade's setup format, for `vade stage`: each one's login and its own address
+    /// on the cable to each of the others it is joined to.
+    fn stage_setup<'a>(&self, sparks: impl Iterator<Item = &'a run::Reach>) -> String {
+        let sparks: Vec<&run::Reach> = sparks.collect();
+        let mut s = String::from("# Written by Orbit in vade setup's format, for vade stage.\n");
+        for r in &sparks {
+            s.push_str(&format!("[machine {}]\nssh = {}\n", run::label(r), r.name));
+            for p in sparks.iter().filter(|p| p.device.address != r.device.address) {
+                if let Some(ip) = self.cable_ip(&p.device.address, &r.device.address) {
+                    s.push_str(&format!("fabric.{} = {ip}\n", run::label(p)));
+                }
+            }
+            s.push('\n');
+        }
+        s
     }
 
     /// The line of Sparks a copy goes along from `from` to every one of `left`: each next one
@@ -2024,6 +2060,9 @@ impl Stage {
         // A Spark a running model uses is left out: Vade's installer needs its graphics card idle.
         let serving = self.serving_sparks();
         let (busy, targets): (Vec<String>, Vec<String>) = self.vade_behind().into_iter().filter(|a| ip.is_empty() || *a == ip).partition(|a| serving.contains(a));
+        if !targets.is_empty() {
+            self.vade_after = Some(VadeAfter::Update);
+        }
         for a in &targets {
             if Some(a) == head.as_ref() {
                 engine::install_head(&shared);
@@ -2038,6 +2077,93 @@ impl Stage {
             (0, _) => Some("A model runs on these Sparks: stop it first, then update Vade there.".into()),
             (n, m) => Some(format!("Updating Vade on {n} device{}; stop the model first to update the other {m}.", s(n))),
         });
+    }
+
+    /// `vade install` on the head (second click), so the Sparks start the engine of its Vade. Not
+    /// while a model runs: Vade's install wants their graphics cards idle.
+    fn stage_vade(&mut self) {
+        if self.armed.as_deref() != Some("stage") {
+            self.armed = Some("stage".into());
+            return;
+        }
+        self.armed = None;
+        if self.ran.running() {
+            self.passing(Some("A model runs on the Sparks: stop it first, then install the engine.".into()));
+            return;
+        }
+        if self.ran.status.is_none() {
+            self.passing(Some("Vade has not said yet whether a model runs: try again in a moment.".into()));
+            return;
+        }
+        if let Some(shared) = &self.engine {
+            engine::install_stage(shared);
+            self.vade = shared.lock().unwrap().clone();
+            self.vade_after = Some(VadeAfter::Stage);
+        }
+    }
+
+    /// After Vade was updated from here and every install has ended: Vade's own last step when it
+    /// is due (`vade install` on the head, when the engine it starts on the Sparks is older than
+    /// its Vade, all of them are current and no model runs), then one look at whether everything
+    /// is on the same Vade, said in a note.
+    fn after_vade_update(&mut self) {
+        use engine::State as Vade;
+        let Some(step) = self.vade_after else { return };
+        let v = &self.vade;
+        let working = |s: &Vade| matches!(s, Vade::Checking | Vade::Working(_));
+        if v.stage_looking || v.nodes.iter().any(|n| working(&n.state)) || v.head_state.as_ref().is_some_and(working) || v.stage_state.as_ref().is_some_and(working) {
+            return;
+        }
+        // Only once Vade has said what runs (before that, nothing is known to be stopped).
+        let due = step == VadeAfter::Update && v.stage_behind() && v.behind().is_empty() && self.ran.status.is_some() && !self.ran.running();
+        if let Some(shared) = self.engine.as_ref().filter(|_| due) {
+            engine::install_stage(shared);
+            self.vade = shared.lock().unwrap().clone();
+            self.vade_after = Some(VadeAfter::Stage);
+            return;
+        }
+        self.vade_after = None;
+        let said = self.vade_summary();
+        self.note_until = Some((Instant::now() + Duration::from_secs(60), said.clone()));
+        self.note = Some(said);
+    }
+
+    /// Whether Vade is the same everywhere: on the head, on each Spark, and in the engine the
+    /// head starts on them; else what is not.
+    fn vade_summary(&self) -> String {
+        use engine::State as Vade;
+        let v = &self.vade;
+        let short = |x: &str| x.chars().take(7).collect::<String>();
+        let named = |ip: &str| self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.address == ip)).map(|d| if d.name.is_empty() { d.address.clone() } else { d.name.clone() }).unwrap_or_else(|| ip.to_string());
+        let behind: Vec<String> = v.behind().into_iter().map(|(a, _)| named(&a)).collect();
+        let unasked: Vec<String> = v.nodes.iter().filter(|n| matches!(n.state, Vade::Failed(_)) && !behind.contains(&named(&n.device.address))).map(|n| n.device.name.clone()).collect();
+        let mut wrong = vec![];
+        if !behind.is_empty() {
+            wrong.push(format!("Vade is still older on {}", behind.join(", ")));
+        }
+        if !unasked.is_empty() {
+            wrong.push(format!("{} could not be asked", unasked.join(", ")));
+        }
+        match (&v.stage_state, &v.stage) {
+            (Some(Vade::Failed(why)), _) => wrong.push(why.clone()),
+            (_, Some(st)) if st.behind() => wrong.push(format!(
+                "the engine the Sparks start is still an older build ({}) than the head's Vade {} ({}): {}Install engine under Updates",
+                short(&st.engine),
+                st.version,
+                short(&st.cli),
+                if self.ran.running() { "stop the model, then " } else { "" }
+            )),
+            _ => {}
+        }
+        if !wrong.is_empty() {
+            return format!("Checked after the update: {}.", wrong.join("; "));
+        }
+        let what = v.latest.as_ref().map(|l| format!("Vade {} ({})", l.version, l.short)).or_else(|| v.stage.as_ref().map(|st| format!("Vade {} ({})", st.version, short(&st.cli)))).unwrap_or_else(|| "the same Vade".into());
+        let n = v.nodes.len();
+        let sparks = format!("the {n} Spark{}", if n == 1 { "" } else { "s" });
+        let head = v.head.as_ref().filter(|_| !v.head_is_spark()).map(|h| format!("{}, ", if h.name.is_empty() { &h.address } else { &h.name })).unwrap_or_default();
+        let engine = if v.stage.is_some() { " and the engine they start" } else { "" };
+        format!("Checked: everything is on {what}: {head}{sparks}{engine}.")
     }
 
     /// Sparks that need a restart after their updates and can be restarted from here: their helper
@@ -2811,6 +2937,7 @@ impl Stage {
                 }
                 if let Some(shared) = &self.engine {
                     self.vade = shared.lock().unwrap().clone();
+                    self.after_vade_update();
                 }
                 if let Some(shared) = &self.run {
                     self.ran = shared.lock().unwrap().clone();
@@ -3212,6 +3339,7 @@ impl Stage {
             Msg::UpdateDevice(ip) => return self.update_devices(ip),
             Msg::RestartSparks(ip) => self.restart_sparks(ip),
             Msg::UpdateVade(ip) => self.update_vade(ip),
+            Msg::StageVade => self.stage_vade(),
             Msg::GetTo(c) => {
                 self.get_to = c.key;
                 self.armed = None;
@@ -3860,6 +3988,7 @@ impl Stage {
                     self.armed = None;
                     if let Some(shared) = &self.engine {
                         engine::install(shared, &ip);
+                        self.vade_after = Some(VadeAfter::Update);
                     }
                 } else {
                     self.armed = Some(key);
@@ -3870,6 +3999,7 @@ impl Stage {
                     self.armed = None;
                     if let Some(shared) = &self.engine {
                         engine::install_head(shared);
+                        self.vade_after = Some(VadeAfter::Update);
                     }
                 } else {
                     self.armed = Some("install head".into());
@@ -4915,6 +5045,13 @@ impl Stage {
                 Some((false, _)) => all.entry(ip.clone()).or_default().insert(0, "the update did not finish".into()),
                 Some((true, _)) => {}
             }
+        }
+        if let (Some(st), Some(rack)) = (self.vade.stage.as_ref().filter(|st| st.behind()), &self.rack) {
+            let word = match &self.vade.stage_state {
+                Some(engine::State::Working(_)) => "installing the engine for the Sparks…".to_string(),
+                _ => format!("the Sparks start an older engine ({}) than its Vade {}", st.engine.chars().take(7).collect::<String>(), st.version),
+            };
+            all.entry(rack.head.clone()).or_default().push(word);
         }
         if let Some(l) = &self.vade.latest {
             let word = format!("Vade {} is out", l.version);
@@ -7095,6 +7232,16 @@ impl Stage {
                     look::sure("Update Vade", self.armed.as_deref() == Some(format!("vade {ip}").as_str()), pal, Some(Msg::UpdateVade(ip.clone())))
                 });
             }
+            if self.rack.as_ref().is_some_and(|r| r.head == ip) && self.vade.stage_behind() {
+                let staging = matches!(self.vade.stage_state, Some(engine::State::Working(_)));
+                buttons = buttons.push(if staging {
+                    act("Installing…", false, 1.0, pal, None)
+                } else if self.ran.running() {
+                    look::tip(act("Install engine", false, 1.0, pal, None::<Msg>), self.in_use_words("install the engine"), pal)
+                } else {
+                    look::sure("Install engine", self.armed.as_deref() == Some("stage"), pal, Some(Msg::StageVade))
+                });
+            }
             let needs_restart = self.waits.get(&ip).is_some_and(|w| w.iter().any(|x| x == "needs a restart"));
             if installable.contains(&ip) && in_use {
                 buttons = buttons.push(held("Install", "install its updates"));
@@ -7122,7 +7269,10 @@ impl Stage {
             list = list.push(look::sure(&format!("Update Vade on all {vade_free}"), self.armed.as_deref() == Some("vade "), pal, Some(Msg::UpdateVade(String::new()))));
         }
         if self.armed.as_deref().is_some_and(|a| a.starts_with("vade ")) {
-            list = list.push(text("Click again: Vade's own installer runs on each, side by side. A Spark whose graphics card is in use (a model running) is left out and says so.").font(SANS).size(SMALL).color(rgb(pal.text, 1.0)));
+            list = list.push(text("Click again: Vade's own installer runs on each, side by side. A Spark whose graphics card is in use (a model running) is left out and says so. Then the head stages the new engine on the Sparks (vade install) and everything is checked.").font(SANS).size(SMALL).color(rgb(pal.text, 1.0)));
+        }
+        if self.armed.as_deref() == Some("stage") {
+            list = list.push(text("Click again: vade install on the head puts the engine of its Vade on every Spark (a few minutes), the way Vade's guide has it after an update. The next start uses it.").font(SANS).size(SMALL).color(rgb(pal.text, 1.0)));
         }
         if let Some(note) = &self.note {
             list = list.push(text(note.as_str()).font(SANS).size(SMALL).color(rgb(pal.text, 1.0)));

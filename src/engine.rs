@@ -56,6 +56,24 @@ pub struct Node {
     pub access: Access,
 }
 
+/// The engine build the head's Vade starts on the Sparks (what `vade install` on the head last
+/// staged there), beside the head's own Vade. An update of Vade does not change the first:
+/// only `vade install` on the head does.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Stage {
+    /// The commit the staged engine was built from (Vade's own record of its active generation).
+    pub engine: String,
+    /// The commit and version of the head's Vade (`vade version --json`).
+    pub cli: String,
+    pub version: String,
+}
+
+impl Stage {
+    pub fn behind(&self) -> bool {
+        !self.engine.is_empty() && !self.cli.is_empty() && self.engine != self.cli
+    }
+}
+
 /// The newest published build.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Latest {
@@ -80,6 +98,11 @@ pub struct View {
     pub grant_error: Option<String>,
     /// What the installs said, line by line, newest last.
     pub log: Vec<String>,
+    /// The engine the head starts on the Sparks (none where the head has staged none), whether it
+    /// is being looked at, and `vade install` on the head while it runs or when it failed.
+    pub stage: Option<Stage>,
+    pub stage_looking: bool,
+    pub stage_state: Option<State>,
     /// The head's own names for the Sparks in its Vade setup (an alias like `spark-a1b2` in its
     /// SSH config), by the address each stands for.
     pub head_names: BTreeMap<String, String>,
@@ -106,6 +129,11 @@ impl View {
             }
         }
         all
+    }
+
+    /// Whether the engine the head starts on the Sparks is an older build than the head's Vade.
+    pub fn stage_behind(&self) -> bool {
+        self.stage.as_ref().is_some_and(Stage::behind)
     }
 
     pub fn head_is_spark(&self) -> bool {
@@ -215,6 +243,55 @@ fn look_at_head(shared: &Shared, head: &Device) {
     }
 }
 
+/// What the head says about its Vade and the engine it last staged: `vade version --json`, and
+/// the engine commit in Vade's record of its active generation (read only).
+const STAGE_LOOK: &str = r#"echo "cli=$(vade version --json 2>/dev/null | head -1)"
+g=$(sed -n "s/^generation=//p" ~/.vade/controller/state/build.conf 2>/dev/null | head -1)
+case "$g" in ""|*[!0-9a-f]*) ;; *) echo "engine=$(sed -n "s/^engine_sha=//p" ~/.vade/controller/stage/builds/$g/build.conf 2>/dev/null | head -1)";; esac"#;
+
+/// Reads what `STAGE_LOOK` printed: nothing where the head has staged no engine.
+fn read_stage(text: &str) -> Option<Stage> {
+    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).unwrap_or("").trim().to_string();
+    let engine = get("engine");
+    let cli: serde_json::Value = serde_json::from_str(&get("cli")).unwrap_or_default();
+    let hex = |x: &str| x.len() >= 7 && x.bytes().all(|b| b.is_ascii_hexdigit());
+    let (sha, version) = (cli["sha"].as_str().unwrap_or("").to_string(), cli["version"].as_str().unwrap_or("").to_string());
+    (hex(&engine) && hex(&sha)).then_some(Stage { engine, cli: sha, version })
+}
+
+/// Looks at the engine the head starts on the Sparks.
+fn look_at_stage(shared: &Shared) {
+    let head = shared.lock().unwrap().head.clone();
+    let stage = head.and_then(|h| output(&mut on_head(&h, STAGE_LOOK), None).ok()).and_then(|t| read_stage(&t));
+    let mut v = shared.lock().unwrap();
+    (v.stage, v.stage_looking) = (stage, false);
+}
+
+/// Vade's own step after an update: `vade install` on the head stages the engine of the head's
+/// Vade on every Spark of its setup, as a new generation. Not while a model runs (the app asks
+/// that before; a running engine keeps its own build either way).
+pub fn install_stage(shared: &Shared) {
+    let Some(head) = shared.lock().unwrap().head.clone() else { return };
+    let shared = shared.clone();
+    shared.lock().unwrap().stage_state = Some(State::Working("Starting vade install".into()));
+    note(&shared, format!("— {}: vade install (the engine it starts on the Sparks) —", head.name));
+    std::thread::spawn(move || {
+        let done = follow(on_head(&head, "vade install 2>&1"), |line| {
+            note(&shared, line.clone());
+            shared.lock().unwrap().stage_state = Some(State::Working(line));
+        });
+        {
+            let mut v = shared.lock().unwrap();
+            v.stage_looking = true;
+            v.stage_state = match done {
+                Ok(()) => None,
+                Err(last) => Some(State::Failed(format!("vade install stopped: {last}"))),
+            };
+        }
+        look_at_stage(&shared);
+    });
+}
+
 /// The names the head's own Vade setup uses for its machines, by the address each resolves to
 /// (`ssh -G` on the head): a head set up before may reach a Spark by an alias with its own key.
 fn head_names(head: &Device) -> BTreeMap<String, String> {
@@ -288,6 +365,7 @@ pub fn check(rack: &Rack) -> Shared {
         nodes: sparks.iter().map(|d| Node { device: d.clone(), vade: String::new(), busy: 0, state: State::Checking, access: if head.as_ref().is_some_and(|h| h.address == d.address) { Access::None } else { Access::Checking } }).collect(),
         head,
         head_state: other_head.as_ref().map(|_| State::Checking),
+        stage_looking: true,
         ..View::default()
     };
     let shared: Shared = Arc::new(Mutex::new(view));
@@ -309,6 +387,7 @@ pub fn check(rack: &Rack) -> Shared {
         for w in workers {
             let _ = w.join();
         }
+        look_at_stage(&out);
         check_access(&out);
     });
     shared
@@ -382,8 +461,10 @@ pub fn install(shared: &Shared, ip: &str) {
         });
         match done {
             Ok(()) => {
+                shared.lock().unwrap().stage_looking = true;
                 node(&shared, &ip, |n| n.state = State::Checking);
                 look_at(&shared, &n.device);
+                look_at_stage(&shared);
             }
             Err(_) if in_use => node(&shared, &ip, |n| (n.busy, n.state) = (n.busy.max(1), State::Failed("A program is using its graphics card. Vade's installer needs it idle: stop the model first.".into()))),
             Err(last) if !why.is_empty() => node(&shared, &ip, |n| n.state = State::Failed(format!("Vade's installer could not use its ready-made build here and tried to build from source, which this Spark has no tools for. Vade said: {why} Often the Spark holds no model that runs on one Spark: copy one to it (Models) and update again. Last line: {last}"))),
@@ -439,7 +520,11 @@ pub fn install_head(shared: &Shared) {
         note(&shared, line.clone());
         shared.lock().unwrap().head_state = Some(State::Working(line))
     }) {
-        Ok(()) => look_at_head(&shared, &head),
+        Ok(()) => {
+            shared.lock().unwrap().stage_looking = true;
+            look_at_head(&shared, &head);
+            look_at_stage(&shared);
+        }
         Err(last) => shared.lock().unwrap().head_state = Some(State::Failed(format!("It stopped: {last}"))),
     });
 }
@@ -494,6 +579,17 @@ pub fn grant(shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_staged_engine_is_read_from_vades_own_record_and_compared_with_the_heads_vade() {
+        assert!(Command::new("bash").args(["-n", "-c", STAGE_LOOK]).status().unwrap().success());
+        let cli = r#"cli={"schema":"vade.version.v1","version":"0.2.9","sha":"ac460eb574d2bb3daefc900df3bbf59f442a9b71","modified":false}"#;
+        let old = read_stage(&format!("{cli}\nengine=c1f69e4aa0b6c0ffee0000000000000000000000")).unwrap();
+        assert!(old.behind() && old.version == "0.2.9");
+        assert!(!read_stage(&format!("{cli}\nengine=ac460eb574d2bb3daefc900df3bbf59f442a9b71")).unwrap().behind());
+        // A head that staged nothing, or an older Vade without the JSON answer: nothing to compare.
+        assert!(read_stage(cli).is_none() && read_stage("cli=\nengine=ac460eb574d2bb3daefc900df3bbf59f442a9b71").is_none());
+    }
 
     const FILE: &str = r#"{ "sha": "b1423263334cb7b93e111dab5bc98980724f2f0c", "file": "vade-0.2.3-b142326-linux-aarch64-gb10.tar.gz", "sha256": "6e87399265459876231eee2f6a9f50cfad8f7ea7273226f0ce9d5c4353d2b6f0", "min_driver": "580" }"#;
 
