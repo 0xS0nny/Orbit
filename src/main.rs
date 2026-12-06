@@ -2078,13 +2078,12 @@ impl Stage {
         if v.stage_looking || v.nodes.iter().any(|n| working(&n.state)) || v.head_state.as_ref().is_some_and(working) || v.stage_state.as_ref().is_some_and(working) {
             return;
         }
-        if step == VadeAfter::Update && v.stage_behind() && v.behind().is_empty() && !self.ran.running() {
-            if let Some(shared) = &self.engine {
-                engine::install_stage(shared);
-                self.vade = shared.lock().unwrap().clone();
-                self.vade_after = Some(VadeAfter::Stage);
-                return;
-            }
+        let due = step == VadeAfter::Update && v.stage_behind() && v.behind().is_empty() && !self.ran.running();
+        if let Some(shared) = self.engine.as_ref().filter(|_| due) {
+            engine::install_stage(shared);
+            self.vade = shared.lock().unwrap().clone();
+            self.vade_after = Some(VadeAfter::Stage);
+            return;
         }
         self.vade_after = None;
         let said = self.vade_summary();
