@@ -1081,7 +1081,7 @@ wait $p",
 /// Gets a model onto every Spark in `chain` and `first`: first onto `first` (from the storage
 /// box, or Vade's download), then over the fast cables from it along the line, each Spark storing
 /// it and passing it on, and Vade checks every copy. One job.
-pub fn spread(shared: &Shared, c: &Ctx, k: &Known, seed: Seed, first: &Reach, chain: &[(Reach, String)]) -> bool {
+pub fn spread(shared: &Shared, c: &Ctx, k: &Known, seed: Seed, first: &Reach, chain: &[(Reach, String)], setup: &str) -> bool {
     let all: Vec<Reach> = std::iter::once(first.clone()).chain(chain.iter().map(|(r, _)| r.clone())).collect();
     let from = match &seed {
         Seed::Store(s) => s.name.clone(),
@@ -1091,7 +1091,7 @@ pub fn spread(shared: &Shared, c: &Ctx, k: &Known, seed: Seed, first: &Reach, ch
         Seed::Store(s) => c.stores.iter().find(|d| d.ssh == s.ssh).map(|d| d.address.clone()),
         Seed::Hub => None,
     };
-    let Some(script) = ready_script(k, Some((seed, first)), (!chain.is_empty()).then_some((first, chain, false)), &[], &all) else { return false };
+    let Some(script) = ready_script(k, Some((seed, first)), (!chain.is_empty()).then_some((first, chain, false, setup)), &[], &all) else { return false };
     let names: Vec<&str> = all.iter().map(|r| r.device.name.as_str()).collect();
     long(shared, c, &c.head, "copy", format!("copy {} from {from} to {}", k.title, names.join(", ")), script, store.into_iter().chain(all.iter().map(|r| r.device.address.clone())).collect());
     true
@@ -1101,7 +1101,7 @@ pub fn spread(shared: &Shared, c: &Ctx, k: &Known, seed: Seed, first: &Reach, ch
 /// over the cables to those without it (Vade checks every copy at its end, the source too when
 /// it was not checked), Vade's check on chosen Sparks whose copy it has not checked, and then a
 /// look that Vade now knows the pinned revision on every chosen Spark. Any failure ends the job.
-pub fn ready_script(k: &Known, seed: Option<(Seed, &Reach)>, copy: Option<(&Reach, &[(Reach, String)], bool)>, check: &[Reach], all: &[Reach]) -> Option<String> {
+pub fn ready_script(k: &Known, seed: Option<(Seed, &Reach)>, copy: Option<(&Reach, &[(Reach, String)], bool, &str)>, check: &[Reach], all: &[Reach]) -> Option<String> {
     let ssh = "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPersist=60 -o ControlPath=~/.ssh/orbit-app-%C";
     if all.iter().chain(check).any(|r| !safe(&r.name)) {
         return None;
@@ -1119,13 +1119,13 @@ pub fn ready_script(k: &Known, seed: Option<(Seed, &Reach)>, copy: Option<(&Reac
         }
         None => {}
     }
-    if let Some((from, chain, check_source)) = copy {
+    if let Some((from, chain, check_source, setup)) = copy {
         if chain.is_empty() || !safe(&from.name) || chain.iter().any(|(r, ip)| !safe(&r.name) || !plain(ip)) {
             return None;
         }
         let names: Vec<&str> = chain.iter().map(|(r, _)| r.device.name.as_str()).collect();
         s.push_str(&format!("echo \"First {} goes over the cables from {} to {}.\"\n", k.title, from.device.name, names.join(", ")));
-        s.push_str(&format!("( {}\n) || exit 1\n", ring_copy_script(k, from, chain, 29990 + (std::process::id() % 9) as u16, check_source)));
+        s.push_str(&format!("( {}\n) || exit 1\n", stage_script(k, from, chain, check_source, setup)?));
     }
     if !check.is_empty() {
         s.push_str(&vade_check(ssh, check, k));
@@ -1145,73 +1145,80 @@ pub fn ready_script(k: &Known, seed: Option<(Seed, &Reach)>, copy: Option<(&Reac
     Some(s)
 }
 
-/// Copies a model from a Spark that holds it to others over the fast cables between them: the
-/// first in line gets it straight from the cable, and passes it on to the next while it writes it
-/// (each relay stores and forwards at once), so every Spark of the chain has it at about the
-/// cable's speed. `chain`: the Sparks in order, each with the address it is reached at from the one
-/// before (a cable's address; the home network's where no cable joins them). Then Vade checks.
-pub fn ring_copy(shared: &Shared, c: &Ctx, k: &Known, from: &Reach, chain: &[(Reach, String)], check_source: bool) {
-    if chain.is_empty() || !safe(&from.name) || chain.iter().any(|(r, ip)| !safe(&r.name) || !plain(ip)) {
-        return;
-    }
-    let s = ring_copy_script(k, from, chain, 29990 + (std::process::id() % 9) as u16, check_source);
+/// Copies a model from a Spark that holds it to others over the fast cables between them, with
+/// Vade's own `vade stage` (see `stage_script`). `chain`: the Sparks in order, each with the address
+/// it is reached at from the one before; `setup`: the cables in Vade's setup format.
+pub fn ring_copy(shared: &Shared, c: &Ctx, k: &Known, from: &Reach, chain: &[(Reach, String)], check_source: bool, setup: &str) -> bool {
+    let Some(s) = stage_script(k, from, chain, check_source, setup) else { return false };
     let names: Vec<&str> = chain.iter().map(|(r, _)| r.device.name.as_str()).collect();
     long(shared, c, &c.head, "copy", format!("copy {} from {} over the cables to {}", k.title, from.device.name, names.join(", ")), s, std::iter::once(from.device.address.clone()).chain(chain.iter().map(|(r, _)| r.device.address.clone())).collect());
+    true
 }
 
-fn ring_copy_script(k: &Known, from: &Reach, chain: &[(Reach, String)], port: u16, check_source: bool) -> String {
+/// A Spark's name as a machine of Vade's setup (what `vade stage --hosts` takes).
+pub fn label(r: &Reach) -> String {
+    r.device.name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect()
+}
+
+/// The comment on what Orbit adds so that one Spark may reach the others for `vade stage`
+/// (a key line on each, their host keys on it); the uninstall takes these lines away.
+pub const TRUST: &str = "orbit-app-spark-trust";
+
+/// Copies a model from a Spark that holds it to others with Vade's own `vade stage`, run on that
+/// Spark: it sends over the fast cables of `setup` (Vade's setup format: each Spark's address on
+/// the cable to each neighbour), every Spark writing, checking and passing on each chunk as it
+/// comes, both ways round the ring at once. First that Spark is let in on the others (its key on
+/// them, their host keys on it), as `vade stage` reaches them over SSH. Then Vade's own list on
+/// each says it holds the pinned revision.
+fn stage_script(k: &Known, from: &Reach, chain: &[(Reach, String)], check_source: bool, setup: &str) -> Option<String> {
     let ssh = "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPersist=60 -o ControlPath=~/.ssh/orbit-app-%C";
-    let dst = format!("models/{}", k.repo);
-    let fifo = format!("/tmp/orbit-copy-{port}");
+    if chain.is_empty() || !safe(&from.name) || chain.iter().any(|(r, ip)| !safe(&r.name) || !plain(ip) || !plain(&label(r))) || !plain(k.repo) || setup.contains("ORBIT_STAGE") {
+        return None;
+    }
+    let dir = format!("~/models/{}", k.repo);
     let mut s = String::from("set -o pipefail\n");
-    // Whatever way it ends (a failure, Stop): no receiver is left listening on any Spark.
-    let names: Vec<&str> = chain.iter().map(|(r, _)| r.name.as_str()).collect();
-    // (The bracket keeps pkill from matching the shell that runs it.)
-    let digits = port.to_string();
-    let (head, tail) = digits.split_at(1);
-    s.push_str(&format!("stop_all() {{ for h in {}; do {ssh} $h \"pkill -f 'nc -l [0-9.]* [{head}]{tail}'; rm -f {fifo}\" 2>/dev/null; done; }}\ntrap stop_all EXIT\n", names.join(" ")));
-    // The receivers first, the last one first: each listens, stores, and passes on to the next.
-    // A relay connects onward the moment it starts, so the next one must already listen: each
-    // is waited for (asked with `ss`, which does not take the listener's one connection).
-    // Each listens only on the address the one before it sends to (its end of their cable), not
-    // on every network it is in.
-    for (i, (r, at)) in chain.iter().enumerate().rev() {
-        let next = chain.get(i + 1).map(|(_, ip)| ip.clone());
-        let take = match next {
-            // A relay: what comes in goes to its own disk (through a named pipe) and on to the next.
-            Some(ip) => format!("mkdir -p {dst}; rm -f {fifo}; mkfifo {fifo}; tar -C {dst} -xf - < {fifo} & timeout 6h nc -l {at} {port} | tee {fifo} | nc -N {ip} {port}; wait; rm -f {fifo}"),
-            None => format!("mkdir -p {dst}; timeout 6h nc -l {at} {port} | tar -C {dst} -xf -"),
-        };
-        s.push_str(&format!("{ssh} {} \"bash -c '{take}'\" &\nr{i}=$!\n", r.name));
+    if check_source {
+        s.push_str(&vade_check(ssh, std::slice::from_ref(from), k));
+        s.push('\n');
+    }
+    // The key it reaches the others with: its own, or one made for this (and marked, so that the
+    // uninstall takes it away again).
+    s.push_str(&format!(
+        "pub=$({ssh} {} \"mkdir -p ~/.ssh ~/.orbit-app && chmod 700 ~/.ssh && {{ [ -f ~/.ssh/id_ed25519 ] || {{ ssh-keygen -q -t ed25519 -N '' -C {TRUST} -f ~/.ssh/id_ed25519 && touch ~/.orbit-app/spark-key-by-orbit; }}; }} && cut -d' ' -f1,2 ~/.ssh/id_ed25519.pub\") && [ -n \"$pub\" ] || {{ echo \"{} has no key to reach the others with.\"; exit 1; }}\n",
+        from.name, from.device.name
+    ));
+    for (r, _) in chain {
+        let host = r.name.rsplit('@').next().unwrap_or(&r.name);
         s.push_str(&format!(
-            "up=0; for t in $(seq 60); do {ssh} {} \"ss -ltnH 'sport = :{port}'\" | grep -q . && {{ up=1; break; }}; sleep 0.5; done\n[ $up = 1 ] || {{ echo \"{} did not start listening for the copy.\"; exit 1; }}\n",
-            r.name, r.device.name
+            "{ssh} {to} \"mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && {{ grep -qF '$pub' ~/.ssh/authorized_keys || echo '$pub {TRUST}' >> ~/.ssh/authorized_keys; }}\" || {{ echo \"{name} did not take {src}'s key.\"; exit 1; }}\nhk=$({ssh} {to} \"cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub\") && [ -n \"$hk\" ] || {{ echo \"{name}'s host key could not be read.\"; exit 1; }}\n{ssh} {from} \"touch ~/.ssh/known_hosts && {{ grep -qF '{host} $hk' ~/.ssh/known_hosts || echo '{host} $hk {TRUST}' >> ~/.ssh/known_hosts; }}\" || exit 1\n",
+            to = r.name,
+            name = r.device.name,
+            src = from.device.name,
+            from = from.name,
         ));
     }
-    let first = &chain[0].1;
-    s.push_str(&format!("{ssh} {} \"tar -C {dst} -cf - . | nc -N {first} {port}\" &\nsend=$!\n", from.name));
-    let last = &chain[chain.len() - 1].0;
-    // How much it is in all, from the source, so that each line says how far it has come.
-    s.push_str(&format!("total=$({ssh} {} \"du -sb {dst} | cut -f1\")\n", from.name));
-    s.push_str(&format!("while kill -0 $send 2>/dev/null; do sleep 10; echo \"$({ssh} {} \"du -sb {dst} | cut -f1\" | awk -v t=\"$total\" '{{printf \"%.1f GB of %.1f GB\", $1 / 1e9, t / 1e9}}') on {} (the last in line)\"; done\n", last.name, last.device.name));
-    s.push_str("wait $send\nok=$?\n[ $ok = 0 ] || echo \"The copy from the source broke off: if it said 'file changed as we read it', the source was still being written (another copy into it?). Let that end first.\"\n");
-    for i in 0..chain.len() {
-        s.push_str(&format!("wait $r{i} || ok=1\n"));
-    }
-    // The same files with the same sizes everywhere, before Vade looks.
-    let list = format!("cd {dst} && find . -type f -printf '%s %p ' | md5sum");
-    s.push_str(&format!("want=$({ssh} {} \"{list}\")\n", from.name));
+    // Vade's setup for the stage, on that Spark (its cables), and the stage itself.
+    s.push_str(&format!("{ssh} {} \"cat > ~/.orbit-app/stage.conf\" <<'ORBIT_STAGE'\n{setup}ORBIT_STAGE\n", from.name));
+    let hosts: Vec<String> = chain.iter().map(|(r, _)| label(r)).collect();
+    // The first one by its address on the cable from here, where there is one.
+    let seed = Some(&chain[0]).filter(|(r, ip)| *ip != r.device.address).map(|(_, ip)| format!(" --seed-address {ip}")).unwrap_or_default();
+    s.push_str(&format!(
+        "{ssh} {} \"bash -lc 'VADE_CONFIG=~/.orbit-app/stage.conf vade stage {dir} --hosts {} --dest \\\"{dir}\\\"{seed} 2>&1'\" || {{ echo \"vade stage did not finish: run the same copy again to go on (what is checked stays).\"; exit 1; }}\n",
+        from.name,
+        hosts.join(",")
+    ));
     for (r, _) in chain {
-        s.push_str(&format!("have=$({ssh} {} \"{list}\"); [ \"$have\" = \"$want\" ] && echo \"{}: every file is there\" || {{ echo \"{}: files differ from the source\"; ok=1; }}\n", r.name, r.device.name, r.device.name));
+        s.push_str(&format!(
+            "{ssh} {} \"bash -lc 'vade models --json'\" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if any(m.get(\"commit\")==\"{rev}\" for m in d.get(\"models\",[])) else 1)' && echo \"{}: {} is there, checked by Vade\" || {{ echo \"{}: Vade does not list {} as checked.\"; exit 1; }}\n",
+            r.name,
+            r.device.name,
+            k.title,
+            r.device.name,
+            k.title,
+            rev = k.revision
+        ));
     }
-    s.push_str("[ $ok = 0 ] || exit 1\n");
-    // Every Spark that got it is checked by Vade; so is the source when Vade had not checked it yet.
-    let mut to: Vec<Reach> = chain.iter().map(|(r, _)| r.clone()).collect();
-    if check_source {
-        to.insert(0, from.clone());
-    }
-    s.push_str(&vade_check(ssh, &to, k));
-    s
+    Some(s)
 }
 
 /// Downloads a model into a storage box's model folder (`<folder>/<org>/<name>`), from the head
@@ -1292,21 +1299,22 @@ mod tests {
     }
 
     #[test]
-    fn the_cable_copy_is_a_sound_script() {
-        let s = ring_copy_script(&KNOWN[1], &reach("a"), &[(reach("b"), "10.20.0.12".into()), (reach("c"), "10.20.2.13".into())], 29991, true);
+    fn the_cable_copy_is_vades_stage_after_the_sparks_let_the_source_in() {
+        let setup = "[machine a]\nssh = a\nfabric.b = 10.20.0.11\n\n[machine b]\nssh = u@10.0.0.2\nfabric.a = 10.20.0.12\n";
+        let chain = [(reach("b"), "10.20.0.12".to_string()), (reach("c"), "10.20.2.13".to_string())];
+        let s = stage_script(&KNOWN[1], &reach("a"), &chain, true, setup).unwrap();
         assert!(std::process::Command::new("bash").args(["-n", "-c", &s]).status().unwrap().success(), "{s}");
-        assert!(s.contains("nc -N 10.20.2.13 29991") && s.contains("nc -N 10.20.0.12 29991") && !s.contains("$(mktemp"));
-        // Each receiver listens before the one in front of it starts; leftovers are stopped.
-        assert!(s.contains("ss -ltnH 'sport = :29991'") && s.contains("pkill -f 'nc -l [0-9.]* [2]9991'") && s.contains("trap stop_all EXIT"));
-        // Each receiver listens on its cable's address only.
-        assert!(s.contains("nc -l 10.20.0.12 29991") && s.contains("nc -l 10.20.2.13 29991") && !s.contains("nc -l 29991"));
-        assert!(s.find("ssh -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPersist=60 -o ControlPath=~/.ssh/orbit-app-%C c ").unwrap() < s.find("tar -C models/thinkingmachines/Inkling-2-Mini -cf").unwrap());
-        println!("{s}");
+        // The source's key on b and c, their host keys on it, all marked; then the stage from it, the
+        // first one by its cable address, to the same folder on each.
+        let stage = s.find("vade stage ~/models/thinkingmachines/Inkling-2-Mini --hosts b,c --dest \\\"~/models/thinkingmachines/Inkling-2-Mini\\\" --seed-address 10.20.0.12").expect(&s);
+        assert!(s.matches(&format!("{TRUST}' >> ~/.ssh/authorized_keys")).count() == 2 && s.matches(&format!("{TRUST}' >> ~/.ssh/known_hosts")).count() == 2);
+        assert!(s.find("authorized_keys").unwrap() < stage && s.find(setup).unwrap() < stage && s.matches("vade models --json").count() == 2);
+        // An unchecked source is checked by Vade first.
+        assert!(s.find("vade pull").unwrap() < s.find("pub=$(").unwrap());
+        assert!(stage_script(&KNOWN[1], &reach("a"), &[(reach("b; x"), "10.20.0.12".into())], false, setup).is_none());
+        assert!(stage_script(&KNOWN[1], &reach("a"), &chain, false, "ORBIT_STAGE\nrm -rf ~").is_none());
     }
 
-    /// Writes the cable copy script for a throwaway folder to $ORBIT_CABLE_SCRIPT, for a run by hand
-    /// on a real ring (`cargo test -- --ignored cable_script_for_a_real_ring`).
-    /// Writes the GLM plan exactly as the app sends it to $ORBIT_PLAN_SCRIPT, for a run by hand.
     #[test]
     #[ignore]
     fn glm_plan_for_a_run_by_hand() {
@@ -1370,11 +1378,12 @@ mod tests {
     #[test]
     fn a_start_first_copies_and_checks_what_its_sparks_lack() {
         let (a, b, c) = (reach("spark-a"), reach("spark-b"), reach("spark-c"));
-        let both = ready_script(&KNOWN[4], None, Some((&a, &[(b.clone(), "10.20.0.12".to_string())], true)), &[c.clone()], &[a.clone(), b.clone(), c.clone()]).unwrap();
+        let both = ready_script(&KNOWN[4], None, Some((&a, &[(b.clone(), "10.20.0.12".to_string())], true, "[machine a]\n")), &[c.clone()], &[a.clone(), b.clone(), c.clone()]).unwrap();
         assert!(std::process::Command::new("bash").args(["-n", "-c", &both]).status().unwrap().success(), "{both}");
-        assert!(both.contains("nc -N 10.20.0.12") && both.contains("vade pull nvidia/GLM-5.3-Flash-FP4-Local@76348ddb2be2e35e39ecfc00e75dc07703f4f3d5") && both.matches("vade models --json").count() == 3);
+        // Vade's own list says it holds the revision: after the stage on spark-b, and on every chosen Spark before the start.
+        assert!(both.contains("vade stage ~/models/nvidia/GLM-5.3-Flash-FP4-Local --hosts spark-b") && both.contains("vade pull nvidia/GLM-5.3-Flash-FP4-Local@76348ddb2be2e35e39ecfc00e75dc07703f4f3d5") && both.matches("vade models --json").count() == 4);
         let only = ready_script(&KNOWN[4], None, None, &[a.clone()], &[a.clone(), b]).unwrap();
-        assert!(std::process::Command::new("bash").args(["-n", "-c", &only]).status().unwrap().success() && !only.contains("nc -N"));
+        assert!(std::process::Command::new("bash").args(["-n", "-c", &only]).status().unwrap().success() && !only.contains("vade stage"));
         assert!(ready_script(&KNOWN[4], None, None, &[reach("a; rm -rf x")], &[a]).is_none());
     }
 
@@ -1386,11 +1395,11 @@ mod tests {
         let nas = Source { name: "nas".into(), ssh: "u@10.0.0.9".into(), dir: "/volume1/models/Qwen/Qwen4-35B-A3B-FP8".into() };
         let k = &KNOWN[5];
         for (seed, first_step) in [(Seed::Store(&nas), "tar -C /volume1/models/Qwen/Qwen4-35B-A3B-FP8 -cf - ."), (Seed::Hub, "spark-a \"bash -lc 'vade pull qwen4")] {
-            let s = ready_script(k, Some((seed, &a)), Some((&a, &chain, false)), &[], &all).unwrap();
+            let s = ready_script(k, Some((seed, &a)), Some((&a, &chain, false, "[machine spark-a]\n")), &[], &all).unwrap();
             assert!(std::process::Command::new("bash").args(["-n", "-c", &s]).status().unwrap().success(), "{s}");
-            // First onto spark-a, then a over the cables to b, b on to c; every copy as Vade checked it.
-            let (seeded, cabled) = (s.find(first_step).unwrap(), s.find("nc -N 10.20.0.12").unwrap());
-            assert!(seeded < cabled && s.contains("nc -N 10.20.2.13") && s.matches("vade models --json").count() == 3, "{s}");
+            // First onto spark-a, then Vade's stage from a over the cables to b and c; every copy as Vade checked it.
+            let (seeded, cabled) = (s.find(first_step).unwrap(), s.find("vade stage ~/models/Qwen/Qwen4-35B-A3B-FP8 --hosts spark-b,spark-c").unwrap());
+            assert!(seeded < cabled && s.matches("vade models --json").count() >= 3, "{s}");
         }
         // A copy from storage that breaks off ends the job, before anything goes on.
         let s = ready_script(k, Some((Seed::Store(&nas), &a)), None, &[], &[a.clone()]).unwrap();
@@ -1445,12 +1454,16 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The cable copy for a real ring, written to $ORBIT_STAGE_SCRIPT to be read and run by hand:
+    /// ORBIT_STAGE_FROM=user@ip and ORBIT_STAGE_TO="name=user@ip=cable-ip ..." name the Sparks.
     #[test]
     #[ignore]
-    fn cable_script_for_a_real_ring() {
-        let k = Known { title: "test", repo: "orbit-test/cable-copy", revision: "0", gb: 0.0, sparks: &[1], up: &[], note: "", pull: "" };
-        let chain: Vec<(Reach, String)> = [("spark-b2", "10.20.0.12"), ("spark-c3", "10.20.2.13"), ("spark-d4", "10.20.4.14")].iter().map(|(n, ip)| (reach(n), ip.to_string())).collect();
-        std::fs::write(std::env::var("ORBIT_CABLE_SCRIPT").unwrap(), ring_copy_script(&k, &reach("spark-a1"), &chain, 29993, false)).unwrap();
+    fn stage_script_for_a_real_ring() {
+        let r = |name: &str, ssh: &str| Reach { name: ssh.into(), ..reach(name) };
+        let from = r("source", &std::env::var("ORBIT_STAGE_FROM").unwrap());
+        let chain: Vec<(Reach, String)> = std::env::var("ORBIT_STAGE_TO").unwrap().split_whitespace().map(|t| { let w: Vec<&str> = t.split('=').collect(); (r(w[0], w[1]), w[2].to_string()) }).collect();
+        let setup = std::fs::read_to_string(std::env::var("ORBIT_STAGE_SETUP").unwrap()).unwrap();
+        std::fs::write(std::env::var("ORBIT_STAGE_SCRIPT").unwrap(), stage_script(&KNOWN[1], &from, &chain, false, &setup).unwrap()).unwrap();
     }
 
     fn reach(name: &str) -> Reach {
