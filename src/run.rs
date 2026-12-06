@@ -1454,6 +1454,18 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The cable copy for a real ring, written to $ORBIT_STAGE_SCRIPT to be read and run by hand:
+    /// ORBIT_STAGE_FROM=user@ip and ORBIT_STAGE_TO="name=user@ip=cable-ip ..." name the Sparks.
+    #[test]
+    #[ignore]
+    fn stage_script_for_a_real_ring() {
+        let r = |name: &str, ssh: &str| Reach { name: ssh.into(), ..reach(name) };
+        let from = r("source", &std::env::var("ORBIT_STAGE_FROM").unwrap());
+        let chain: Vec<(Reach, String)> = std::env::var("ORBIT_STAGE_TO").unwrap().split_whitespace().map(|t| { let w: Vec<&str> = t.split('=').collect(); (r(w[0], w[1]), w[2].to_string()) }).collect();
+        let setup = std::fs::read_to_string(std::env::var("ORBIT_STAGE_SETUP").unwrap()).unwrap();
+        std::fs::write(std::env::var("ORBIT_STAGE_SCRIPT").unwrap(), stage_script(&KNOWN[1], &from, &chain, false, &setup).unwrap()).unwrap();
+    }
+
     fn reach(name: &str) -> Reach {
         Reach { device: Device { name: name.into(), address: "10.0.0.1".into(), mac: String::new(), kind: "spark".into(), this: false, user: "u".into(), ssh: String::new(), models: String::new(), own: String::new(), drawing: String::new() }, name: name.into() }
     }
