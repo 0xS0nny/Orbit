@@ -111,18 +111,22 @@ fn job(shared: &Shared, head: &Device, what: &str, work: impl FnOnce() -> Result
         let mut r = shared.lock().unwrap();
         (r.doing, r.said) = (Some(what.to_string()), None);
     }
+    // Each change to the head's remote access is in the app's log: what was asked, and how it ended.
+    crate::note::note(&format!("remote access: {what}"));
     let (shared, head) = (shared.clone(), head.clone());
     std::thread::spawn(move || {
         let said = work();
         // The gateway needs a moment to listen after a (re)start.
         std::thread::sleep(Duration::from_millis(1500));
         read(&shared, &head);
-        let mut r = shared.lock().unwrap();
-        r.doing = None;
-        r.said = Some(match said {
+        let said = match said {
             Ok(text) => text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("Done.").trim().to_string(),
             Err(e) => e,
-        });
+        };
+        crate::note::note(&format!("remote access: {said}"));
+        let mut r = shared.lock().unwrap();
+        r.doing = None;
+        r.said = Some(said);
     });
 }
 
@@ -146,15 +150,18 @@ pub fn install(shared: &Shared, head: &Device, listen: String, engine: (String, 
         return;
     }
     let h = head.clone();
-    let word = if listen == "-" { "Setting up the live count" } else { "Switching remote access on" };
-    job(shared, head, word, move || {
-        let put = |file: &str, body: &str| output(&mut on_head(&h, &format!("mkdir -p ~/.orbit-app ~/.config/systemd/user && cat > {file}")), Some(body.as_bytes()));
-        put("~/.orbit-app/gateway.py", SCRIPT)?;
-        put("~/.config/systemd/user/orbit-app-gateway.service", &unit(&listen, PORT, (&engine.0, engine.1)))?;
-        // The key goes through standard input, never on a command line others can read.
-        output(&mut on_head(&h, "umask 077; mkdir -p ~/.orbit-app; [ -s ~/.orbit-app/gateway.key ] || cat > ~/.orbit-app/gateway.key"), Some(new_key().as_bytes()))?;
-        output(&mut on_head(&h, &format!("systemctl --user daemon-reload && systemctl --user enable {UNIT_NAME} >/dev/null 2>&1 && systemctl --user restart {UNIT_NAME} 2>&1 && {{ {}; echo \"{}\"; }}", crate::uninstall::LINGER, if listen == "-" { "Only this rack's head reaches the door now: remote access is off, the live count goes on." } else { "Remote access is on." })), None)
-    });
+    let word = if listen == "-" { "Switching remote access off" } else { "Switching remote access on" };
+    job(shared, head, word, move || put_up(&h, &listen, &engine));
+}
+
+/// The gateway written to the head, listening at `listen` ("-": the head itself only), and (re)started.
+fn put_up(h: &Device, listen: &str, engine: &(String, u16)) -> Result<String, String> {
+    let put = |file: &str, body: &str| output(&mut on_head(h, &format!("mkdir -p ~/.orbit-app ~/.config/systemd/user && cat > {file}")), Some(body.as_bytes()));
+    put("~/.orbit-app/gateway.py", SCRIPT)?;
+    put("~/.config/systemd/user/orbit-app-gateway.service", &unit(listen, PORT, (&engine.0, engine.1)))?;
+    // The key goes through standard input, never on a command line others can read.
+    output(&mut on_head(h, "umask 077; mkdir -p ~/.orbit-app; [ -s ~/.orbit-app/gateway.key ] || cat > ~/.orbit-app/gateway.key"), Some(new_key().as_bytes()))?;
+    output(&mut on_head(h, &format!("systemctl --user daemon-reload && systemctl --user enable {UNIT_NAME} >/dev/null 2>&1 && systemctl --user restart {UNIT_NAME} 2>&1 && {{ {}; echo \"{}\"; }}", crate::uninstall::LINGER, if listen == "-" { "Only this rack's head reaches the door now: remote access is off, the live count goes on." } else { "Remote access is on." })), None)
 }
 
 /// Remote access off: the door listens on the head itself only (it keeps counting the tokens).
@@ -162,9 +169,30 @@ pub fn remove(shared: &Shared, head: &Device, engine: (String, u16)) {
     install(shared, head, "-".into(), engine);
 }
 
-/// Orbit's door on the head only, for the live count (no remote access).
+/// Orbit's door on the head, for the live count, only where it does not run: a door that runs is
+/// left as it is (also its remote access, and the answers going through it), and one that stopped
+/// starts again where it listened. Only a head without it gets the door on the head itself.
 pub fn door(shared: &Shared, head: &Device, engine: (String, u16)) {
-    install(shared, head, "-".into(), engine);
+    if !plain(&engine.0) {
+        return;
+    }
+    let h = head.clone();
+    job(shared, head, "Setting up the live count", move || {
+        let said = output(&mut on_head(&h, ASK), None)?;
+        let (running, listen) = door_there(&said);
+        if running {
+            return Ok("Orbit's door already runs on the head: nothing changed.".into());
+        }
+        put_up(&h, &listen, &engine)
+    });
+}
+
+/// From the head's answer to `ASK`: whether the door runs, and where a new one listens (where the
+/// one there listened, else the head itself only).
+fn door_there(said: &str) -> (bool, String) {
+    let running = said.lines().any(|l| l.trim() == "active=active");
+    let listen = said.lines().find_map(|l| l.strip_prefix("listen=")).map(str::trim).filter(|l| !l.is_empty() && plain(l)).unwrap_or("-");
+    (running, listen.to_string())
 }
 
 /// A new key: the old one stops working at once (the gateway reads the key on each connection).
@@ -235,6 +263,14 @@ pub fn connect_cmd(url: &str, key: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_live_count_never_takes_remote_access_away() {
+        assert_eq!(door_there("active=active\nlisten=100.1.2.3\nport=18181\n"), (true, "100.1.2.3".to_string()));
+        assert_eq!(door_there("active=inactive\nlisten=100.1.2.3\nport=18181\n"), (false, "100.1.2.3".to_string()));
+        assert_eq!(door_there("active=inactive\nkey=\n"), (false, "-".to_string()));
+        assert_eq!(door_there("active=failed\nlisten=-\n"), (false, "-".to_string()));
+    }
 
     #[test]
     fn the_gateway_and_its_unit_are_sound() {
