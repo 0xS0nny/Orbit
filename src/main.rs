@@ -1873,6 +1873,8 @@ impl Stage {
                     remote::remove(r, &head, self.engine_at());
                 }
             }
+            // A second press while one is being set up changes nothing.
+            "door" if self.remote.as_ref().is_some_and(|r| r.lock().unwrap().doing.is_some()) => {}
             "door" => {
                 let r = self.remote.get_or_insert_with(|| remote::look(&head)).clone();
                 remote::door(&r, &head, self.engine_at());
