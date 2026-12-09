@@ -36,6 +36,7 @@ mod uninstall;
 mod unlock;
 mod here;
 mod updates;
+mod switch_update;
 
 use devices::{Cables, Icon, Ring, Shape};
 use field::{Field, Rect, Zone};
@@ -218,6 +219,8 @@ enum Msg {
     RestartSparks(String),
     /// Update Vade on one device that runs an older build (its address), or on all of them (empty).
     UpdateVade(String),
+    /// Update a switch's RouterOS and boot firmware (its address): the first click arms, the second starts.
+    UpdateSwitch(String),
     /// `vade install` on the head: the engine of its Vade, staged on the Sparks (second click).
     StageVade,
     /// The weights line: where to, from where, and its button (the job, as `go` takes it).
@@ -580,6 +583,8 @@ struct Stage {
     marks: BTreeMap<String, (String, Instant)>,
     /// System updates installing (or just installed) on Sparks, by address.
     installs: BTreeMap<String, Install>,
+    /// A switch being updated (or just updated): its address, the run, and whether its end was taken in.
+    switch_up: Option<(String, switch_update::Shared, bool)>,
     /// When the Models view last read which models are where.
     models_looked: Instant,
     /// The job whose whole output Models shows, when one was picked (else the newest).
@@ -817,6 +822,7 @@ impl Stage {
             rechecked: Instant::now(),
             marks: BTreeMap::new(),
             installs: BTreeMap::new(),
+            switch_up: None,
             models_looked: Instant::now(),
             shown_job: None,
             note_until: None,
@@ -2129,6 +2135,58 @@ impl Stage {
     }
 
     /// Update Vade, from any of its buttons (second click): the whole rack in one go (`Upgrade`).
+    /// Updates a switch (its address): the first click arms, the second starts. Not while a model
+    /// runs: the switch restarts, and the head loses its way to the Sparks for a while.
+    fn update_switch(&mut self, ip: String) {
+        let key = format!("switch {ip}");
+        if self.armed.as_deref() != Some(key.as_str()) {
+            self.armed = Some(key);
+            return;
+        }
+        self.armed = None;
+        if self.switch_running() {
+            return;
+        }
+        if let Some(why) = self.switch_held() {
+            self.passing(Some(why.replace('\n', " ")));
+            return;
+        }
+        let Some(d) = self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.address == ip && d.kind == "switch")).cloned() else { return };
+        self.switch_up = Some((ip, switch_update::start(d), false));
+    }
+
+    fn switch_running(&self) -> bool {
+        self.switch_up.as_ref().is_some_and(|(_, r, _)| r.lock().unwrap().ended.is_none())
+    }
+
+    /// Why a switch cannot be updated now, if it cannot: a model runs.
+    fn switch_held(&self) -> Option<String> {
+        self.ran.running().then(|| {
+            let model = self.ran.status.as_ref().map(|s| bar::title(&s.model)).filter(|m| !m.is_empty()).unwrap_or_else(|| "A model".to_string());
+            format!("{model} is running: the switch restarts to update, and the head loses its way to the Sparks for a few minutes.\nStop the model on Models, then update.")
+        })
+    }
+
+    /// The switch's update, once it has ended: what waited there is looked at anew (gone when it
+    /// went well), and what it said stays a minute when it went well, ten when not.
+    fn follow_switch(&mut self) {
+        let Some((ip, run, taken)) = &mut self.switch_up else { return };
+        let r = run.lock().unwrap().clone();
+        let (Some(ok), Some(at)) = (r.ended, r.at) else { return };
+        if !*taken {
+            *taken = true;
+            if let (true, Some(w)) = (ok, &self.waiting) {
+                let mut seen = w.lock().unwrap();
+                seen.waits.remove(ip.as_str());
+                seen.lists.remove(ip.as_str());
+            }
+            updates::look_devices_now();
+        }
+        if at.elapsed() > Duration::from_secs(if ok { 60 } else { 600 }) {
+            self.switch_up = None;
+        }
+    }
+
     fn update_vade(&mut self, key: String) {
         if self.armed.as_deref() != Some(key.as_str()) {
             self.armed = Some(key);
@@ -2972,6 +3030,7 @@ impl Stage {
                     self.chat_focus = false;
                 }
                 self.follow_installs();
+                self.follow_switch();
                 // The footer mark, as the bar's: a turn in 8 seconds while a model serves, in 2 while it writes.
                 match self.ran.status.as_ref().filter(|s| s.ready) {
                     Some(s) => {
@@ -3670,6 +3729,7 @@ impl Stage {
             Msg::UpdateDevice(ip) => return self.update_devices(ip),
             Msg::RestartSparks(ip) => self.restart_sparks(ip),
             Msg::UpdateVade(ip) => self.update_vade(format!("vade {ip}")),
+            Msg::UpdateSwitch(ip) => self.update_switch(ip),
             Msg::StageVade => self.update_vade("stage".into()),
             Msg::GetTo(c) => {
                 self.get_to = c.key;
@@ -4641,7 +4701,8 @@ impl Stage {
             if let Some(v) = self.orbits.get(&p.device.address) {
                 info = info.push(text(format!("Orbit {v} installed there")).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0)));
             }
-            let installing_here = self.installs.get(&p.device.address).is_some_and(|i| i.ended.is_none());
+            let switch_run = self.switch_up.as_ref().filter(|(ip, ..)| *ip == p.device.address).map(|(_, r, _)| r.lock().unwrap().clone());
+            let installing_here = self.installs.get(&p.device.address).is_some_and(|i| i.ended.is_none()) || switch_run.as_ref().is_some_and(|r| r.ended.is_none());
             if !waits.is_empty() && !installing_here {
                 // A click unfolds what waits there, one line per package.
                 let lines = self.update_lines(&p.device.address);
@@ -4708,6 +4769,34 @@ impl Stage {
                     log_box = Some(container(scrollable(lines).height(180).anchor_bottom()).width(Length::Fill).padding([8, 12]).style(move |_| boxed(pal, false)).into());
                 }
             }
+            // A switch being updated: its newest line, and its whole log to unfold.
+            if let Some(r) = &switch_run {
+                let log_key = format!("log {}", p.device.address);
+                let open = self.unfolded.contains(&log_key);
+                let toggle = |words: String, colour| mouse_area(text(format!("{words}  {}", if open { "log ▴" } else { "log ▾" })).font(MONO).size(SMALL).color(rgb(colour, 1.0))).on_press(Msg::UpdatesUnfold(log_key.clone())).interaction(mouse::Interaction::Pointer);
+                let last = r.lines.last().map(|l| l.split_once("  ").map(|(_, w)| w).unwrap_or(l).to_string()).unwrap_or_default();
+                match r.ended {
+                    None => {
+                        info = info.push(toggle(format!("Updating the switch{}", dots(self.field.time())), pal.sel));
+                        if !last.is_empty() {
+                            info = info.push(text(last.chars().take(90).collect::<String>()).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0)));
+                        }
+                    }
+                    Some(true) => info = info.push(toggle(last, pal.ink3)),
+                    Some(false) => info = info.push(toggle(format!("The update did not finish: {}", last.trim_start_matches("Stopped: ")), pal.text)),
+                }
+                if open {
+                    let mut lines = column![].spacing(1);
+                    for l in &r.lines {
+                        lines = lines.push(text(l.clone()).font(MONO).size(SMALL).color(rgb(pal.text, 0.85)));
+                    }
+                    log_box = Some(container(scrollable(lines).height(180).anchor_bottom()).width(Length::Fill).padding([8, 12]).style(move |_| boxed(pal, false)).into());
+                }
+            }
+            let switch_waits = p.device.kind == "switch" && waits.iter().any(|w| w.starts_with("RouterOS ") || w.starts_with("RouterBOOT "));
+            if switch_waits && self.armed.as_deref() == Some(format!("switch {}", p.device.address).as_str()) {
+                info = info.push(text("Click again: Orbit downloads the new RouterOS from MikroTik, copies it onto the switch and restarts it, then once more for its boot firmware. The rack's network is away for about two minutes each time.").font(SANS).size(SMALL).color(rgb(pal.text, 1.0)));
+            }
             // Unfolded: under the whole row, the package (or system) and its change, a line each.
             let unfolded: Option<Element<'_, Msg>> = (!waits.is_empty() && !installing_here && self.unfolded.contains(&p.device.address)).then(|| {
                 let mut list = column![].spacing(3);
@@ -4740,6 +4829,12 @@ impl Stage {
                 look::tip(act("↑  Vade", false, 1.0, pal, None::<Msg>), why, pal)
             } else if waits.iter().any(|w| w.starts_with("Vade ")) {
                 look::sure("↑  Vade", self.armed.as_deref() == Some(format!("vade {}", p.device.address).as_str()), pal, Some(Msg::UpdateVade(p.device.address.clone())))
+            } else if switch_run.as_ref().is_some_and(|r| r.ended.is_none()) {
+                text("updating…").font(MONO).size(SMALL).color(rgb(pal.sel, 1.0)).into()
+            } else if let (true, Some(why)) = (switch_waits, self.switch_held()) {
+                look::tip(act("↑  Update", false, 1.0, pal, None::<Msg>), why, pal)
+            } else if switch_waits {
+                look::sure("↑  Update", self.armed.as_deref() == Some(format!("switch {}", p.device.address).as_str()), pal, Some(Msg::UpdateSwitch(p.device.address.clone())))
             } else if waits.iter().any(|w| w.contains("system update")) && p.device.kind == "spark" {
                 act("Install the helper first", false, 1.0, pal, Some(Msg::Device(p.device.address.clone())))
             } else {
@@ -5372,6 +5467,16 @@ impl Stage {
                 }
             }
         }
+        // A switch being updated says so, not what waited before.
+        if let Some((ip, run, _)) = &self.switch_up {
+            match run.lock().unwrap().ended {
+                None => {
+                    all.insert(ip.clone(), vec!["updating…".into()]);
+                }
+                Some(false) => all.entry(ip.clone()).or_default().insert(0, "the update did not finish".into()),
+                Some(true) => {}
+            }
+        }
         // A Spark installing its updates from here says so, not what waited before.
         for (ip, i) in &self.installs {
             match i.ended {
@@ -5442,6 +5547,9 @@ impl Stage {
         }
         if self.installs.get(&d.address).is_some_and(|i| i.ended.is_none()) {
             return Some("installing updates…".into());
+        }
+        if self.switch_running() && self.switch_up.as_ref().is_some_and(|(ip, ..)| *ip == d.address) {
+            return Some("updating…".into());
         }
         if d.kind != "spark" {
             return None;
@@ -7588,7 +7696,14 @@ impl Stage {
                 });
             }
             let needs_restart = self.waits.get(&ip).is_some_and(|w| w.iter().any(|x| x == "needs a restart"));
-            if installable.contains(&ip) && in_use {
+            let switch_waits = self.rack.as_ref().is_some_and(|r| r.device.iter().any(|d| d.address == ip && d.kind == "switch")) && words.iter().any(|w| w.starts_with("RouterOS ") || w.starts_with("RouterBOOT "));
+            if self.switch_running() && self.switch_up.as_ref().is_some_and(|(a, ..)| *a == ip) {
+                buttons = buttons.push(act("Updating…", false, 1.0, pal, None));
+            } else if let (true, Some(why)) = (switch_waits, self.switch_held()) {
+                buttons = buttons.push(look::tip(act("Install", false, 1.0, pal, None::<Msg>), why, pal));
+            } else if switch_waits {
+                buttons = buttons.push(look::sure("Install", self.armed.as_deref() == Some(format!("switch {ip}").as_str()), pal, Some(Msg::UpdateSwitch(ip.clone()))));
+            } else if installable.contains(&ip) && in_use {
                 buttons = buttons.push(held("Install", "install its updates"));
             } else if installable.contains(&ip) {
                 buttons = buttons.push(look::sure("Install", self.armed.as_deref() == Some(key.as_str()), pal, Some(Msg::UpdateDevice(ip.clone()))));

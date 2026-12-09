@@ -7,7 +7,7 @@
 
 use crate::rack::{self, Device};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -362,7 +362,24 @@ fn switch_facts(text: &str) -> Vec<(String, String)> {
 /// This computer's own ssh, as the user would type it: its settings, its keys, no question asked.
 pub(crate) fn own_ssh(target: &str) -> Command {
     let mut cmd = Command::new("ssh");
-    cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "LogLevel=ERROR", target]);
+    // Alive checks: a device that restarts under a command ends it in seconds, not never.
+    cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3", "-o", "LogLevel=ERROR", target]);
+    cmd
+}
+
+/// Copies a file onto a device, as `name` in its home, the way the app has into it: its own
+/// access (an SSH name this computer has) or the app's key, as `ssh` goes.
+pub(crate) fn copy_to(d: &Device, local: &Path, name: &str) -> Command {
+    let mut cmd = Command::new("scp");
+    cmd.args(["-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR"]);
+    if !d.own.is_empty() {
+        cmd.arg(local).arg(format!("{}:{name}", d.own));
+        return cmd;
+    }
+    cmd.args(["-F", "/dev/null", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes"]);
+    cmd.arg("-i").arg(path("id_ed25519")).arg("-o").arg(format!("UserKnownHostsFile={}", path("known_hosts").display()));
+    cmd.args(route(&d.address));
+    cmd.arg(local).arg(format!("{}@{}:{name}", d.user, d.address));
     cmd
 }
 

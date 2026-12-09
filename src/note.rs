@@ -15,7 +15,7 @@ fn file() -> Option<PathBuf> {
 }
 
 /// The local time now, `2026-12-03 13:24:07`.
-fn now() -> String {
+pub(crate) fn now() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as libc::time_t).unwrap_or(0);
     // SAFETY: localtime_r writes only into the struct it is given.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
