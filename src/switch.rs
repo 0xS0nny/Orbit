@@ -74,6 +74,22 @@ fn parse(text: &str) -> Switch {
     sw
 }
 
+/// The ports that are up and their speed, from `/interface ethernet monitor … once`: a wide
+/// table may come in several blocks of `name:` and `rate:` lines, read one after the other.
+pub(crate) fn rates(text: &str) -> Vec<(String, String)> {
+    let (mut names, mut rates): (Vec<String>, Vec<String>) = (vec![], vec![]);
+    for line in text.lines() {
+        if let Some((key, rest)) = line.trim().split_once(": ") {
+            match key.trim() {
+                "name" => names.extend(rest.split_whitespace().map(str::to_string)),
+                "rate" => rates.extend(rest.split_whitespace().map(str::to_string)),
+                _ => {}
+            }
+        }
+    }
+    names.into_iter().zip(rates).collect()
+}
+
 /// Asks the switch through the head, which reaches it as `switch.ssh`.
 pub fn read(head: &Device, switch: &Device) -> Result<Switch, String> {
     // The way the app itself has into it comes first; an older setting reads it through the head.
@@ -228,6 +244,12 @@ mod tests {
         assert_eq!((rate(2500), rate(200000), rate(100), rate(0)), ("2.5Gbps".to_string(), "200Gbps".to_string(), "100Mbps".to_string(), String::new()));
         assert_eq!(model("Cisco IOS Software, C2960 Software (C2960-LANBASEK9-M)"), "Cisco IOS Software");
         assert!(std::process::Command::new("sh").args(["-n", "-c", HEAR]).status().unwrap().success());
+    }
+
+    #[test]
+    fn port_speeds_are_read_across_blocks() {
+        let text = "  name: combo1   combo3\n  rate: 10Gbps   2.5Gbps\n\n  name: ether1\n  rate: 5Gbps\n";
+        assert_eq!(rates(text), vec![("combo1".to_string(), "10Gbps".to_string()), ("combo3".into(), "2.5Gbps".into()), ("ether1".into(), "5Gbps".into())]);
     }
 
     #[test]

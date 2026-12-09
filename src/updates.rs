@@ -127,14 +127,17 @@ fn look(d: &Device) -> Option<(Vec<String>, Vec<String>, bool)> {
             helper = said.contains("helper=1");
         }
         "switch" if !d.own.is_empty() || !d.user.is_empty() => {
-            let have = prep::switch_ask(d, "/system resource print").ok().and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("version:").map(|v| v.split_whitespace().next().unwrap_or("").to_string())));
+            let said = prep::switch_ask(d, "/system resource print; /system routerboard print").ok()?;
+            let field = |key: &str| said.lines().find_map(|l| l.trim().strip_prefix(key).map(|v| v.split_whitespace().next().unwrap_or("").to_string()));
             // MikroTik's own list of the newest stable release, asked from this computer.
-            let newest = output(Command::new("curl").args(["-fsS", "-m", "8", "http://upgrade.mikrotik.com/routeros/NEWESTa7.stable"]), None).ok().and_then(|t| t.split_whitespace().next().map(str::to_string));
-            if let (Some(have), Some(newest)) = (have, newest) {
-                if newer(&have, &newest) {
-                    out.push(format!("RouterOS {newest} is out (it runs {have})"));
-                    list.push(format!("RouterOS {have} → {newest}"));
-                }
+            if let Some((have, newest)) = field("version:").zip(crate::switch_update::newest()).filter(|(h, n)| newer(h, n)) {
+                out.push(format!("RouterOS {newest} is out (it runs {have})"));
+                list.push(format!("RouterOS {have} → {newest}"));
+            }
+            // The boot firmware RouterOS brought along and has not been written yet.
+            if let Some((have, new)) = field("current-firmware:").zip(field("upgrade-firmware:")).filter(|(h, n)| newer(h, n)) {
+                out.push(format!("RouterBOOT {new} waits (it has {have})"));
+                list.push(format!("RouterBOOT {have} → {new}"));
             }
         }
         _ => {}
