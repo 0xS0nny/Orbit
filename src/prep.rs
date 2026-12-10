@@ -346,7 +346,8 @@ echo "chassis=$(cat /sys/class/dmi/id/chassis_type 2>/dev/null)"; ls /sys/class/
 command -v nvidia-smi >/dev/null 2>&1 && echo "gpu=$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -1)"
 command -v nvidia-smi >/dev/null 2>&1 && echo "busy=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | grep -c .)"
 echo "disk=$(df -BG --output=avail "$HOME" 2>/dev/null | tail -1 | tr -dc 0-9)"
-p="$HOME/.vade/cache/prefix"; [ -d "$p" ] && echo "prompts=$(du -s -BG "$p" 2>/dev/null | cut -f1 | tr -dc 0-9)"
+# The last line: a device without saved prompts still ends the look well (its exit is the look's).
+p="$HOME/.vade/cache/prefix"; if [ -d "$p" ]; then echo "prompts=$(du -s -BG "$p" 2>/dev/null | cut -f1 | tr -dc 0-9)"; fi
 "#;
 
 /// What a switch is asked (MikroTik RouterOS), and what its answer says.
@@ -686,6 +687,18 @@ pub fn login(shared: &Shared, user: String, password: String, only: Option<&str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_look_ends_well_on_a_device_without_vade_or_saved_prompts() {
+        // A storage box or the head has no ~/.vade/cache/prefix: the look must not end in an
+        // error there, or the app takes it for a refused login.
+        let home = std::env::temp_dir().join(format!("orbit-look-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let out = Command::new("bash").arg("-c").arg(LOOK).env("HOME", &home).output().unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("host="));
+    }
 
     #[test]
     fn a_device_that_does_not_answer_at_all_is_offline_not_waiting_for_a_login() {
