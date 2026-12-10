@@ -573,7 +573,7 @@ pub fn progress(lines: &[String], gb: f32) -> Option<f32> {
     lines.iter().rev().take(6).find_map(|l| {
         let words: Vec<&str> = l.split_whitespace().collect();
         let percent = words.iter().find_map(|w| w.strip_suffix('%').and_then(|n| n.parse::<f32>().ok())).map(|p| p / 100.0);
-        percent.or_else(|| of_total(&words)).or_else(|| {
+        percent.or_else(|| of_total(&words)).or_else(|| vade_total(&words)).or_else(|| {
             // An older line with no total of its own: measured against the model's size.
             words.windows(2).find(|w| w[1] == "GB" || w[1] == "GiB").and_then(|w| w[0].parse::<f32>().ok()).filter(|_| gb > 0.0).map(|g| g / gb)
         })
@@ -863,6 +863,45 @@ pub fn results(shared: &Shared, c: &Ctx) {
 /// A long command, started apart from the app so that closing the app does not stop it. Its
 /// script is put in a file on that device and its output is followed in another there.
 /// `at` is the head, or the Spark it is for.
+/// A job's log as it is shown: a progress bar's last state for each line it redraws with
+/// carriage returns, and of the lines that only say how far something is (`93.1 GB of 188.6 GB
+/// on spark-a`, Vade's `[12/143] file … total 40.1 / 172.8 GiB`) only the newest of each, where
+/// it was said last. So what the job is about, its first lines, stays in view.
+fn tidy(text: &str) -> Vec<String> {
+    let mut out: Vec<(Option<String>, String)> = vec![];
+    for raw in text.lines() {
+        let l: String = raw.rsplit('\r').find(|p| !p.trim().is_empty()).unwrap_or("").trim_end().chars().take(140).collect();
+        if l.trim().is_empty() {
+            continue;
+        }
+        let key = progress_key(&l);
+        if key.is_some() {
+            out.retain(|(k, _)| *k != key);
+        }
+        out.push((key, l));
+    }
+    // The newest 60: more than the log shows at once, and it scrolls.
+    let skip = out.len().saturating_sub(60);
+    out.into_iter().skip(skip).map(|(_, l)| l).collect()
+}
+
+/// What a line that only says how far something is says it about (the same for each of its
+/// updates): the words after `X GB of Y GB`, or the Spark before Vade's own `[i/n]` line.
+fn progress_key(l: &str) -> Option<String> {
+    let words: Vec<&str> = l.split_whitespace().collect();
+    if let Some(i) = words.windows(5).position(|w| (w[1] == "GB" || w[1] == "GiB") && w[2] == "of" && w[4] == w[1] && w[0].parse::<f32>().is_ok()) {
+        return Some(format!("of {}", words[i + 5..].join(" ")));
+    }
+    let (before, rest) = l.split_once('[')?;
+    let counted = rest.split_once(']').is_some_and(|(n, _)| n.split_once('/').is_some_and(|(a, b)| a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok()));
+    (counted && vade_total(&words).is_some()).then(|| format!("vade {}", before.trim()))
+}
+
+/// Vade's own download line: `… total 40.123 / 172.820 GiB`, the share of the whole download.
+fn vade_total(words: &[&str]) -> Option<f32> {
+    words.windows(5).find(|w| w[0] == "total" && w[2] == "/" && (w[4] == "GiB" || w[4] == "GB")).and_then(|w| Some(w[1].parse::<f32>().ok()? / w[3].parse::<f32>().ok().filter(|t| *t > 0.0)?))
+}
+
 fn long(shared: &Shared, c: &Ctx, at: &Device, kind: &str, label: String, script: String, touches: Vec<String>) {
     let id = new_job(shared, kind, label.clone(), touches);
     // Its own files on the device: a job that concerns the whole rack by its kind (one at a
@@ -917,7 +956,7 @@ fn long(shared: &Shared, c: &Ctx, at: &Device, kind: &str, label: String, script
         loop {
             std::thread::sleep(Duration::from_secs(2));
             // The log's end, and whether the job still lives: one that died without its last line is over too.
-            let Ok(text) = output(&mut on_head(&at, &format!("kill -0 {pid} 2>/dev/null || g=1; tail -n 14 {log}; [ -z \"$g\" ] || echo orbit-app-gone")), None) else {
+            let Ok(text) = output(&mut on_head(&at, &format!("kill -0 {pid} 2>/dev/null || g=1; n=$(wc -l < {log}); [ \"$n\" -gt 200 ] && head -n 3 {log}; tail -n 200 {log}; [ -z \"$g\" ] || echo orbit-app-gone")), None) else {
                 silent += 1;
                 if silent > 150 {
                     job(&shared, id, |j| {
@@ -929,12 +968,11 @@ fn long(shared: &Shared, c: &Ctx, at: &Device, kind: &str, label: String, script
                 continue;
             };
             silent = 0;
-            // A progress bar redraws one line with carriage returns: its last state is the line.
-            let lines: Vec<String> = text.lines().map(|l| l.rsplit('\r').find(|p| !p.trim().is_empty()).unwrap_or("").chars().take(140).collect()).collect();
+            let lines = tidy(&text);
             let gone = lines.iter().any(|l| l == "orbit-app-gone");
             let end = lines.iter().find_map(|l| l.strip_prefix("orbit-app-exit ").map(|code| code.trim() == "0")).or(gone.then_some(false));
             job(&shared, id, |j| {
-                j.lines = std::iter::once(label.clone()).chain(lines.into_iter().filter(|l| !l.starts_with("orbit-app-") && !l.trim().is_empty())).collect();
+                j.lines = std::iter::once(label.clone()).chain(lines.into_iter().filter(|l| !l.starts_with("orbit-app-"))).collect();
                 if gone && end == Some(false) && !j.lines.iter().any(|l| l.contains("ended without")) {
                     j.lines.push("It ended without saying how (stopped from outside, or the device restarted).".into());
                 }
@@ -1074,11 +1112,12 @@ pub fn bench(shared: &Shared, c: &Ctx) {
 /// the Hugging Face Hub, every file checked, an interrupted download continued.
 pub fn pull(shared: &Shared, c: &Ctx, k: &Known, spark: &Device) {
     let Some(cmd) = vade(&format!("pull {}", k.pull_words())) else { return };
-    // How far the download is, by the folder against the pinned size (what `vade pull` takes).
-    // Files that are all there already are only checked: then no size is said.
+    // How far the download is, by the folder against the pinned size (what `vade pull` takes),
+    // without a Hugging Face cache an earlier download may have left in it. Files that are all
+    // there already are only checked: then no size is said. No size after the download ended.
     let dir = format!("~/models/{}", k.repo);
     let script = format!(
-        "{cmd} & p=$!\nwant=$(awk 'BEGIN{{printf \"%d\", {gb} * 1e9}}')\nhave() {{ du -sb {dir} 2>/dev/null | cut -f1; }}\nfirst=$(have); first=${{first:-0}}\nwhile kill -0 $p 2>/dev/null; do sleep 10; [ \"$first\" -lt $((want * 99 / 100)) ] && echo \"$(have | awk -v t=\"$want\" '{{printf \"%.1f GB of %.1f GB\", $1 / 1e9, t / 1e9}}') on {name}\"; done\nwait $p",
+        "{cmd} & p=$!\nwant=$(awk 'BEGIN{{printf \"%d\", {gb} * 1e9}}')\nhave() {{ du -sb --exclude=.cache {dir} 2>/dev/null | cut -f1; }}\nfirst=$(have); first=${{first:-0}}\nwhile sleep 10; kill -0 $p 2>/dev/null; do [ \"$first\" -lt $((want * 99 / 100)) ] && echo \"$(have | awk -v t=\"$want\" '{{printf \"%.1f GB of %.1f GB\", $1 / 1e9, t / 1e9}}') on {name}\"; done\nwait $p",
         gb = k.gb,
         name = spark.name
     );
@@ -1086,6 +1125,11 @@ pub fn pull(shared: &Shared, c: &Ctx, k: &Known, spark: &Device) {
 }
 
 const HF_PULL: &str = include_str!("spark/hf-pull.py");
+
+/// How a job on the head reaches another device: one connection to each, kept for the progress
+/// questions too (a firewall may limit new ones). Errors only: ssh's notices (such as that a
+/// device offers no post-quantum key exchange) would otherwise stand in the job's log.
+const HOP: &str = "ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR -o ControlMaster=auto -o ControlPersist=60 -o ControlPath=~/.ssh/orbit-app-%C";
 
 /// After a copy: Vade's own download of the pinned revision on each Spark that got it. With every
 /// file already there it only checks them (and fetches what does not check out); then Vade knows
@@ -1104,7 +1148,7 @@ pub fn remove_model(shared: &Shared, c: &Ctx, k: &Known, sparks: &[Reach]) {
     if sparks.is_empty() || sparks.iter().any(|r| !safe(&r.name)) || !plain(k.repo) {
         return;
     }
-    let ssh = "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPersist=60 -o ControlPath=~/.ssh/orbit-app-%C";
+    let ssh = HOP;
     let mut s = String::from("ok=0\n");
     for r in sparks {
         s.push_str(&format!("{ssh} {} \"rm -rf -- models/{repo} models/{repo}.sha256 && echo removed\" >/dev/null && echo \"{}: removed\" || {{ echo \"{}: could not be removed\"; ok=1; }}\n", r.name, r.device.name, r.device.name, repo = k.repo));
@@ -1119,7 +1163,7 @@ pub fn check_all(shared: &Shared, c: &Ctx, k: &Known, sparks: &[Reach]) {
     if sparks.is_empty() || sparks.iter().any(|r| !safe(&r.name)) {
         return;
     }
-    let ssh = "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPersist=60 -o ControlPath=~/.ssh/orbit-app-%C";
+    let ssh = HOP;
     let names: Vec<&str> = sparks.iter().map(|r| r.device.name.as_str()).collect();
     long(shared, c, &c.head, "check", format!("check {} on {}", k.title, names.join(", ")), vade_check(ssh, sparks, k), sparks.iter().map(|r| r.device.address.clone()).collect());
 }
@@ -1135,7 +1179,7 @@ pub enum Seed<'a> {
 /// Vade's download of the pinned revision onto one Spark, run from the head; how far it is, by
 /// the folder against the pinned size. Its failure is the script's.
 fn hub_seed_script(k: &Known, to: &Reach) -> Option<String> {
-    let ssh = "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPersist=60 -o ControlPath=~/.ssh/orbit-app-%C";
+    let ssh = HOP;
     if !safe(&to.name) || !k.pull_words().split_whitespace().all(plain) {
         return None;
     }
@@ -1145,7 +1189,7 @@ fn hub_seed_script(k: &Known, to: &Reach) -> Option<String> {
 want=$(awk 'BEGIN{{printf \"%d\", {gb} * 1e9}}')
 {ssh} {to} \"bash -lc 'vade pull {words} 2>&1 | tail -n 3'\" | sed 's/^/{name}: /' &
 p=$!
-while kill -0 $p 2>/dev/null; do sleep 10; echo \"$({ssh} {to} \"du -sb {dst} 2>/dev/null | cut -f1\" | awk -v t=\"$want\" '{{printf \"%.1f GB of %.1f GB\", $1 / 1e9, t / 1e9}}') on {name}\"; done
+while sleep 10; kill -0 $p 2>/dev/null; do echo \"$({ssh} {to} \"du -sb --exclude=.cache {dst} 2>/dev/null | cut -f1\" | awk -v t=\"$want\" '{{printf \"%.1f GB of %.1f GB\", $1 / 1e9, t / 1e9}}') on {name}\"; done
 wait $p",
         gb = k.gb,
         to = to.name,
@@ -1178,7 +1222,7 @@ pub fn spread(shared: &Shared, c: &Ctx, k: &Known, seed: Seed, first: &Reach, ch
 /// it was not checked), Vade's check on chosen Sparks whose copy it has not checked, and then a
 /// look that Vade now knows the pinned revision on every chosen Spark. Any failure ends the job.
 pub fn ready_script(k: &Known, seed: Option<(Seed, &Reach)>, copy: Option<(&Reach, &[(Reach, String)], bool, &str)>, check: &[Reach], all: &[Reach]) -> Option<String> {
-    let ssh = "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPersist=60 -o ControlPath=~/.ssh/orbit-app-%C";
+    let ssh = HOP;
     if all.iter().chain(check).any(|r| !safe(&r.name)) {
         return None;
     }
@@ -1247,7 +1291,7 @@ pub const TRUST: &str = "orbit-app-spark-trust";
 /// them, their host keys on it), as `vade stage` reaches them over SSH. Then Vade's own list on
 /// each says it holds the pinned revision.
 fn stage_script(k: &Known, from: &Reach, chain: &[(Reach, String)], check_source: bool, setup: &str) -> Option<String> {
-    let ssh = "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPersist=60 -o ControlPath=~/.ssh/orbit-app-%C";
+    let ssh = HOP;
     if chain.is_empty() || !safe(&from.name) || chain.iter().any(|(r, ip)| !safe(&r.name) || !plain(ip) || !plain(&label(r))) || !plain(k.repo) || setup.contains("ORBIT_STAGE") {
         return None;
     }
@@ -1304,7 +1348,7 @@ pub fn store_pull(shared: &Shared, c: &Ctx, k: &Known, store: &Device) {
     if !safe(&store.ssh) || !plain(&store.models) {
         return;
     }
-    let ssh = "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPersist=60 -o ControlPath=~/.ssh/orbit-app-%C";
+    let ssh = HOP;
     let dir = format!("{}/{}", store.models.trim_end_matches('/'), k.repo);
     let script = format!(
         "set -o pipefail\n{ssh} {to} 'mkdir -p ~/.orbit-app && cat > ~/.orbit-app/hf-pull.py' <<'ORBIT_HF_PULL'\n{HF_PULL}\nORBIT_HF_PULL\n{ssh} {to} \"python3 -u ~/.orbit-app/hf-pull.py {repo} {rev} {dir}\"",
@@ -1331,10 +1375,9 @@ fn store_copy_script(k: &Known, from: &Source, to: &Reach) -> Option<String> {
         return None;
     }
     let dst = format!("models/{}", k.repo);
-    // One connection to each side, kept for the progress questions too (a firewall may limit new ones).
-    let ssh = "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPersist=60 -o ControlPath=~/.ssh/orbit-app-%C";
+    let ssh = HOP;
     let script = format!(
-        "set -o pipefail\ntotal=$({ssh} {src} \"du -sb {dir} | cut -f1\")\n{ssh} {src} \"tar -C {dir} -cf - .\" | {ssh} {to} \"mkdir -p {dst} && tar -C {dst} -xf -\" &\np=$!\nwhile kill -0 $p 2>/dev/null; do sleep 10; echo \"$({ssh} {to} \"du -sb {dst} | cut -f1\" | awk -v t=\"$total\" '{{printf \"%.1f GB of %.1f GB\", $1 / 1e9, t / 1e9}}') on {name}\"; done\nwait $p || {{ echo \"The copy to {name} broke off.\"; exit 1; }}\n{check}",
+        "set -o pipefail\ntotal=$({ssh} {src} \"du -sb {dir} | cut -f1\")\n{ssh} {src} \"tar -C {dir} -cf - .\" | {ssh} {to} \"mkdir -p {dst} && tar -C {dst} -xf -\" &\np=$!\nwhile sleep 10; kill -0 $p 2>/dev/null; do echo \"$({ssh} {to} \"du -sb {dst} | cut -f1\" | awk -v t=\"$total\" '{{printf \"%.1f GB of %.1f GB\", $1 / 1e9, t / 1e9}}') on {name}\"; done\nwait $p || {{ echo \"The copy to {name} broke off.\"; exit 1; }}\n{check}",
         src = from.ssh,
         dir = from.dir,
         to = to.name,
@@ -1597,6 +1640,41 @@ mod tests {
         assert!(!plain("a;b") && !plain("$(x)") && !plain("a'b") && !plain("a\"b") && !plain("`x`"));
         assert_eq!(planned_model(&["Launch plan: inkling-2-small".to_string()]), "inkling-2-small");
         assert_eq!(planned_model(&["[global]".to_string(), "model = inkling-2-mini".to_string()]), "inkling-2-mini");
+    }
+
+    #[test]
+    fn a_jobs_log_keeps_its_first_lines_and_only_the_newest_progress() {
+        let raw = "Amazon-FMR/Ergo at 746d: 74 files, 626.1 GB, into /volume1/m\n1.1 GB of 626.1 GB\n2.4 GB of 626.1 GB\n\
+                   Pulling Qwen/Qwen4 at 7e68: 49 files\n[1/49] a.json 0.000 / 0.000 GiB present total 0.000 / 56.000 GiB\n\
+                   [2/49] b.safetensors 1.0 / 4.0 GiB 120 MB/s total 1.000 / 56.000 GiB\n3.7 GB of 626.1 GB\n\
+                   [2/49] b.safetensors 4.0 / 4.0 GiB 118 MB/s done total 28.000 / 56.000 GiB\n\
+                   spark-b: [3/49] c 0.1 / 1.0 GiB total 2.0 / 56.0 GiB\n50.0 GB of 60.2 GB on spark-a\n\
+                   51.0 GB of 60.2 GB on spark-a\n52.0 GB of 60.2 GB on spark-b\nfetching 10%\rfetching 20%\r\n";
+        assert_eq!(
+            tidy(raw),
+            vec![
+                "Amazon-FMR/Ergo at 746d: 74 files, 626.1 GB, into /volume1/m",
+                "Pulling Qwen/Qwen4 at 7e68: 49 files",
+                "3.7 GB of 626.1 GB",
+                "[2/49] b.safetensors 4.0 / 4.0 GiB 118 MB/s done total 28.000 / 56.000 GiB",
+                "spark-b: [3/49] c 0.1 / 1.0 GiB total 2.0 / 56.0 GiB",
+                "51.0 GB of 60.2 GB on spark-a",
+                "52.0 GB of 60.2 GB on spark-b",
+                "fetching 20%",
+            ]
+        );
+        // Vade's download line is measured by its whole total, not the one file's size.
+        assert_eq!(progress(&["[2/49] b.safetensors 4.0 / 4.0 GiB done total 28.000 / 56.000 GiB".into()], 60.0), Some(0.5));
+        // Lines that only look alike are kept as they are.
+        assert_eq!(progress_key("[global]"), None);
+        assert_eq!(progress_key("Every file is there and checks out."), None);
+    }
+
+    #[test]
+    fn scripts_reach_other_devices_without_ssh_notices_and_say_no_size_after_the_end() {
+        assert!(HOP.contains("LogLevel=ERROR"));
+        let s = hub_seed_script(&KNOWN[0], &reach("spark-a")).unwrap();
+        assert!(s.contains("while sleep 10; kill -0 $p") && s.contains("--exclude=.cache"));
     }
 
     #[test]
