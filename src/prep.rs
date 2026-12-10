@@ -346,6 +346,7 @@ echo "chassis=$(cat /sys/class/dmi/id/chassis_type 2>/dev/null)"; ls /sys/class/
 command -v nvidia-smi >/dev/null 2>&1 && echo "gpu=$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -1)"
 command -v nvidia-smi >/dev/null 2>&1 && echo "busy=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | grep -c .)"
 echo "disk=$(df -BG --output=avail "$HOME" 2>/dev/null | tail -1 | tr -dc 0-9)"
+p="$HOME/.vade/cache/prefix"; [ -d "$p" ] && echo "prompts=$(du -s -BG "$p" 2>/dev/null | cut -f1 | tr -dc 0-9)"
 "#;
 
 /// What a switch is asked (MikroTik RouterOS), and what its answer says.

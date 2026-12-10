@@ -54,12 +54,13 @@ impl Known {
 pub const KNOWN: [Known; 7] = [
     Known { title: "Inkling 2 Small", repo: "thinkingmachines/Inkling-2-Small", revision: "885d78bfca61a7e9a498e33cfa7ad35850533b8c", gb: 393.5, sparks: &[4, 8], up: &["inkling-2-small"], note: "text and images, up to 1M context", pull: "" },
     Known { title: "Inkling 2 Mini", repo: "thinkingmachines/Inkling-2-Mini", revision: "b85c3cfa615fc413cc9af3379f491b963f3b586a", gb: 20.2, sparks: &[1, 2, 4], up: &["inkling"], note: "text and images", pull: "" },
-    Known { title: "Qwen3.8 Flash-Next FP4-Local", repo: "nvidia/Qwen3.8-Flash-Next-FP4-Local", revision: "b9ce18a6887e18c089fdea8509a33e63429a3300", gb: 102.3, sparks: &[1, 2, 4], up: &["qwen"], note: "Vade's default model, text", pull: "" },
+    Known { title: "Qwen3.8 Flash-Next FP4-Local", repo: "nvidia/Qwen3.8-Flash-Next-FP4-Local", revision: "b9ce18a6887e18c089fdea8509a33e63429a3300", gb: 102.3, sparks: &[1, 2, 4], up: &["qwen"], note: "text", pull: "" },
     Known { title: "Qwen3.8 Flash-Next FP8", repo: "Qwen/Qwen3.8-Flash-Next-FP8", revision: "236dfdf285828023ca3bcd3f37366c58a3469b13", gb: 185.6, sparks: &[2, 4], up: &["--fp8"], note: "text", pull: "" },
     Known { title: "GLM 5.3 Flash FP4-Local", repo: "nvidia/GLM-5.3-Flash-FP4-Local", revision: "76348ddb2be2e35e39ecfc00e75dc07703f4f3d5", gb: 177.5, sparks: &[2, 4], up: &[], note: "text", pull: "" },
-    // Vade's help: "vade up qwen4" runs it on one Spark (built-in MTP 2, 262144 context, text and
-    // images); "--replicas N" for independent one-Spark copies; two Sparks wait for Vade 0.2.9.
-    Known { title: "Qwen4 35B-A3B FP8", repo: "Qwen/Qwen4-35B-A3B-FP8", revision: "7e689cc8aa1658cac9c3186dacd502852f312385", gb: 60.2, sparks: &[1], up: &["qwen4"], note: "text and images, 262k context", pull: "qwen4" },
+    // Vade's guide (0.4.0): "vade up qwen4" on one Spark, "--sparks 2" or "--sparks 4" as one group
+    // over the cables (built-in MTP 2, up to 1,048,576 tokens of context, text and images);
+    // "--replicas N" for one-Spark copies, "--replicas N --pairs" for copies on pairs of Sparks.
+    Known { title: "Qwen4 35B-A3B FP8", repo: "Qwen/Qwen4-35B-A3B-FP8", revision: "7e689cc8aa1658cac9c3186dacd502852f312385", gb: 60.2, sparks: &[1, 2, 4], up: &["qwen4"], note: "text and images, up to 1M context", pull: "qwen4" },
     // Vade's help: "vade pull ergo" on each of eight Sparks (the checkpoint and its Ergo-dspark
     // draft, 6.5 GB), then "vade up ergo --sparks 8" from a controller.
     Known { title: "Ergo", repo: "Amazon-FMR/Ergo", revision: "746d7568105afa62f08e88f7632cef007897e1be", gb: 626.1, sparks: &[8], up: &["ergo"], note: "text, up to 1M context, with its own draft model (6.5 GB more)", pull: "ergo" },
@@ -79,8 +80,9 @@ pub struct Status {
     pub model: String,
     pub endpoint: String,
     /// Copies of the model, each its own server behind one address (`vade up --replicas N`), as
-    /// Vade's `server_sets` lists them; 0 for one server.
+    /// Vade's `server_sets` lists them; 0 for one server. Copies on pairs of Sparks: `paired`.
     pub copies: usize,
+    pub paired: bool,
     /// Vade could not check every Spark: another of its operations held one ("Retry shortly").
     /// Its `ready` is then no answer either way.
     pub unsure: bool,
@@ -103,6 +105,11 @@ pub struct Status {
     pub kv_used: f64,
     pub kv_capacity: f64,
     pub hit_ratio: f64,
+    /// How long the engine took to its first token (Vade 0.4.0's `vade_ttft_seconds`): for the
+    /// last answer, and in all with how many answers (for the average). 0 when not reported.
+    pub ttft_last: f64,
+    pub ttft_sum: f64,
+    pub ttft_count: f64,
     /// Orbit's door on the head counts tokens as they stream (`spark/gateway.py`): whether it is
     /// there, the answers being written through it (tokens so far, seconds, tokens a second now,
     /// still reading the question), their tokens a second together, the last one that ended
@@ -149,9 +156,15 @@ pub fn counters(shared: &Shared, c: &Ctx) {
             s.active = active(&said);
             (s.queued, s.total, s.prompt, s.completion) = (metric(&said, "vade_requests_queued") as u32, metric(&said, "vade_requests_total"), metric(&said, "vade_tokens_prompt_total"), metric(&said, "vade_tokens_completion_total"));
             (s.cached, s.kv_used) = (metric(&said, "vade_tokens_cached_total"), metric(&said, "vade_kv_cache_used_bytes"));
+            first_token(s, &said);
             read_live(s, &said);
         }
     });
+}
+
+/// The time to the first token, from the engine's (or its gateway's) `/metrics`.
+fn first_token(s: &mut Status, text: &str) {
+    (s.ttft_last, s.ttft_sum, s.ttft_count) = (metric(text, "vade_ttft_seconds_last"), metric(text, "vade_ttft_seconds_sum"), metric(text, "vade_ttft_seconds_count"));
 }
 
 /// One number from the engine's `/metrics` text.
@@ -313,10 +326,11 @@ fn parse_status(text: &str) -> Option<Status> {
     let v: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
     let word = |k: &str| v[k].as_str().unwrap_or("").to_string();
     let servers = v["server_sets"].as_array().map_or(0, |a| a.len());
+    let paired = servers > 1 && v["server_sets"].as_array().is_some_and(|a| a.iter().all(|s| s["machines"].as_array().is_some_and(|m| m.len() == 2)));
     let unsure = busy(&v);
     let trouble = trouble(&v).unwrap_or_default();
     let tunnel = !trouble.is_empty() && v["checks"].as_array().is_some_and(|c| c.iter().any(|c| c["name"].as_str() == Some("tunnel") && c["ok"].as_bool() == Some(false)));
-    Some(Status { phase: word("phase"), ready: v["ready"].as_bool().unwrap_or(false), model: word("model"), endpoint: word("endpoint"), copies: if servers > 1 { servers } else { 0 }, unsure, trouble, tunnel, ..Status::default() })
+    Some(Status { phase: word("phase"), ready: v["ready"].as_bool().unwrap_or(false), model: word("model"), endpoint: word("endpoint"), copies: if servers > 1 { servers } else { 0 }, paired, unsure, trouble, tunnel, ..Status::default() })
 }
 
 /// Vade's first error when it says the model is not healthy; none while a Spark was only busy
@@ -508,6 +522,7 @@ true"#;
         s.active = active(count);
         (s.queued, s.total, s.prompt, s.completion) = (metric(count, "vade_requests_queued") as u32, metric(count, "vade_requests_total"), metric(count, "vade_tokens_prompt_total"), metric(count, "vade_tokens_completion_total"));
         (s.cached, s.kv_used, s.kv_capacity, s.hit_ratio) = (metric(count, "vade_tokens_cached_total"), metric(count, "vade_kv_cache_used_bytes"), metric(count, "vade_kv_cache_capacity_bytes"), metric(count, "vade_prefix_cache_hit_ratio"));
+        first_token(&mut s, count);
         // "Running" only when Vade says ready and the engine itself answers as ready. Vade still
         // busy after its retry: the engine's own answer counts.
         s.ready = (s.ready || (s.unsure && count.contains("engine=ready"))) && !count.contains("engine=not");
@@ -784,6 +799,13 @@ pub struct Point {
     /// `{"machines": [{"name", "ssh", "fabric": {peer: own address}}], "hosts": [...]}`.
     pub ssh: Vec<String>,
     pub spec: String,
+}
+
+/// Whether a model runs as copies on pairs of Sparks (`vade up … --replicas N --pairs`): it runs
+/// on one Spark (so as copies) and on two over a cable. Vade 0.4.0 plans it for Qwen4, Inkling 2
+/// Mini and Qwen3.8 FP4-Local; Qwen3.8 FP8 does not run as copies at all.
+pub fn pairable(k: &Known) -> bool {
+    k.sparks.contains(&1) && k.sparks.contains(&2)
 }
 
 /// Whether a model needs `Point` before its start.
@@ -1346,6 +1368,10 @@ mod tests {
         assert_eq!(parse_status(two).unwrap().copies, 2);
         let one = r#"{"phase":"running","ready":true,"model":"inkling-2-mini","server_sets":[{"server":1,"machines":["a","b"],"local_port":18080}]}"#;
         assert_eq!(parse_status(one).unwrap().copies, 0);
+        let pairs = r#"{"phase":"running","ready":true,"model":"qwen4-35b-a3b-fp8","server_sets":[{"server":1,"machines":["a","b"],"local_port":18081},{"server":2,"machines":["c","d"],"local_port":18082}]}"#;
+        let p = parse_status(pairs).unwrap();
+        assert!(p.copies == 2 && p.paired && !parse_status(two).unwrap().paired);
+        assert!(pairable(&KNOWN[5]) && pairable(&KNOWN[1]) && !pairable(&KNOWN[3]) && !pairable(&KNOWN[0]) && !pairable(&KNOWN[4]));
         assert_eq!(parse_status(r#"{"phase":"stopped"}"#).unwrap().copies, 0);
         let busy = r#"{"phase":"running","ready":false,"model":"inkling-2-mini","errors":["spark-e221: Another vade operation is using this machine. Retry shortly."]}"#;
         assert!(parse_status(busy).unwrap().unsure && !parse_status(two).unwrap().unsure);
@@ -1585,6 +1611,9 @@ mod tests {
         assert_eq!(copied(&["Loading weights".into()]), None);
         assert_eq!(progress(&["Loading weights".into()], 20.0), None);
         assert_eq!(active("# HELP x\nvade_requests_active 2\nvade_requests_queued 9\n"), 2);
+        let mut s = Status::default();
+        first_token(&mut s, "vade_ttft_seconds_bucket{le=\"1\"} 3\nvade_ttft_seconds_sum 2.5\nvade_ttft_seconds_count 5\nvade_ttft_seconds_last 0.42\nvade_engine_ttft_seconds_last{replica=\"0\"} 9\n");
+        assert_eq!((s.ttft_last, s.ttft_sum, s.ttft_count), (0.42, 2.5, 5.0));
         assert_eq!(active(""), 0);
         let held = parse_held(r#"{"models":[{"name":"thinkingmachines/Inkling-2-Mini","repo":"thinkingmachines/Inkling-2-Mini","commit":"b85c3cfa615fc413cc9af3379f491b963f3b586a","support":{"state":"supported"}},{"name":"Qwen/Qwen3.8-Flash-Next-FP8","repo":"Qwen/Qwen3.8-Flash-Next-FP8","commit":"7fb48d70","support":{"state":"supported"}}]}"#);
         assert_eq!(held, vec![Held::No, Held::Yes, Held::No, Held::Other, Held::No, Held::No, Held::No]);

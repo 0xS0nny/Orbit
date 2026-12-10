@@ -262,6 +262,8 @@ enum Msg {
     Count(usize),
     /// The model as one server on the Sparks, or as a copy on each of them (Vade's replicas).
     Copies(bool),
+    /// The model as a copy on each pair of Sparks (Vade's replicas on pairs).
+    Pairs,
     Plan,
     Cables,
     Start,
@@ -435,6 +437,8 @@ struct Stage {
     count: usize,
     /// A copy of the model on each chosen Spark, behind one address (`vade up --replicas N`).
     copies: bool,
+    /// The copies each run on a pair of Sparks joined by a cable (`vade up --replicas N --pairs`).
+    paired: bool,
     /// The last plan Vade showed: the command it was for, and the model Vade said it would start.
     planned: Option<(String, String)>,
     /// Start was clicked and Vade's plan is awaited: when it fits, Start is ready for its second click.
@@ -713,6 +717,7 @@ impl Stage {
             model: 1,
             count: 0,
             copies: false,
+            paired: false,
             planned: None,
             want_start: false,
             booted: false,
@@ -1072,6 +1077,9 @@ impl Stage {
 
     /// The Spark counts the chosen model runs on that this rack has.
     fn counts(&self) -> Vec<usize> {
+        if self.copies && self.paired && self.pairable() {
+            return (4..=self.reach.len()).step_by(2).collect();
+        }
         if self.copies && self.copyable() {
             return (2..=self.reach.len()).collect();
         }
@@ -1082,6 +1090,22 @@ impl Stage {
     /// Vade starts any number of them, on any Sparks: copies need no cable between them.
     fn copyable(&self) -> bool {
         run::KNOWN[self.model].sparks.contains(&1) && self.reach.len() >= 2
+    }
+
+    /// One server, copies on single Sparks, or copies on pairs: as many Sparks as it can take.
+    fn choose_copies(&mut self, on: bool, paired: bool) {
+        self.picked.clear();
+        self.copies = on && self.copyable();
+        self.paired = paired && self.copies && self.pairable();
+        self.count = self.counts().into_iter().max().unwrap_or(0);
+        self.armed = None;
+        self.planned = None;
+    }
+
+    /// Whether the chosen model can run as copies on pairs of Sparks: it runs as copies and on two
+    /// Sparks, and there are four or more (two pairs at least).
+    fn pairable(&self) -> bool {
+        run::pairable(&run::KNOWN[self.model]) && self.reach.len() >= 4
     }
 
     /// The Sparks a start takes: the ones picked when as many are picked as the number asks
@@ -1132,7 +1156,8 @@ impl Stage {
         let chosen = self.runners();
         let label = |r: &run::Reach| r.device.name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>();
         // Copies run the model of Vade's setup, on its machines: one apiece, no cables between.
-        if self.copies {
+        // Copies on pairs do use the cables, so their setup is written as for one server below.
+        if self.copies && !self.paired {
             let machines: Vec<serde_json::Value> = chosen.iter().map(|r| serde_json::json!({ "name": label(r), "ssh": r.name, "fabric": {} })).collect();
             let spec = serde_json::json!({ "machines": machines, "hosts": chosen.iter().map(label).collect::<Vec<_>>(), "replicas": true }).to_string();
             return Some(run::Point::for_model(k, chosen.iter().map(|r| r.name.clone()).collect(), spec));
@@ -1220,12 +1245,16 @@ impl Stage {
         let k = &run::KNOWN[self.model];
         // Copies: Vade's setup holds exactly the chosen Sparks (see `point`), so Vade is told how many.
         if self.copies {
-            if self.count < 2 || self.runners().len() != self.count {
+            if self.count < 2 || self.runners().len() != self.count || (self.paired && !self.count.is_multiple_of(2)) {
                 return None;
             }
             let mut words = vec!["up".to_string()];
             words.extend(k.up.iter().map(|w| w.to_string()));
-            words.extend(["--replicas".to_string(), self.count.to_string()]);
+            if self.paired {
+                words.extend(["--replicas".to_string(), (self.count / 2).to_string(), "--pairs".to_string()]);
+            } else {
+                words.extend(["--replicas".to_string(), self.count.to_string()]);
+            }
             return Some(words);
         }
         // A model whose setup Orbit points itself: that setup holds exactly the chosen Sparks, so
@@ -1751,6 +1780,7 @@ impl Stage {
                 self.picked.clear();
                 self.model = i;
                 self.copies &= self.copyable();
+                self.paired &= self.copies && self.pairable();
                 self.count = self.counts().into_iter().max().unwrap_or(0);
             }
         }
@@ -3933,6 +3963,7 @@ impl Stage {
                 self.picked.clear();
                 self.model = i.min(run::KNOWN.len() - 1);
                 self.copies &= self.copyable();
+                self.paired &= self.copies && self.pairable();
                 self.count = self.counts().into_iter().max().unwrap_or(0);
                 self.armed = None;
             }
@@ -3941,13 +3972,8 @@ impl Stage {
                 self.count = n;
                 self.armed = None;
             }
-            Msg::Copies(on) => {
-                self.picked.clear();
-                self.copies = on && self.copyable();
-                self.count = self.counts().into_iter().max().unwrap_or(0);
-                self.armed = None;
-                self.planned = None;
-            }
+            Msg::Copies(on) => self.choose_copies(on, false),
+            Msg::Pairs => self.choose_copies(true, true),
             Msg::Plan => {
                 if let (Some(shared), Some(c), Some(words)) = (&self.run, self.ctx(), self.start_words()) {
                     let point = self.point();
@@ -4681,6 +4707,10 @@ impl Stage {
                 if let Some(disk) = p.fact("disk") {
                     parts.push(format!("{disk} GB free"));
                 }
+                // Vade keeps prompts it has read on the Spark's disk, to read them back fast.
+                if let Some(saved) = p.fact("prompts").filter(|n| n.parse::<u64>().is_ok_and(|n| n > 0)) {
+                    parts.push(format!("{saved} GB of saved prompts"));
+                }
                 if p.device.kind == "switch" || p.device.kind == "storage" {
                     parts = [p.fact("system"), p.fact("machine")].into_iter().flatten().filter(|f| !f.is_empty()).map(str::to_string).collect();
                     if let (true, Some(disk)) = (p.device.kind == "storage", p.fact("disk")) {
@@ -5062,7 +5092,7 @@ impl Stage {
         // What runs, as the first thing read.
         let state: Element<'_, Msg> = match &v.status {
             _ if v.checking => text(format!("Asking Vade what is running{}", dots(time))).font(MONO).size(WORD).color(rgb(pal.muted, 1.0)).into(),
-            Some(s) if s.ready => column![text(format!("{} is running{}", bar::title(&s.model), if s.copies > 1 { format!(" as {} replicas", s.copies) } else { String::new() })).font(MONO).size(BODY).color(rgb(pal.ink3, 1.0)), text(if s.endpoint.is_empty() { "on the head".to_string() } else { format!("at {} on the head", s.endpoint) }).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0))].spacing(2).into(),
+            Some(s) if s.ready => column![text(format!("{} is running{}", bar::title(&s.model), if s.copies > 1 { format!(" as {} replicas{}", s.copies, if s.paired { " on pairs" } else { "" }) } else { String::new() })).font(MONO).size(BODY).color(rgb(pal.ink3, 1.0)), text(if s.endpoint.is_empty() { "on the head".to_string() } else { format!("at {} on the head", s.endpoint) }).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0))].spacing(2).into(),
             Some(s) if v.running() => text(format!("{} is {}{}", bar::title(&s.model), s.phase, dots(time))).font(MONO).size(BODY).color(rgb(pal.text, 1.0)).into(),
             Some(_) => text("Nothing is running.").font(MONO).size(WORD).color(rgb(pal.muted, 1.0)).into(),
             None => text(v.error.clone().unwrap_or_default()).font(MONO).size(WORD).color(rgb(pal.text, 1.0)).into(),
@@ -5090,9 +5120,9 @@ impl Stage {
             // As one server on them, or as a copy on each (Vade's replicas).
             if self.copyable() {
                 let mut ways = row![text("as").font(MONO).size(WORD).color(rgb(pal.muted, 1.0)), Space::with_width(10)].align_y(Alignment::Center);
-                for (word, copies) in [("one", false), ("replicas", true)] {
-                    let on = copies == self.copies;
-                    ways = ways.push(button(text(word).font(MONO).size(WORD)).padding([4, 11]).on_press(Msg::Copies(copies)).style(move |_, status| button::Style {
+                let choices = [("one", Msg::Copies(false), !self.copies), ("replicas", Msg::Copies(true), self.copies && !self.paired), ("pairs", Msg::Pairs, self.copies && self.paired)];
+                for (word, press, on) in choices.into_iter().filter(|(w, ..)| *w != "pairs" || self.pairable()) {
+                    ways = ways.push(button(text(word).font(MONO).size(WORD)).padding([4, 11]).on_press(press).style(move |_, status| button::Style {
                         background: Some(Background::Color(rgb(pal.ink1, if on { 0.9 } else { 0.0 }))),
                         text_color: rgb(if on { pal.sel } else if matches!(status, button::Status::Hovered) { pal.ink3 } else { pal.muted }, 1.0),
                         border: Border { color: rgb(pal.ink2, if on { 0.8 } else { 0.35 }), width: 1.0, radius: RADIUS.into() },
@@ -5101,7 +5131,9 @@ impl Stage {
                     ways = ways.push(Space::with_width(6));
                 }
                 right = right.push(ways);
-                if self.copies {
+                if self.copies && self.paired {
+                    right = right.push(small(format!("Each pair of Sparks runs its own replica of {} over the cable between them, all at one address (Vade's replicas on pairs). One chat runs at two Sparks' speed, and several run at once: what Vade advises for many chats.", k.title)));
+                } else if self.copies {
                     right = right.push(small(format!("Each Spark runs its own replica of {}, all at one address (Vade's replicas). One chat runs at one Spark's speed; more chats run at once.", k.title)));
                 }
             }
@@ -6252,7 +6284,7 @@ impl Stage {
             // A stop under way (from here, or Vade's own phase says so): it says that, not running or loading.
             Some(s) if !s.model.is_empty() && (self.ran.running_jobs().any(|j| j.kind == "stop") || (s.phase.contains("stop") && s.phase != "stopped")) => format!("{} is stopping{}", bar::title(&s.model), dots(self.field.time())),
             Some(s) if s.ready && s.active > 0 => format!("{} is answering", bar::title(&s.model)),
-            Some(s) if s.ready => format!("{} is running{}", bar::title(&s.model), if s.copies > 1 { format!(" as {} replicas", s.copies) } else { String::new() }),
+            Some(s) if s.ready => format!("{} is running{}", bar::title(&s.model), if s.copies > 1 { format!(" as {} replicas{}", s.copies, if s.paired { " on pairs" } else { "" }) } else { String::new() }),
             // A start from here: loading until the engine itself answers as ready.
             // With a percentage that moves, the dots are not needed (as on Models).
             _ if starting => format!("{} is loading{}", run::KNOWN[self.model].title, if self.progress > 0.01 { format!(" · {:.0} %", self.progress * 100.0) } else { dots(self.field.time()).to_string() }),
@@ -6938,11 +6970,12 @@ impl Stage {
         }
         match &*self.looked.lock().unwrap() {
             Some(Ok(seen)) => {
-                for (k, label) in [("system", "system"), ("machine", "machine"), ("gpu", "graphics card"), ("busy", "programs on its graphics card"), ("disk", "free disk")] {
-                    if let Some((_, v)) = seen.iter().find(|(key, v)| key == k && !v.is_empty()) {
+                for (k, label) in [("system", "system"), ("machine", "machine"), ("gpu", "graphics card"), ("busy", "programs on its graphics card"), ("disk", "free disk"), ("prompts", "saved prompts")] {
+                    if let Some((_, v)) = seen.iter().find(|(key, v)| key == k && !v.is_empty() && !(k == "prompts" && v == "0")) {
                         facts.push((label.into(), match k {
                             "gpu" => v.replace(", ", " · driver "),
                             "disk" => format!("{v} GB"),
+                            "prompts" => format!("{v} GB · Vade's prompt cache, read back instead of read again; Vade keeps it within its own limit"),
                             _ => v.clone(),
                         }));
                     }
@@ -7607,6 +7640,18 @@ impl Stage {
                 }
                 if s.hit_ratio > 0.0 {
                     rows.push(("cache hits".into(), format!("{:.0} %", s.hit_ratio * 100.0)));
+                }
+                // How long until the first word of an answer: the last one, and on average.
+                if s.ttft_last > 0.0 || s.ttft_count > 0.0 {
+                    let secs = |t: f64| if t < 10.0 { format!("{t:.2} s") } else { format!("{t:.0} s") };
+                    let mut said = vec![];
+                    if s.ttft_last > 0.0 {
+                        said.push(format!("{} last", secs(s.ttft_last)));
+                    }
+                    if s.ttft_count > 0.0 {
+                        said.push(format!("{} on average", secs(s.ttft_sum / s.ttft_count)));
+                    }
+                    rows.push(("first word".into(), said.join(" · ")));
                 }
                 let sparks = self.serving_sparks().len();
                 Some(hover::Card { title: bar::title(&s.model), under: if sparks > 0 { format!("{} Spark{} · live", sparks, if sparks == 1 { "" } else { "s" }) } else { "live".into() }, rows, foot: if s.door { "Live: what comes through Orbit (chat, agents, remote).".into() } else { "Click for live numbers: Orbit then counts tokens as they stream.".into() } })
