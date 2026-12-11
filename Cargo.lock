@@ -2594,7 +2594,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-app"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "fontdue",
  "iced",
