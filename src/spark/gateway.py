@@ -8,6 +8,9 @@
 # it), the way Orbit's own chat and `orbit code` come in, and counts the tokens of every answer as
 # they stream by (each streamed piece carries one `token_id`): `GET /orbit/live` there says how many
 # answers are being written, their tokens so far and their speed right now.
+# A harness keeps the model name it was set up with, and the rack runs one model at a time: a
+# request that names a model the engine does not serve goes to the one it serves. While Orbit stops
+# or starts a model on the rack (a switch), requests wait for the new one instead of being refused.
 #   gateway.py LISTEN_ADDRESS|- PORT ENGINE_HOST ENGINE_PORT     (- : the head itself only)
 import asyncio
 import hmac
@@ -17,8 +20,14 @@ import os
 import sys
 import time
 
+# This door's version: Orbit puts its own up anew on a head that runs an older one (remote.rs).
+DOOR = 2
+
 LISTEN, PORT, ENGINE, ENGINE_PORT = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
 KEY_FILE = os.environ.get("ORBIT_GATEWAY_KEY_FILE") or os.path.expanduser("~/.orbit-app/gateway.key")
+JOBS = os.path.expanduser("~/.orbit-app")
+# The longest a request waits for a model that is being stopped and started, in seconds.
+HOLD = 600
 
 
 def key():
@@ -192,23 +201,112 @@ def fold_system(body):
     return json.dumps(d).encode()
 
 
+def job_runs(kind):
+    # One of Orbit's jobs on the head (`start`, `stop`) runs now: its process lives.
+    try:
+        with open(os.path.join(JOBS, kind + ".pid")) as f:
+            os.kill(int(f.read().strip()), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def switching():
+    # Orbit stops or starts the rack's model now, or stopped it in the last two minutes and has
+    # started nothing since (a switch: the start follows the stop).
+    if job_runs("start") or job_runs("stop"):
+        return True
+    try:
+        stopped = os.path.getmtime(os.path.join(JOBS, "stop.log"))
+    except OSError:
+        return False
+    try:
+        started = os.path.getmtime(os.path.join(JOBS, "start.log"))
+    except OSError:
+        started = 0
+    return time.time() - stopped < 120 and started < stopped
+
+
+async def engine():
+    # A connection to the engine. While a model is being switched, the request waits for the new
+    # one (at most HOLD seconds); otherwise none, at once: no model runs.
+    waited = 0
+    while True:
+        # A stop under way ends the model that still answers: the request waits for the next.
+        if not job_runs("stop"):
+            try:
+                return await asyncio.wait_for(asyncio.open_connection(ENGINE, ENGINE_PORT), 5)
+            except (OSError, asyncio.TimeoutError):
+                pass
+        SERVED["at"] = 0
+        if waited >= HOLD or not switching():
+            return None
+        await asyncio.sleep(2)
+        waited += 2
+
+
+SERVED = {"at": 0, "ids": []}
+
+
+async def served():
+    # The models the engine serves now, by their names (asked again after two seconds, and after
+    # the engine was away).
+    if time.monotonic() - SERVED["at"] < 2:
+        return SERVED["ids"]
+    ids = []
+    try:
+        r, w = await asyncio.wait_for(asyncio.open_connection(ENGINE, ENGINE_PORT), 3)
+        # HTTP/1.1 (Vade's engine takes no other), and the answer ends with the connection.
+        w.write(b"GET /v1/models HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n" % (ENGINE.encode(), ENGINE_PORT))
+        await w.drain()
+        top = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 3)
+        body = await asyncio.wait_for(chunks(r) if b"chunked" in header(top, b"transfer-encoding").lower() else r.read(1 << 20), 3)
+        w.close()
+        data = json.loads(body).get("data") if top.split(b" ")[1:2] == [b"200"] else []
+        data = data if isinstance(data, list) else []
+        ids = [m["id"] for m in data if isinstance(m, dict) and isinstance(m.get("id"), str)]
+    except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError, AttributeError):
+        pass
+    SERVED.update(at=time.monotonic(), ids=ids)
+    return ids
+
+
+def named(body, ids):
+    # A request for a model the engine does not serve goes to the one it serves (the first it
+    # lists); one for a model it serves, or that names none, goes on unchanged.
+    if not ids:
+        return body
+    try:
+        d = json.loads(body)
+    except ValueError:
+        return body
+    if not isinstance(d, dict) or not isinstance(d.get("model"), str) or d["model"] in ids:
+        return body
+    d["model"] = ids[0]
+    return json.dumps(d).encode()
+
+
 async def forward(head, reader, writer):
-    # The request to the engine: its head, then its body by its length. Anthropic-style requests
-    # are read whole, so their system turns can be folded (see fold_system).
+    # The request to the engine: its head, then its body by its length. Requests with a body are
+    # read whole (up to 64 MB), so the model they name can be the one that runs (see named), and the
+    # system turns of Anthropic-style ones folded (see fold_system).
     line = head.split(b"\r\n", 1)[0].split(b" ")
-    messages = len(line) > 1 and line[0] == b"POST" and line[1].split(b"?")[0].rstrip(b"/") == b"/v1/messages"
-    if b"chunked" in header(head, b"transfer-encoding").lower() or messages:
-        if b"chunked" in header(head, b"transfer-encoding").lower():
-            data = await chunks(reader)
-        else:
-            data = await reader.readexactly(int(header(head, b"content-length") or b"0"))
+    path = line[1].split(b"?")[0].rstrip(b"/") if len(line) > 1 else b""
+    posted = line[0] == b"POST" and path.startswith(b"/v1/")
+    messages = posted and path == b"/v1/messages"
+    chunked = b"chunked" in header(head, b"transfer-encoding").lower()
+    length = int(header(head, b"content-length") or b"0")
+    if chunked or posted and length <= 64 << 20:
+        data = await chunks(reader) if chunked else await reader.readexactly(length)
         if messages:
             data = fold_system(data)
+        if posted:
+            data = named(data, await served())
         writer.write(rewrite(head, len(data)) + data)
         await writer.drain()
         return
     writer.write(rewrite(head))
-    left = int(header(head, b"content-length") or b"0")
+    left = length
     while left > 0:
         data = await reader.read(min(left, 65536))
         if not data:
@@ -268,13 +366,14 @@ async def serve(reader, writer, local=False):
         await writer.drain()
         writer.close()
         return
-    try:
-        up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(ENGINE, ENGINE_PORT), 5)
-    except (OSError, asyncio.TimeoutError):
-        writer.write(answer(503, b"Service Unavailable", "Orbit: no model is running on the rack right now."))
+    up = await engine()
+    if up is None:
+        said = "Orbit: the rack's model is still being started; try again shortly." if switching() else "Orbit: no model is running on the rack right now."
+        writer.write(answer(503, b"Service Unavailable", said))
         await writer.drain()
         writer.close()
         return
+    up_reader, up_writer = up
     sid = next(IDS)
     LIVE[sid] = fresh(head)
     out = asyncio.ensure_future(requests(head, reader, up_writer, writer, local, sid))
