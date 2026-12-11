@@ -1088,6 +1088,28 @@ impl Stage {
         run::KNOWN[self.model].sparks.iter().copied().filter(|n| *n <= self.reach.len()).collect()
     }
 
+    /// What the chosen way to run the model means, and when it is the one to pick (as measured
+    /// on a rack of four Sparks: one server across four waits on all four for every token, so
+    /// replicas on pairs are faster, for one chat as for many).
+    fn way_hint(&self) -> String {
+        let k = &run::KNOWN[self.model];
+        let n = self.count;
+        if self.copies && self.paired {
+            return "Each pair of neighbouring Sparks runs its own replica over its cable, all at one address. One chat runs at two Sparks' speed and several run at once: usually the fastest way, for one chat and for many.".into();
+        }
+        if self.copies {
+            return format!("Each Spark runs its own replica, all at one address. One chat runs at one Spark's speed and {n} run side by side: for many people or agents asking at once.");
+        }
+        match n {
+            0 => String::new(),
+            1 => "One Spark runs it alone: the simplest start. The other Sparks stay unused.".into(),
+            2 => "One server on two neighbouring Sparks over their cable: faster answers and twice one Spark's memory.".into(),
+            _ if self.pairable() => format!("One server across all {n} Sparks: the most memory, for the longest context. Every answer waits on all {n}, so pairs are usually faster, for one chat and for many."),
+            _ if k.sparks.iter().any(|c| *c < n) => format!("One server across all {n} Sparks: more room for long context and more chats at once than on {}.", k.sparks.iter().filter(|c| **c < n).max().copied().unwrap_or(1)),
+            _ => format!("One server across all {n} Sparks: the fewest this model needs for its size."),
+        }
+    }
+
     /// Whether the chosen model can run as copies: it runs on one Spark, and there are two or more.
     /// Vade starts any number of them, on any Sparks: copies need no cable between them.
     fn copyable(&self) -> bool {
@@ -5107,7 +5129,7 @@ impl Stage {
             None => text(v.error.clone().unwrap_or_default()).font(MONO).size(WORD).color(rgb(pal.text, 1.0)).into(),
         };
 
-        let mut right = column![label("NOW"), state, Space::with_height(10), label("THIS MODEL"), text(k.title).font(MONO).size(look::TITLE).color(rgb(pal.sel, 1.0)), text(format!("{} · {} GB of weights", k.note, k.gb)).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0))].spacing(5).width(Length::Fill);
+        let mut right = column![label("NOW"), state, Space::with_height(10), label("THIS MODEL"), text(k.title).font(MONO).size(look::TITLE).color(rgb(pal.sel, 1.0)), text(format!("{} · {} GB of weights", k.note, k.gb)).font(SANS).size(SMALL).color(rgb(pal.muted, 1.0)), small(k.good.to_string())].spacing(5).width(Length::Fill);
 
         // On how many Sparks.
         if self.counts().is_empty() {
@@ -5140,12 +5162,8 @@ impl Stage {
                     ways = ways.push(Space::with_width(6));
                 }
                 right = right.push(ways);
-                if self.copies && self.paired {
-                    right = right.push(small(format!("Each pair of Sparks runs its own replica of {} over the cable between them, all at one address (Vade's replicas on pairs). One chat runs at two Sparks' speed, and several run at once: what Vade advises for many chats.", k.title)));
-                } else if self.copies {
-                    right = right.push(small(format!("Each Spark runs its own replica of {}, all at one address (Vade's replicas). One chat runs at one Spark's speed; more chats run at once.", k.title)));
-                }
             }
+            right = right.push(small(self.way_hint()));
             // Which ones, when not all of them: click the Sparks that should run it.
             if self.count < total {
                 let mut which = row![].spacing(6).align_y(Alignment::Center);
@@ -5166,10 +5184,10 @@ impl Stage {
                 let pairs: Vec<String> = if self.count == 2 && !self.copies && !self.wired.links.is_empty() { self.pairs().iter().map(|(a, b)| format!("{} + {}", a.device.name, b.device.name)).collect() } else { vec![] };
                 right = right.push(small(if self.count == 2 && !pairs.is_empty() {
                     let now = chosen.iter().map(|c| c.device.name.clone()).collect::<Vec<_>>().join(" + ");
-                    format!("Two Sparks run it over the cable between them, so only neighbours on the ring can pair: {}. {}", pairs.join(" · "), match self.picked.len() {
+                    format!("The two must be neighbours on the ring ({}). {}", pairs.join(" · "), match self.picked.len() {
                         2 => format!("Chosen: {now}."),
-                        1 => "Now pick one of its neighbours.".to_string(),
-                        _ => format!("Unless you pick, it runs on {now}."),
+                        1 => "Now click one of its neighbours.".to_string(),
+                        _ => format!("{now} run it unless you click two others."),
                     })
                 } else if self.picked.len() == self.count {
                     "These run it.".to_string()

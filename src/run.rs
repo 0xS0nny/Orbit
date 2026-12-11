@@ -22,6 +22,8 @@ pub struct Known {
     /// What stands between `vade up` and `--sparks`.
     pub up: &'static [&'static str],
     pub note: &'static str,
+    /// What it is good for, in a sentence (from running each on a rack of four Sparks).
+    pub good: &'static str,
     /// Vade's own name for its download, where its guide gives one (`vade pull ergo` also takes
     /// the draft model beside the checkpoint); else the pinned `repo@revision`.
     pub pull: &'static str,
@@ -52,18 +54,18 @@ impl Known {
 }
 
 pub const KNOWN: [Known; 7] = [
-    Known { title: "Inkling 2 Small", repo: "thinkingmachines/Inkling-2-Small", revision: "885d78bfca61a7e9a498e33cfa7ad35850533b8c", gb: 393.5, sparks: &[4, 8], up: &["inkling-2-small"], note: "text and images, up to 1M context", pull: "" },
-    Known { title: "Inkling 2 Mini", repo: "thinkingmachines/Inkling-2-Mini", revision: "b85c3cfa615fc413cc9af3379f491b963f3b586a", gb: 20.2, sparks: &[1, 2, 4], up: &["inkling"], note: "text and images", pull: "" },
-    Known { title: "Qwen3.8 Flash-Next FP4-Local", repo: "nvidia/Qwen3.8-Flash-Next-FP4-Local", revision: "b9ce18a6887e18c089fdea8509a33e63429a3300", gb: 102.3, sparks: &[1, 2, 4], up: &["qwen"], note: "text", pull: "" },
-    Known { title: "Qwen3.8 Flash-Next FP8", repo: "Qwen/Qwen3.8-Flash-Next-FP8", revision: "236dfdf285828023ca3bcd3f37366c58a3469b13", gb: 185.6, sparks: &[2, 4], up: &["--fp8"], note: "text", pull: "" },
-    Known { title: "GLM 5.3 Flash FP4-Local", repo: "nvidia/GLM-5.3-Flash-FP4-Local", revision: "76348ddb2be2e35e39ecfc00e75dc07703f4f3d5", gb: 177.5, sparks: &[2, 4], up: &[], note: "text", pull: "" },
+    Known { title: "Inkling 2 Small", repo: "thinkingmachines/Inkling-2-Small", revision: "885d78bfca61a7e9a498e33cfa7ad35850533b8c", gb: 393.5, sparks: &[4, 8], up: &["inkling-2-small"], note: "text and images, up to 1M context", good: "The strongest answers here, for hard questions and very long documents. Every answer takes all its Sparks, so it is slower than the smaller models.", pull: "" },
+    Known { title: "Inkling 2 Mini", repo: "thinkingmachines/Inkling-2-Mini", revision: "b85c3cfa615fc413cc9af3379f491b963f3b586a", gb: 20.2, sparks: &[1, 2, 4], up: &["inkling"], note: "text and images", good: "A quick everyday model for chat and agents, and it reads images. The fastest here for a single chat.", pull: "" },
+    Known { title: "Qwen3.8 Flash-Next FP4-Local", repo: "nvidia/Qwen3.8-Flash-Next-FP4-Local", revision: "b9ce18a6887e18c089fdea8509a33e63429a3300", gb: 102.3, sparks: &[1, 2, 4], up: &["qwen"], note: "text", good: "Text only. It reads long prompts quickly; no images and no strict JSON.", pull: "" },
+    Known { title: "Qwen3.8 Flash-Next FP8", repo: "Qwen/Qwen3.8-Flash-Next-FP8", revision: "236dfdf285828023ca3bcd3f37366c58a3469b13", gb: 185.6, sparks: &[2, 4], up: &["--fp8"], note: "text", good: "Text only: Qwen3.8 in its original FP8 weights. Slower to start and to answer than its FP4-Local build.", pull: "" },
+    Known { title: "GLM 5.3 Flash FP4-Local", repo: "nvidia/GLM-5.3-Flash-FP4-Local", revision: "76348ddb2be2e35e39ecfc00e75dc07703f4f3d5", gb: 177.5, sparks: &[2, 4], up: &[], note: "text", good: "Text only, for a few long tasks at a time: it answers slower than the others and takes fewer chats at once.", pull: "" },
     // Vade's guide (0.4.0): "vade up qwen4" on one Spark, "--sparks 2" or "--sparks 4" as one group
     // over the cables (built-in MTP 2, up to 1,048,576 tokens of context, text and images);
     // "--replicas N" for one-Spark copies, "--replicas N --pairs" for copies on pairs of Sparks.
-    Known { title: "Qwen4 35B-A3B FP8", repo: "Qwen/Qwen4-35B-A3B-FP8", revision: "7e689cc8aa1658cac9c3186dacd502852f312385", gb: 60.2, sparks: &[1, 2, 4], up: &["qwen4"], note: "text and images, up to 1M context", pull: "qwen4" },
+    Known { title: "Qwen4 35B-A3B FP8", repo: "Qwen/Qwen4-35B-A3B-FP8", revision: "7e689cc8aa1658cac9c3186dacd502852f312385", gb: 60.2, sparks: &[1, 2, 4], up: &["qwen4"], note: "text and images, up to 1M context", good: "An all-rounder for coding agents and chat: images, tools, strict JSON and up to 1M context. On pairs, the fastest here for many chats.", pull: "qwen4" },
     // Vade's help: "vade pull ergo" on each of eight Sparks (the checkpoint and its Ergo-dspark
     // draft, 6.5 GB), then "vade up ergo --sparks 8" from a controller.
-    Known { title: "Ergo", repo: "Amazon-FMR/Ergo", revision: "746d7568105afa62f08e88f7632cef007897e1be", gb: 626.1, sparks: &[8], up: &["ergo"], note: "text, up to 1M context, with its own draft model (6.5 GB more)", pull: "ergo" },
+    Known { title: "Ergo", repo: "Amazon-FMR/Ergo", revision: "746d7568105afa62f08e88f7632cef007897e1be", gb: 626.1, sparks: &[8], up: &["ergo"], note: "text, up to 1M context, with its own draft model (6.5 GB more)", good: "The largest model Vade runs: it needs eight Sparks.", pull: "ergo" },
 ];
 
 /// A Spark as the head types it after `ssh`.
