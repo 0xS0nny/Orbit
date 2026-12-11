@@ -568,6 +568,7 @@ struct Stage {
     /// The served model's speed, measured from the engine's counters as answers finish.
     meter: run::Meter,
     counted: Instant,
+    door_checked: Instant,
     /// The speed the readout shows: it eases towards the measured one, it does not jump.
     shown_tps: f32,
     /// The head's unlock door, while its disk waits for the password (see `unlock`).
@@ -816,6 +817,7 @@ impl Stage {
             fetching: Arc::new(Mutex::new(None)),
             meter: run::Meter::default(),
             counted: Instant::now(),
+            door_checked: Instant::now().checked_sub(Duration::from_secs(50)).unwrap_or_else(Instant::now),
             shown_tps: 0.0,
             locked: None,
             locked_door: None,
@@ -3114,6 +3116,13 @@ impl Stage {
                     self.counted = Instant::now();
                     if let (Some(run), Some(c)) = (&self.run, self.ctx()) {
                         run::counters(run, &c);
+                    }
+                }
+                // The head's door is kept this app's own (one from an older Orbit is put up anew).
+                if self.rack.is_some() && self.door_checked.elapsed() > Duration::from_secs(60) {
+                    self.door_checked = Instant::now();
+                    if let Some(head) = self.head() {
+                        remote::keep_current(&head);
                     }
                 }
                 if self.rack.is_some() && !self.ran.checking && self.pulsed.elapsed() > Duration::from_secs(4) {

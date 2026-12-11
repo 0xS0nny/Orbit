@@ -58,6 +58,9 @@ pub type Shared = Arc<Mutex<Remote>>;
 
 const ASK: &str = r#"systemctl --user is-active orbit-app-gateway.service 2>/dev/null | sed "s/^/active=/"
 sed -n 's/^ExecStart=.*gateway.py \([^ ]*\) \([0-9]*\) .*/listen=\1\nport=\2/p' ~/.config/systemd/user/orbit-app-gateway.service 2>/dev/null
+sed -n 's/^ExecStart=.*gateway.py [^ ]* [0-9]* \([^ ]*\) \([0-9]*\).*/engine=\1:\2/p' ~/.config/systemd/user/orbit-app-gateway.service 2>/dev/null
+echo "version=$(sed -n 's/^DOOR = \([0-9]*\).*/\1/p' ~/.orbit-app/gateway.py 2>/dev/null)"
+curl -s -m 1 http://127.0.0.1:18181/orbit/live 2>/dev/null | grep -q '"streams": \[\]' && echo idle=1
 echo "key=$(cat ~/.orbit-app/gateway.key 2>/dev/null)"
 t=$(tailscale ip -4 2>/dev/null | head -1); echo "tailscale=$t"
 command -v python3 >/dev/null 2>&1 && echo python=1
@@ -195,6 +198,64 @@ fn door_there(said: &str) -> (bool, String) {
     (running, listen.to_string())
 }
 
+/// This app's door: its `DOOR` version line.
+fn version() -> u32 {
+    SCRIPT.lines().find_map(|l| l.strip_prefix("DOOR = ")).and_then(|v| v.split_whitespace().next()?.parse().ok()).unwrap_or(0)
+}
+
+/// What to do about the door on the head, from its answer to `ASK`.
+#[derive(Debug, PartialEq)]
+enum Renewal {
+    /// None runs, or it is this app's own.
+    Nothing,
+    /// One from an older Orbit runs and no answer goes through it: put up anew where it listened,
+    /// asking the same engine.
+    Now(String, (String, u16)),
+    /// One from an older Orbit runs, but answers go through it now (or its settings are not
+    /// plain): later.
+    Later,
+}
+
+fn renewal(said: &str) -> Renewal {
+    let (running, listen) = door_there(said);
+    let field = |k: &str| said.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("").trim().to_string();
+    if !running || field("version=").parse::<u32>().unwrap_or(0) >= version() {
+        return Renewal::Nothing;
+    }
+    let engine = field("engine=");
+    let engine = engine.rsplit_once(':').and_then(|(h, p)| Some((h.to_string(), p.parse::<u16>().ok()?))).filter(|(h, _)| plain(h));
+    match engine {
+        Some(engine) if said.lines().any(|l| l.trim() == "idle=1") => Renewal::Now(listen, engine),
+        _ => Renewal::Later,
+    }
+}
+
+/// The head's door is kept this app's own: one from an older Orbit is put up anew (where it
+/// listened, with its key) once no answer goes through it. Asked at most once at a time; once it
+/// is current, not again while the app runs.
+pub fn keep_current(head: &Device) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static CURRENT: AtomicBool = AtomicBool::new(false);
+    static ASKING: AtomicBool = AtomicBool::new(false);
+    if CURRENT.load(Ordering::Acquire) || ASKING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let h = head.clone();
+    std::thread::spawn(move || {
+        let done = match output(&mut on_head(&h, ASK), None).map(|said| renewal(&said)) {
+            Ok(Renewal::Nothing) => true,
+            Ok(Renewal::Now(listen, engine)) => {
+                let said = put_up(&h, &listen, &engine);
+                crate::note::note(&format!("remote access: the door from an older Orbit put up anew: {}", said.as_deref().unwrap_or_else(|e| e).trim()));
+                said.is_ok()
+            }
+            Ok(Renewal::Later) | Err(_) => false,
+        };
+        CURRENT.store(done, Ordering::Release);
+        ASKING.store(false, Ordering::Release);
+    });
+}
+
 /// A new key: the old one stops working at once (the gateway reads the key on each connection).
 pub fn renew(shared: &Shared, head: &Device) {
     let h = head.clone();
@@ -279,5 +340,23 @@ mod tests {
         assert!(unit("100.1.2.3", PORT, ("127.0.0.1", 18080)).contains("gateway.py 100.1.2.3 18181 127.0.0.1 18080"));
         assert_eq!(new_key().len(), 40);
         assert!(plain("100.64.0.7") && !plain("1.2.3.4; rm"));
+    }
+
+    #[test]
+    fn a_door_from_an_older_orbit_is_put_up_anew_when_no_answer_goes_through_it() {
+        assert_eq!(version(), 2);
+        let old = "active=active\nlisten=100.1.2.3\nport=18181\nengine=127.0.0.1:18080\nversion=\n";
+        assert_eq!(renewal(&format!("{old}idle=1\n")), Renewal::Now("100.1.2.3".into(), ("127.0.0.1".into(), 18080)));
+        assert_eq!(renewal(old), Renewal::Later);
+        assert_eq!(renewal("active=active\nlisten=-\nengine=127.0.0.1:18080\nversion=2\nidle=1\n"), Renewal::Nothing);
+        assert_eq!(renewal("active=inactive\nlisten=100.1.2.3\nversion=\nidle=1\n"), Renewal::Nothing);
+        assert_eq!(renewal("active=active\nlisten=-\nengine=1.2.3.4; rm:80\nversion=1\nidle=1\n"), Renewal::Later);
+    }
+
+    #[test]
+    fn the_door_names_the_running_model_and_waits_through_a_switch() {
+        let dir = env!("CARGO_MANIFEST_DIR");
+        let ok = std::process::Command::new("python3").args(["-I", &format!("{dir}/src/spark/gateway_test.py"), &format!("{dir}/src/spark/gateway.py")]).status().unwrap().success();
+        assert!(ok);
     }
 }
