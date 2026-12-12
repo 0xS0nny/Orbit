@@ -399,14 +399,20 @@ pub(crate) fn look(ip: &str, user: &str) -> Result<Vec<(String, String)>, String
     Ok(said.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.trim().to_string())).collect())
 }
 
-/// Vade's own trim of a Spark's saved prompts to its limit (Vade 0.4.2, `vade cache prune`): the
-/// oldest go first, and no answer changes (a prompt that is gone is read again).
-const TRIM: &str = r#"for b in "$HOME/.local/bin/vade" "$HOME/.vade/bin/vade"; do [ -x "$b" ] && exec "$b" cache prune; done
-echo "Vade is not installed there." >&2; exit 1"#;
+/// Vade's own work on a Spark's saved prompts (Vade 0.4.2, `vade cache`): `prune` trims them to its
+/// limit, the oldest first; `clear --yes` removes them all. No answer changes either way: a prompt
+/// that is gone is read in full again.
+fn cache_script(what: &str) -> String {
+    format!(
+        r#"for b in "$HOME/.local/bin/vade" "$HOME/.vade/bin/vade"; do [ -x "$b" ] && exec "$b" cache {what}; done
+echo "Vade is not installed there." >&2; exit 1"#
+    )
+}
 
-/// Trims a Spark's saved prompts to Vade's limit, then looks at it again.
-pub(crate) fn trim_prompts(ip: &str, user: &str) -> Result<Vec<(String, String)>, String> {
-    output(ssh(ip, user).arg(TRIM), None).map_err(|e| format!("Vade could not trim the saved prompts: {}", e.trim()))?;
+/// Trims a Spark's saved prompts to Vade's limit, or clears them all, then looks at it again.
+pub(crate) fn cache(ip: &str, user: &str, all: bool) -> Result<Vec<(String, String)>, String> {
+    let (what, doing) = if all { ("clear --yes", "clear") } else { ("prune", "trim") };
+    output(ssh(ip, user).arg(cache_script(what)), None).map_err(|e| format!("Vade could not {doing} the saved prompts: {}", e.trim()))?;
     look(ip, user)
 }
 
@@ -712,6 +718,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert!(String::from_utf8_lossy(&out.stdout).contains("host="));
+    }
+
+    #[test]
+    fn saved_prompts_are_trimmed_or_cleared_by_vade_itself() {
+        let home = std::env::temp_dir().join(format!("orbit-cache-{}", std::process::id()));
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("vade"), "#!/bin/sh\necho \"vade $*\"\n").unwrap();
+        Command::new("chmod").arg("755").arg(bin.join("vade")).status().unwrap();
+        let run = |what: &str, home: &std::path::Path| {
+            let out = Command::new("bash").arg("-c").arg(cache_script(what)).env("HOME", home).output().unwrap();
+            (out.status.success(), String::from_utf8_lossy(&out.stdout).trim().to_string(), String::from_utf8_lossy(&out.stderr).trim().to_string())
+        };
+        assert_eq!(run("clear --yes", &home), (true, "vade cache clear --yes".into(), String::new()));
+        assert_eq!(run("prune", &home), (true, "vade cache prune".into(), String::new()));
+        // A device without Vade: said, and a failure.
+        let (ok, _, said) = run("prune", &std::env::temp_dir().join("orbit-no-such-home"));
+        assert!(!ok && said == "Vade is not installed there.");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
