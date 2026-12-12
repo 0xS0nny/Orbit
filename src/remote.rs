@@ -344,17 +344,19 @@ mod tests {
 
     #[test]
     fn a_door_from_an_older_orbit_is_put_up_anew_when_no_answer_goes_through_it() {
-        assert_eq!(version(), 2);
+        assert_eq!(version(), 3);
         let old = "active=active\nlisten=100.1.2.3\nport=18181\nengine=127.0.0.1:18080\nversion=\n";
         assert_eq!(renewal(&format!("{old}idle=1\n")), Renewal::Now("100.1.2.3".into(), ("127.0.0.1".into(), 18080)));
         assert_eq!(renewal(old), Renewal::Later);
-        assert_eq!(renewal("active=active\nlisten=-\nengine=127.0.0.1:18080\nversion=2\nidle=1\n"), Renewal::Nothing);
+        // The door of Orbit 0.1.32 (it renamed the model itself): put up anew too.
+        assert_eq!(renewal("active=active\nlisten=100.1.2.3\nengine=127.0.0.1:18080\nversion=2\nidle=1\n"), Renewal::Now("100.1.2.3".into(), ("127.0.0.1".into(), 18080)));
+        assert_eq!(renewal("active=active\nlisten=-\nengine=127.0.0.1:18080\nversion=3\nidle=1\n"), Renewal::Nothing);
         assert_eq!(renewal("active=inactive\nlisten=100.1.2.3\nversion=\nidle=1\n"), Renewal::Nothing);
         assert_eq!(renewal("active=active\nlisten=-\nengine=1.2.3.4; rm:80\nversion=1\nidle=1\n"), Renewal::Later);
     }
 
     #[test]
-    fn the_door_names_the_running_model_and_waits_through_a_switch() {
+    fn the_door_passes_any_model_name_on_and_waits_through_a_switch() {
         let dir = env!("CARGO_MANIFEST_DIR");
         let ok = std::process::Command::new("python3").args(["-I", &format!("{dir}/src/spark/gateway_test.py"), &format!("{dir}/src/spark/gateway.py")]).status().unwrap().success();
         assert!(ok);

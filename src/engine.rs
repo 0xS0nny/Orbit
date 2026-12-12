@@ -173,6 +173,19 @@ pub(crate) fn safe(s: &str) -> bool {
     !s.is_empty() && s.len() < 200 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-@".contains(&b)) && !s.starts_with('-')
 }
 
+/// Whether a Vade (as `vade version` prints it: "vade 0.4.2 (e5c9504)") is at least `want`.
+pub(crate) fn at_least(vade: &str, want: [u32; 3]) -> bool {
+    let Some(v) = vade.split_whitespace().nth(1) else { return false };
+    let parts: Vec<u32> = v.split('.').map_while(|p| p.parse().ok()).collect();
+    parts.len() == 3 && [parts[0], parts[1], parts[2]] >= want
+}
+
+/// Vade 0.4.2 serves a request that names any model with the one it runs (`--accept-any-model`):
+/// clients that send their own model name (Claude Code, Codex, an IDE) need no other setting.
+pub(crate) fn takes_any_model(vade: &str) -> bool {
+    at_least(vade, [0, 4, 2])
+}
+
 fn parse_latest(text: &str) -> Option<Latest> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
     let file = v["file"].as_str()?.to_string();
@@ -596,6 +609,13 @@ pub fn grant(shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn any_model_name_is_asked_for_from_vade_0_4_2_on() {
+        assert!(takes_any_model("vade 0.4.2 (e5c9504)") && takes_any_model("vade 0.5.0 (1234567)") && takes_any_model("vade 1.0.0"));
+        assert!(!takes_any_model("vade 0.4.1 (1a54c05)") && !takes_any_model("vade 0.3.10 (07c266e)"));
+        assert!(!takes_any_model("") && !takes_any_model("vade") && !takes_any_model("vade 0.4"));
+    }
 
     #[test]
     fn the_staged_engine_is_read_from_vades_own_record_and_compared_with_the_heads_vade() {

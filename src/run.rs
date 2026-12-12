@@ -94,8 +94,10 @@ pub struct Status {
     /// the Sparks (it does not come back when the head restarts while the Sparks keep running).
     pub trouble: String,
     pub tunnel: bool,
-    /// Requests the engine is answering right now, by its own count.
+    /// Requests the engine is answering right now, by its own count, and the most it answers at
+    /// once (Vade 0.4.2's `active_slot_limit`; 0 where Vade does not say, as for copies).
     pub active: u32,
+    pub slots: u32,
     /// The engine's own counters (`/metrics`): requests waiting, answers finished, tokens read
     /// and written by finished answers (they move when an answer ends), prompt tokens taken from
     /// its cache, its session memory in use and in all (bytes), and the prefix cache's hit share.
@@ -332,7 +334,7 @@ fn parse_status(text: &str) -> Option<Status> {
     let unsure = busy(&v);
     let trouble = trouble(&v).unwrap_or_default();
     let tunnel = !trouble.is_empty() && v["checks"].as_array().is_some_and(|c| c.iter().any(|c| c["name"].as_str() == Some("tunnel") && c["ok"].as_bool() == Some(false)));
-    Some(Status { phase: word("phase"), ready: v["ready"].as_bool().unwrap_or(false), model: word("model"), endpoint: word("endpoint"), copies: if servers > 1 { servers } else { 0 }, paired, unsure, trouble, tunnel, ..Status::default() })
+    Some(Status { phase: word("phase"), ready: v["ready"].as_bool().unwrap_or(false), model: word("model"), endpoint: word("endpoint"), copies: if servers > 1 { servers } else { 0 }, paired, unsure, trouble, tunnel, slots: v["active_slot_limit"].as_u64().map_or(0, |n| n.min(u32::MAX as u64) as u32), ..Status::default() })
 }
 
 /// Vade's first error when it says the model is not healthy; none while a Spark was only busy
@@ -1418,6 +1420,9 @@ mod tests {
         assert!(p.copies == 2 && p.paired && !parse_status(two).unwrap().paired);
         assert!(pairable(&KNOWN[5]) && pairable(&KNOWN[1]) && !pairable(&KNOWN[3]) && !pairable(&KNOWN[0]) && !pairable(&KNOWN[4]));
         assert_eq!(parse_status(r#"{"phase":"stopped"}"#).unwrap().copies, 0);
+        // Vade 0.4.2 says how many answers one server writes at once; copies say nothing of it.
+        assert_eq!(parse_status(r#"{"phase":"running","ready":true,"model":"qwen4-35b-a3b-fp8","active_slot_limit":138,"memory":{"max_active_slots":138}}"#).unwrap().slots, 138);
+        assert_eq!(parse_status(two).unwrap().slots, 0);
         let busy = r#"{"phase":"running","ready":false,"model":"inkling-2-mini","errors":["spark-e221: Another vade operation is using this machine. Retry shortly."]}"#;
         assert!(parse_status(busy).unwrap().unsure && !parse_status(two).unwrap().unsure);
         assert!(parse_status(busy).unwrap().trouble.is_empty() && parse_status(two).unwrap().trouble.is_empty());

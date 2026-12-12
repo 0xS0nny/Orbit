@@ -346,8 +346,11 @@ echo "chassis=$(cat /sys/class/dmi/id/chassis_type 2>/dev/null)"; ls /sys/class/
 command -v nvidia-smi >/dev/null 2>&1 && echo "gpu=$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -1)"
 command -v nvidia-smi >/dev/null 2>&1 && echo "busy=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | grep -c .)"
 echo "disk=$(df -BG --output=avail "$HOME" 2>/dev/null | tail -1 | tr -dc 0-9)"
+# Vade's prompt cache (0.4.2 on: Vade's own count, and the limit it keeps it to), else its folder's size.
 # The last line: a device without saved prompts still ends the look well (its exit is the look's).
-p="$HOME/.vade/cache/prefix"; if [ -d "$p" ]; then echo "prompts=$(du -s -BG "$p" 2>/dev/null | cut -f1 | tr -dc 0-9)"; fi
+c=""; for b in "$HOME/.local/bin/vade" "$HOME/.vade/bin/vade"; do [ -x "$b" ] && { c=$("$b" cache status --json 2>/dev/null | tr -d '\n'); break; }; done
+t=$(printf '%s' "$c" | grep -o '"total_bytes": *[0-9]*' | head -1 | tr -dc 0-9); l=$(printf '%s' "$c" | grep -o '"budget_bytes": *[0-9]*' | head -1 | tr -dc 0-9)
+p="$HOME/.vade/cache/prefix"; if [ -n "$t" ]; then echo "prompts=$((t / 1073741824))"; [ -n "$l" ] && echo "prompts_limit=$((l / 1073741824))"; true; elif [ -d "$p" ]; then echo "prompts=$(du -s -BG "$p" 2>/dev/null | cut -f1 | tr -dc 0-9)"; fi
 "#;
 
 /// What a switch is asked (MikroTik RouterOS), and what its answer says.
@@ -394,6 +397,17 @@ pub(crate) fn switch_ask(d: &Device, what: &str) -> Result<String, String> {
 pub(crate) fn look(ip: &str, user: &str) -> Result<Vec<(String, String)>, String> {
     let said = output(ssh(ip, user).arg(LOOK), None)?;
     Ok(said.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.trim().to_string())).collect())
+}
+
+/// Vade's own trim of a Spark's saved prompts to its limit (Vade 0.4.2, `vade cache prune`): the
+/// oldest go first, and no answer changes (a prompt that is gone is read again).
+const TRIM: &str = r#"for b in "$HOME/.local/bin/vade" "$HOME/.vade/bin/vade"; do [ -x "$b" ] && exec "$b" cache prune; done
+echo "Vade is not installed there." >&2; exit 1"#;
+
+/// Trims a Spark's saved prompts to Vade's limit, then looks at it again.
+pub(crate) fn trim_prompts(ip: &str, user: &str) -> Result<Vec<(String, String)>, String> {
+    output(ssh(ip, user).arg(TRIM), None).map_err(|e| format!("Vade could not trim the saved prompts: {}", e.trim()))?;
+    look(ip, user)
 }
 
 fn set(shared: &Shared, ip: &str, f: impl FnOnce(&mut Prep)) {
@@ -698,6 +712,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert!(String::from_utf8_lossy(&out.stdout).contains("host="));
+    }
+
+    #[test]
+    fn saved_prompts_are_read_from_vades_own_count_with_its_limit() {
+        let home = std::env::temp_dir().join(format!("orbit-look-cache-{}", std::process::id()));
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let look = |home: &std::path::Path| {
+            let out = Command::new("bash").arg("-c").arg(LOOK).env("HOME", home).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.starts_with("prompts")).map(str::to_string).collect::<Vec<_>>()
+        };
+        // Vade 0.4.2 on a Spark, as `vade cache status --json` answers there (one line).
+        let said = r#"{"schema":"vade.cache.v1","action":"status","dry_run":false,"path":"/h/.vade/cache/prefix","total_bytes":1135318657287,"global_budget_bytes":68719476736,"machines":[{"name":"this computer","total_bytes":1135318657287,"files":1546,"budget_bytes":68719476736,"error":null}]}"#;
+        std::fs::write(bin.join("vade"), format!("#!/bin/sh\n[ \"$1 $2\" = 'cache status' ] && echo '{said}'\n")).unwrap();
+        Command::new("chmod").arg("755").arg(bin.join("vade")).status().unwrap();
+        assert_eq!(look(&home), ["prompts=1057", "prompts_limit=64"]);
+        // An older Vade without `vade cache`: the folder's size, no limit.
+        std::fs::write(bin.join("vade"), "#!/bin/sh\necho 'unknown command' >&2; exit 2\n").unwrap();
+        std::fs::create_dir_all(home.join(".vade/cache/prefix")).unwrap();
+        assert_eq!(look(&home), ["prompts=0"]);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

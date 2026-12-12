@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-# The door (gateway.py), run against a stand-in for Vade's engine: a request that names another
-# model goes to the one that runs, one that names it goes on unchanged, and while Orbit switches
-# the model a request waits for the new one instead of being refused.
+# The door (gateway.py), run against a stand-in for Vade's engine: a request goes on as it was sent,
+# whatever model it names (Vade serves every name with the model it runs, --accept-any-model), and
+# while Orbit switches the model a request waits for the new one instead of being refused.
 #   gateway_test.py PATH/TO/gateway.py
 import http.client
 import json
@@ -97,19 +97,18 @@ def main():
         engine = ThreadingHTTPServer(("127.0.0.1", engine_port), Engine)
         threading.Thread(target=engine.serve_forever, daemon=True).start()
 
-        # Another model's name: the running one gets it. Its own name: the body as it was sent.
-        status, body = ask(door, {"model": "old-model", "messages": [{"role": "user", "content": "hi ü"}]})
-        assert status == 200 and json.loads(body)["model"] == MODEL, body
-        assert json.loads(SEEN[-1])["messages"][0]["content"] == "hi ü"
-        sent = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}]}
-        ask(door, sent)
-        assert SEEN[-1] == json.dumps(sent).encode()
-        status, body = ask(door, {"model": "old-model", "messages": []}, chunked=True)
-        assert status == 200 and json.loads(body)["model"] == MODEL, body
-        # Anthropic-style: renamed, and its system turns still folded into the user turn.
+        # Any model's name, the running one's or another: the body as it was sent, chunked or not.
+        for name in ("old-model", MODEL):
+            sent = {"model": name, "messages": [{"role": "user", "content": "hi ü"}]}
+            status, body = ask(door, sent)
+            assert status == 200 and SEEN[-1] == json.dumps(sent).encode(), (status, SEEN[-1])
+        sent = {"model": "old-model", "messages": []}
+        status, body = ask(door, sent, chunked=True)
+        assert status == 200 and SEEN[-1] == json.dumps(sent).encode(), (status, SEEN[-1])
+        # Anthropic-style: its name kept, and its system turns folded into the user turn.
         status, body = ask(door, {"model": "claude-x", "max_tokens": 5, "messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}]}, path="/v1/messages")
         d = json.loads(SEEN[-1])
-        assert d["model"] == MODEL and [m["role"] for m in d["messages"]] == ["user"] and "be brief" in d["messages"][0]["content"][0]["text"], d
+        assert d["model"] == "claude-x" and [m["role"] for m in d["messages"]] == ["user"] and "be brief" in d["messages"][0]["content"][0]["text"], d
 
         # A switch: the engine is gone while Orbit's start job runs; the request waits for the new one.
         engine.shutdown()
@@ -127,7 +126,7 @@ def main():
         threading.Thread(target=engine.serve_forever, daemon=True).start()
         asker.join(20)
         status, body = result["r"]
-        assert status == 200 and json.loads(body)["model"] == MODEL and time.monotonic() - t >= 4, (status, body)
+        assert status == 200 and json.loads(body)["model"] == "old-model" and time.monotonic() - t >= 4, (status, body)
         sleeper.kill()
         sleeper.wait()
         engine.shutdown()
