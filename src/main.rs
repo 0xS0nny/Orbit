@@ -23,6 +23,7 @@ mod live;
 mod look;
 mod map;
 mod power;
+mod prompts;
 mod remote;
 mod prep;
 mod rack;
@@ -223,8 +224,13 @@ enum Msg {
     UpdateSwitch(String),
     /// `vade install` on the head: the engine of its Vade, staged on the Sparks (second click).
     StageVade,
-    /// The Spark in the frame: its saved prompts trimmed to Vade's limit (`vade cache prune`).
+    /// The Spark in the frame: its saved prompts trimmed to Vade's limit (`vade cache prune`), or
+    /// all cleared (`vade cache clear`).
     TrimPrompts,
+    ClearPrompts,
+    /// The saved prompts button beside remote access: the first click arms, the second clears
+    /// them on every Spark.
+    SavedClear,
     /// The weights line: where to, from where, and its button (the job, as `go` takes it).
     GetTo(Choice),
     GetFrom(Choice),
@@ -571,6 +577,11 @@ struct Stage {
     meter: run::Meter,
     counted: Instant,
     door_checked: Instant,
+    /// Vade's saved prompts on the Sparks, for the button beside remote access: what each holds,
+    /// when they were last asked, and when the button's first click armed their clear.
+    saved: prompts::Shared,
+    saved_asked: Instant,
+    saved_armed: Option<Instant>,
     /// The speed the readout shows: it eases towards the measured one, it does not jump.
     shown_tps: f32,
     /// The head's unlock door, while its disk waits for the password (see `unlock`).
@@ -820,6 +831,9 @@ impl Stage {
             meter: run::Meter::default(),
             counted: Instant::now(),
             door_checked: Instant::now().checked_sub(Duration::from_secs(50)).unwrap_or_else(Instant::now),
+            saved: Arc::new(Mutex::new(prompts::Saved::default())),
+            saved_asked: Instant::now().checked_sub(Duration::from_secs(50)).unwrap_or_else(Instant::now),
+            saved_armed: None,
             shown_tps: 0.0,
             locked: None,
             locked_door: None,
@@ -3085,6 +3099,18 @@ impl Stage {
         list
     }
 
+    /// Vade on the Spark in the frame: its saved prompts trimmed to Vade's limit, or all cleared.
+    /// Its look is taken again when Vade has ended; until then the frame says "looking…".
+    fn cache_here(&mut self, all: bool) {
+        if let Some(d) = self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.address == self.device && d.kind == "spark" && !d.user.is_empty())).cloned() {
+            self.looked = Arc::new(Mutex::new(None));
+            let out = self.looked.clone();
+            std::thread::spawn(move || *out.lock().unwrap() = Some(prep::cache(&d.address, &d.user, all)));
+            // The saved prompts button counts them again soon.
+            self.saved_asked = Instant::now().checked_sub(Duration::from_secs(45)).unwrap_or_else(Instant::now);
+        }
+    }
+
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Tick => {
@@ -3158,6 +3184,13 @@ impl Stage {
                     self.door_checked = Instant::now();
                     if let Some(head) = self.head() {
                         remote::keep_current(&head);
+                    }
+                }
+                // The Sparks' saved prompts, as the head's Vade (0.4.2 on) counts them, once a minute.
+                if self.rack.is_some() && self.saved_asked.elapsed() > Duration::from_secs(60) {
+                    self.saved_asked = Instant::now();
+                    if let Some(head) = self.vade.head.clone().filter(|_| engine::at_least(&self.vade.head_vade, [0, 4, 2])) {
+                        prompts::ask(&self.saved, &head, &self.reach);
                     }
                 }
                 if self.rack.is_some() && !self.ran.checking && self.pulsed.elapsed() > Duration::from_secs(4) {
@@ -3805,12 +3838,16 @@ impl Stage {
             Msg::UpdateVade(ip) => self.update_vade(format!("vade {ip}")),
             Msg::UpdateSwitch(ip) => self.update_switch(ip),
             Msg::StageVade => self.update_vade("stage".into()),
-            Msg::TrimPrompts => {
-                // The frame's look is taken again when the trim has ended; until then it says "looking…".
-                if let Some(d) = self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.address == self.device && d.kind == "spark" && !d.user.is_empty())).cloned() {
-                    self.looked = Arc::new(Mutex::new(None));
-                    let out = self.looked.clone();
-                    std::thread::spawn(move || *out.lock().unwrap() = Some(prep::trim_prompts(&d.address, &d.user)));
+            Msg::TrimPrompts => self.cache_here(false),
+            Msg::ClearPrompts => self.cache_here(true),
+            Msg::SavedClear => {
+                if self.saved_armed.is_some_and(|t| t.elapsed() < Duration::from_secs(6)) {
+                    self.saved_armed = None;
+                    if let Some(head) = self.vade.head.clone() {
+                        prompts::clear(&self.saved, &head, &self.reach);
+                    }
+                } else {
+                    self.saved_armed = Some(Instant::now());
                 }
             }
             Msg::GetTo(c) => {
@@ -7021,6 +7058,8 @@ impl Stage {
         }
         // A Spark whose saved prompts are over Vade's limit: trimmed to it with a click.
         let mut trim = false;
+        // One whose Vade has `vade cache` (its look found Vade's limit): its saved prompts can be cleared.
+        let mut clearable = false;
         match &*self.looked.lock().unwrap() {
             Some(Ok(seen)) => {
                 let limit =seen.iter().find(|(k, v)| k == "prompts_limit" && !v.is_empty()).map(|(_, v)| v.as_str());
@@ -7038,6 +7077,7 @@ impl Stage {
                         }));
                     }
                 }
+                clearable = d.kind == "spark" && limit.is_some();
                 trim = d.kind == "spark" && seen.iter().find(|(k, _)| k == "prompts").zip(limit).is_some_and(|((_, v), l)| over_limit(v, l));
             }
             // Off: its header says so already.
@@ -7053,7 +7093,12 @@ impl Stage {
         }
         let mut list = column![].spacing(5);
         for (i, (k, v)) in facts.iter().enumerate() {
-            list = list.push(row![text(fx(k, i, shown, time)).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0)).width(230), text(fx(v, i + 40, shown, time)).font(MONO).size(WORD).color(rgb(pal.text, 1.0))].spacing(12));
+            let mut line = row![text(fx(k, i, shown, time)).font(MONO).size(SMALL).color(rgb(pal.muted, 1.0)).width(230), text(fx(v, i + 40, shown, time)).font(MONO).size(WORD).color(rgb(pal.text, 1.0)).width(Length::Fill)].spacing(12);
+            // A Spark's saved prompts: cleared with one click, by Vade (0.4.2) itself.
+            if k == "saved prompts" && clearable {
+                line = line.push(button(text("clear").font(MONO).size(SMALL)).padding(0).on_press(Msg::ClearPrompts).style(move |_, status| button::Style { background: None, text_color: rgb(if matches!(status, button::Status::Hovered) { pal.sel } else { pal.ink3 }, 1.0), ..button::Style::default() }));
+            }
+            list = list.push(line);
         }
         let name = if d.name.is_empty() { d.address.clone() } else { d.name.clone() };
         // The picture over the labels below, the name over their values: one edge each.
@@ -7561,7 +7606,10 @@ impl Stage {
         let foot: Element<'_, Msg> = if self.size.height >= 640.0 || self.show_cost { foot.into() } else { Space::new(0, 0).into() };
         let mut layers = stack![back, old, foot, copy];
         // The model that serves, live, in the upper left corner: out of the way, always there.
+        // Beside it (or there alone), the Sparks' saved prompts, cleared with two clicks.
         if staged {
+            let mut corner = row![].spacing(10).align_y(Alignment::Center);
+            let mut corner_w = 0.0;
             if let Some(s) = self.ran.status.as_ref().filter(|s| s.ready) {
                 let busy = s.active > 0 || self.talked.busy || !s.streams.is_empty();
                 // Fixed places for every figure: the pill keeps its width while the numbers change.
@@ -7591,8 +7639,22 @@ impl Stage {
                 // a click sets the door up (the owner's own service there, no root).
                 let live = mouse_area(pill).on_enter(Msg::Hover(Some((hover::Target::Live, anchor)))).on_exit(Msg::Unhover(hover::Target::Live));
                 let live = if s.door { live } else { live.on_press(Msg::Remote("door")) };
-                layers = layers.push(container(live).padding(iced::Padding { top: anchor.y, left: anchor.x, right: 0.0, bottom: 0.0 }).width(Length::Fill).height(Length::Fill));
+                corner = corner.push(live);
+                // About the pill's width, for where the card of the button after it opens.
+                corner_w = if self.size.width >= 1100.0 { 256.0 } else { 122.0 };
             }
+            let saved = self.saved.lock().unwrap().clone();
+            if saved.total() > 0 || saved.clearing {
+                let spot = Rectangle::new(iced::Point::new(22.0 + corner_w, 16.0), Size::new(hover::BEACON, hover::BEACON));
+                let armed = self.saved_armed.is_some_and(|t| t.elapsed() < Duration::from_secs(6));
+                let hot = self.hover.as_ref().is_some_and(|h| h.target == hover::Target::Saved);
+                let stack = mouse_area(canvas(hover::Stack { pal, time: self.field.time(), hot, armed, clearing: saved.clearing }).width(hover::BEACON).height(hover::BEACON))
+                    .on_enter(Msg::Hover(Some((hover::Target::Saved, spot))))
+                    .on_exit(Msg::Unhover(hover::Target::Saved))
+                    .on_press(Msg::SavedClear);
+                corner = corner.push(stack);
+            }
+            layers = layers.push(container(corner).padding(iced::Padding { top: 16.0, left: 22.0, right: 0.0, bottom: 0.0 }).width(Length::Fill).height(Length::Fill));
         }
         // The size just changed: said in the middle for a moment, then it fades.
         if let Some(t) = self.zoom_said.filter(|t| t.elapsed() < Duration::from_millis(1400)) {
@@ -7664,6 +7726,23 @@ impl Stage {
                 }
                 let n = rows.len();
                 Some(hover::Card { title: format!("{n} update{} available", if n == 1 { "" } else { "s" }), under: String::new(), rows, foot: "Click to install or open them.".into() })
+            }
+            hover::Target::Saved => {
+                let s = self.saved.lock().unwrap().clone();
+                // As Vade counts them (GiB), the way each Spark's page shows them.
+                let gb = |b: u64| format!("{:.1} GB", b as f64 / 1073741824.0);
+                let rows = s.sparks.iter().filter(|x| x.2 > 0).map(|(_, name, b)| (name.clone(), gb(*b))).collect();
+                let armed = self.saved_armed.is_some_and(|t| t.elapsed() < Duration::from_secs(6));
+                let foot = if s.clearing {
+                    "Clearing them on every Spark…".to_string()
+                } else if armed {
+                    "Click again to clear them on every Spark.".to_string()
+                } else if let Some(e) = &s.said {
+                    e.clone()
+                } else {
+                    "Click twice to clear them on every Spark.".to_string()
+                };
+                Some(hover::Card { title: format!("Saved prompts · {}", gb(s.total())), under: "read back instead of read again; no answer changes".into(), rows, foot })
             }
             hover::Target::Live => {
                 let s = self.ran.status.as_ref()?;

@@ -17,6 +17,8 @@ pub enum Target {
     Updates,
     /// The remote access button beside it.
     Remote,
+    /// The saved prompts button, left of remote access.
+    Saved,
     /// The live readout of the model that serves, in the upper left corner.
     Live,
     /// A day of the history grid, by its place among the grid's days.
@@ -201,6 +203,67 @@ impl<M> canvas::Program<M> for Beacon {
                 });
                 f.stroke(&arc, Stroke::default().with_color(rgb(colour, a)).with_width(1.5));
             }
+        }
+        vec![f.into_geometry()]
+    }
+
+    fn mouse_interaction(&self, _: &(), bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
+        if cursor.is_over(bounds) { mouse::Interaction::Pointer } else { mouse::Interaction::default() }
+    }
+}
+
+/// The saved prompts button: a stack of three disks, the way storage is drawn. Waiting for its
+/// second click it lights up; while the prompts are cleared a light runs round its ring.
+pub struct Stack {
+    pub pal: Palette,
+    pub time: f32,
+    /// The pointer is on it.
+    pub hot: bool,
+    pub armed: bool,
+    pub clearing: bool,
+}
+
+impl<M> canvas::Program<M> for Stack {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, _theme: &Theme, bounds: Rectangle, _cursor: mouse::Cursor) -> Vec<Geometry> {
+        let mut f = crate::devices::frame(renderer, bounds);
+        let p = self.pal;
+        let c = Point::new(bounds.width / 2.0, bounds.height / 2.0);
+        let r = bounds.width.min(bounds.height) / 2.0 - 1.0;
+        let colour = if self.armed || self.clearing { p.sel } else { p.ink3 };
+        f.fill(&Path::circle(c, r), rgb(p.ink1, if self.hot || self.armed { 0.85 } else { 0.45 }));
+        f.stroke(&Path::circle(c, r), Stroke::default().with_color(rgb(colour, if self.armed { 0.9 } else { 0.5 })).with_width(1.0));
+        if self.clearing {
+            let from = self.time * 5.0;
+            let arc = Path::new(|b| {
+                for i in 0..=16 {
+                    let a = from + 1.4 * i as f32 / 16.0;
+                    let q = Point::new(c.x + r * a.cos(), c.y + r * a.sin());
+                    if i == 0 { b.move_to(q) } else { b.line_to(q) }
+                }
+            });
+            f.stroke(&arc, Stroke::default().with_color(rgb(p.sel, 1.0)).with_width(2.0));
+        }
+        // Three disks: a whole one on top, the fronts of two under it.
+        let (w, h, gap) = (7.0f32, 2.4f32, 4.2f32);
+        let top = c.y - gap;
+        let ellipse = |y: f32, from: f32, to: f32| {
+            Path::new(|b| {
+                for i in 0..=24 {
+                    let a = from + (to - from) * i as f32 / 24.0;
+                    let q = Point::new(c.x + w * a.cos(), y + h * a.sin());
+                    if i == 0 { b.move_to(q) } else { b.line_to(q) }
+                }
+            })
+        };
+        let stroke = Stroke::default().with_color(rgb(colour, 1.0)).with_width(1.4);
+        f.stroke(&ellipse(top, 0.0, std::f32::consts::TAU), stroke);
+        for k in 1..=2 {
+            f.stroke(&ellipse(top + gap * k as f32, 0.0, std::f32::consts::PI), stroke);
+        }
+        for x in [c.x - w, c.x + w] {
+            f.stroke(&Path::line(Point::new(x, top), Point::new(x, top + 2.0 * gap)), stroke);
         }
         vec![f.into_geometry()]
     }
