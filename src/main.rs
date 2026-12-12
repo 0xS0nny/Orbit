@@ -223,6 +223,8 @@ enum Msg {
     UpdateSwitch(String),
     /// `vade install` on the head: the engine of its Vade, staged on the Sparks (second click).
     StageVade,
+    /// The Spark in the frame: its saved prompts trimmed to Vade's limit (`vade cache prune`).
+    TrimPrompts,
     /// The weights line: where to, from where, and its button (the job, as `go` takes it).
     GetTo(Choice),
     GetFrom(Choice),
@@ -1265,7 +1267,18 @@ impl Stage {
         out
     }
 
+    /// The start as Vade is asked for it. A Vade that can (0.4.2 on) serves every model name a
+    /// client sends with the model it runs, so that no client needs to know the name.
     fn start_words(&self) -> Option<Vec<String>> {
+        let mut words = self.way_words()?;
+        if engine::takes_any_model(&self.vade.head_vade) {
+            words.push("--accept-any-model".into());
+        }
+        Some(words)
+    }
+
+    /// The start: the model, and on which Sparks and how.
+    fn way_words(&self) -> Option<Vec<String>> {
         let k = &run::KNOWN[self.model];
         // Copies: Vade's setup holds exactly the chosen Sparks (see `point`), so Vade is told how many.
         if self.copies {
@@ -3792,6 +3805,14 @@ impl Stage {
             Msg::UpdateVade(ip) => self.update_vade(format!("vade {ip}")),
             Msg::UpdateSwitch(ip) => self.update_switch(ip),
             Msg::StageVade => self.update_vade("stage".into()),
+            Msg::TrimPrompts => {
+                // The frame's look is taken again when the trim has ended; until then it says "looking…".
+                if let Some(d) = self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.address == self.device && d.kind == "spark" && !d.user.is_empty())).cloned() {
+                    self.looked = Arc::new(Mutex::new(None));
+                    let out = self.looked.clone();
+                    std::thread::spawn(move || *out.lock().unwrap() = Some(prep::trim_prompts(&d.address, &d.user)));
+                }
+            }
             Msg::GetTo(c) => {
                 self.get_to = c.key;
                 self.armed = None;
@@ -4740,7 +4761,10 @@ impl Stage {
                 }
                 // Vade keeps prompts it has read on the Spark's disk, to read them back fast.
                 if let Some(saved) = p.fact("prompts").filter(|n| n.parse::<u64>().is_ok_and(|n| n > 0)) {
-                    parts.push(format!("{saved} GB of saved prompts"));
+                    parts.push(match p.fact("prompts_limit") {
+                        Some(limit) if over_limit(saved, limit) => format!("{saved} GB of saved prompts, over Vade's {limit} GB"),
+                        _ => format!("{saved} GB of saved prompts"),
+                    });
                 }
                 if p.device.kind == "switch" || p.device.kind == "storage" {
                     parts = [p.fact("system"), p.fact("machine")].into_iter().flatten().filter(|f| !f.is_empty()).map(str::to_string).collect();
@@ -6995,18 +7019,26 @@ impl Stage {
                 facts.push(("system".into(), self.vade.head_system.clone()));
             }
         }
+        // A Spark whose saved prompts are over Vade's limit: trimmed to it with a click.
+        let mut trim = false;
         match &*self.looked.lock().unwrap() {
             Some(Ok(seen)) => {
+                let limit =seen.iter().find(|(k, v)| k == "prompts_limit" && !v.is_empty()).map(|(_, v)| v.as_str());
                 for (k, label) in [("system", "system"), ("machine", "machine"), ("gpu", "graphics card"), ("busy", "programs on its graphics card"), ("disk", "free disk"), ("prompts", "saved prompts")] {
                     if let Some((_, v)) = seen.iter().find(|(key, v)| key == k && !v.is_empty() && !(k == "prompts" && v == "0")) {
                         facts.push((label.into(), match k {
                             "gpu" => v.replace(", ", " · driver "),
                             "disk" => format!("{v} GB"),
-                            "prompts" => format!("{v} GB · Vade's prompt cache, read back instead of read again; Vade keeps it within its own limit"),
+                            "prompts" => match limit {
+                                Some(l) if over_limit(v, l) => format!("{v} GB · Vade's prompt cache, read back instead of read again; over Vade's limit of {l} GB: Vade trims the oldest when a model starts, or now below"),
+                                Some(l) => format!("{v} GB · Vade's prompt cache, read back instead of read again; Vade keeps it within {l} GB"),
+                                None => format!("{v} GB · Vade's prompt cache, read back instead of read again"),
+                            },
                             _ => v.clone(),
                         }));
                     }
                 }
+                trim = d.kind == "spark" && seen.iter().find(|(k, _)| k == "prompts").zip(limit).is_some_and(|((_, v), l)| over_limit(v, l));
             }
             // Off: its header says so already.
             Some(Err(e)) if self.offline(d) || prep::no_answer(e) => {}
@@ -7041,6 +7073,9 @@ impl Stage {
             body = body.push(text(words).font(SANS).size(SMALL).color(rgb(pal.text, 1.0)));
         }
         body = body.push(Space::with_height(12)).push(list);
+        if trim {
+            body = body.push(Space::with_height(10)).push(act("Trim the saved prompts to Vade's limit", false, 1.0, pal, Some(Msg::TrimPrompts)));
+        }
         if d.kind == "storage" {
             let field = move |_: &Theme, status: text_input::Status| text_input::Style {
                 background: Background::Color(rgb(pal.bg, 0.72)),
@@ -7634,7 +7669,10 @@ impl Stage {
                 let s = self.ran.status.as_ref()?;
                 let count = |n: f64| if n >= 1e6 { format!("{:.2} M", n / 1e6) } else if n >= 1e3 { format!("{:.1} K", n / 1e3) } else { format!("{n:.0}") };
                 let gb = |b: f64| format!("{:.1} GB", b / 1e9);
-                let mut rows = vec![("now".to_string(), if s.active > 0 { format!("{} answer{} being written", s.active, if s.active == 1 { "" } else { "s" }) } else { "idle".into() })];
+                let now = if s.active > 0 { format!("{} answer{} being written", s.active, if s.active == 1 { "" } else { "s" }) } else { "idle".into() };
+                // The most it writes at once, as Vade says (0.4.2, one server): more wait their turn.
+                let now = if s.slots > 0 { format!("{now} · up to {} at once", s.slots) } else { now };
+                let mut rows = vec![("now".to_string(), now)];
                 // Each answer coming through Orbit's door, live.
                 for (i, (tokens, secs, tps, reading)) in s.streams.iter().enumerate() {
                     rows.push((format!("answer {}", i + 1), if *reading { format!("reading the question · {secs:.0} s") } else { format!("{tokens:.0} tokens · {tps:.0} tok/s · {secs:.0} s") }));
@@ -7944,6 +7982,11 @@ fn keep_ports(ports: &BTreeMap<String, String>) {
 
 fn silent(s: &engine::State) -> bool {
     matches!(s, engine::State::Failed(why) if why.starts_with("The app cannot"))
+}
+
+/// Whether a Spark's saved prompts (GB) are over Vade's limit for them (GB), as its look found both.
+fn over_limit(saved: &str, limit: &str) -> bool {
+    matches!((saved.parse::<u64>(), limit.parse::<u64>()), (Ok(s), Ok(l)) if s > l)
 }
 
 fn main() -> iced::Result {
