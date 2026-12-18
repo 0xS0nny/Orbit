@@ -37,6 +37,7 @@ mod uninstall;
 mod unlock;
 mod here;
 mod updates;
+mod web;
 mod switch_update;
 
 use devices::{Cables, Icon, Ring, Shape};
@@ -285,6 +286,8 @@ enum Msg {
     Bench,
     StoreFolder(String),
     Keeper(&'static str),
+    /// The device in the frame: its own web page in the browser (see `web`).
+    OpenWeb,
     /// The meter at the wall: "open" (the ways to connect one), "pair", "connect", "disconnect", "prompt".
     Meter(&'static str),
     MeterCode(String),
@@ -582,6 +585,9 @@ struct Stage {
     saved: prompts::Shared,
     saved_asked: Instant,
     saved_armed: Option<Instant>,
+    /// The tunnels to devices' web pages the app holds open, and what went wrong at the last one.
+    web: web::Tunnels,
+    web_said: web::Said,
     /// The speed the readout shows: it eases towards the measured one, it does not jump.
     shown_tps: f32,
     /// The head's unlock door, while its disk waits for the password (see `unlock`).
@@ -834,6 +840,8 @@ impl Stage {
             saved: Arc::new(Mutex::new(prompts::Saved::default())),
             saved_asked: Instant::now().checked_sub(Duration::from_secs(50)).unwrap_or_else(Instant::now),
             saved_armed: None,
+            web: web::Tunnels::default(),
+            web_said: Arc::new(Mutex::new(None)),
             shown_tps: 0.0,
             locked: None,
             locked_door: None,
@@ -2121,6 +2129,13 @@ impl Stage {
         if self.not_answering(d) || self.out_of_reach(d) {
             return icons.into();
         }
+        // Its own web page, where its look found one (a Spark's DGX Dashboard, a storage box's page).
+        if let Some(Ok(seen)) = &*self.looked.lock().unwrap() {
+            if let Some(p) = web::page(seen) {
+                let tip = if d.kind == "spark" && p.port == 11000 { "Open its DGX Dashboard in the browser".to_string() } else { format!("Open its page in the browser (port {})", p.port) };
+                icons = icons.push(icon(hover::GlyphKind::Web, false, tip, Some(Msg::OpenWeb)));
+            }
+        }
         if d.kind == "spark" && self.care.is_some() && self.cared.installed() {
             let c = &self.cared;
             let free = c.doing.is_none() && !c.looking;
@@ -3114,6 +3129,11 @@ impl Stage {
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Tick => {
+                // A device page that did not open says why, for a while.
+                let why = self.web_said.lock().unwrap().take();
+                if let Some(why) = why {
+                    self.passing(Some(why));
+                }
                 // Chat opened: the cursor goes into the line to type in, once it can take words.
                 if self.chat_focus && self.scene == Scene::Chat && matches!(&*self.line.lock().unwrap(), Some(Ok(_))) {
                     self.chat_focus = false;
@@ -3870,6 +3890,14 @@ impl Stage {
                 }
             }
             Msg::Remote(what) => self.remote_do(what),
+            Msg::OpenWeb => {
+                let seen = self.looked.lock().unwrap().as_ref().and_then(|l| l.as_ref().ok()).and_then(|s| web::page(s));
+                let d = self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.address == self.device).cloned());
+                if let (Some(p), Some(d)) = (seen, d) {
+                    let head = self.head();
+                    web::open(&mut self.web, &d, head.as_ref(), &p, &self.web_said);
+                }
+            }
             Msg::DevicePower(what) => {
                 let key = format!("power {what}");
                 let Some(d) = self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.address == self.device).cloned()) else { return Task::none() };
