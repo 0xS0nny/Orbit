@@ -55,6 +55,8 @@ pub struct Facts {
     pub writing: f32,
     /// Requests the engine is answering right now.
     pub answering: u32,
+    /// A model starts or stops: no device is restarted or powered off meanwhile (see `run::MOVING`).
+    pub moving: bool,
 }
 
 static QUIT: AtomicBool = AtomicBool::new(false);
@@ -134,9 +136,9 @@ pub fn status(f: &Facts) -> Value {
         "sparks": f.sparks.iter().map(|s| {
             // Short, as on the rack page: it fits beside the buttons in the panel.
             let fact = s.reading.as_ref().map(|r| format!("{:.0}/{:.0} GB · {:.0} °C · {:.0} W", r.used, r.total, r.heat, r.watts)).unwrap_or_default();
-            json!({ "name": s.name, "address": s.address, "state": s.state, "fact": fact, "can_power": s.power })
+            json!({ "name": s.name, "address": s.address, "state": s.state, "fact": fact, "can_power": s.power && !f.moving })
         }).collect::<Vec<_>>(),
-        "others": f.others.iter().map(|(n, k, a, p, st)| json!({ "name": n, "kind": k, "address": a, "can_power": p, "state": st })).collect::<Vec<_>>(),
+        "others": f.others.iter().map(|(n, k, a, p, st)| json!({ "name": n, "kind": k, "address": a, "can_power": *p && !f.moving, "state": st })).collect::<Vec<_>>(),
         "watts": watts, "memory_used": used, "memory_total": total,
         "locked": f.locked.clone().unwrap_or_default(),
     })
@@ -246,9 +248,11 @@ pub fn status_cmd() {
         return;
     };
     // The app is not open: one question to the head, nothing about each Spark.
-    let said = rack.device.iter().find(|d| d.address == rack.head).map(|head| output(&mut on_head(head, &crate::run::status_cmd()), None));
-    let v: Option<Value> = said.as_ref().and_then(|s| s.as_ref().ok()).and_then(|t| serde_json::from_str(t.trim()).ok());
-    let mut f = Facts { known: true, ..Facts::default() };
+    // Vade's status, then the start or stop of Orbit's that runs there (a last line of its own).
+    let said = rack.device.iter().find(|d| d.address == rack.head).map(|head| output(&mut on_head(head, &format!("{}; printf '%s\\n' \"$W\"", crate::run::status_cmd())), None));
+    let (vade, moving) = said.as_ref().and_then(|s| s.as_ref().ok()).map(|t| status_and_job(t)).unwrap_or_default();
+    let v: Option<Value> = serde_json::from_str(vade.trim()).ok();
+    let mut f = Facts { known: true, moving: !moving.trim().is_empty(), ..Facts::default() };
     if let Some(v) = &v {
         f.model = v["model"].as_str().unwrap_or("").to_string();
         f.phase = v["phase"].as_str().unwrap_or("").to_string();
@@ -304,6 +308,17 @@ pub fn power_cmd(address: &str, what: &str) -> i32 {
         eprintln!("Restart this computer from its own desktop.");
         return 1;
     }
+    // Not while a model starts or stops: Vade would keep its record of the run on a Spark that
+    // went off during it, and could not stop that run any more. (A head that does not answer
+    // runs nothing.)
+    if let Some(head) = rack::load().and_then(|r| r.device.iter().find(|h| h.address == r.head).cloned()) {
+        if let Ok(w) = output(&mut on_head(&head, crate::run::MOVING), None) {
+            if let Some(word) = moving_word(w.trim()) {
+                eprintln!("The model {word} on the rack: {} waits until that has ended.", d.name);
+                return 1;
+            }
+        }
+    }
     // As found last; a Spark's helper or a device not looked at yet is asked now.
     let way = crate::power::known().remove(&d.address).or_else(|| crate::power::look(&d, d.kind == "spark"));
     let Some(way) = way else {
@@ -340,7 +355,23 @@ pub fn shell_cmd(address: &str) -> i32 {
     }
 }
 
-/// `orbit-app --stop`: Vade's own stop, on the head.
+/// The head's answer to the bar's question: Vade's status, and on the last line the start or stop
+/// of Orbit's that runs there (empty when none does, and the status is empty during a stop).
+fn status_and_job(t: &str) -> (&str, &str) {
+    t.strip_suffix('\n').unwrap_or(t).rsplit_once('\n').unwrap_or(("", ""))
+}
+
+/// What `run::MOVING` said, in words: "is being started", "is being stopped", or none.
+pub fn moving_word(w: &str) -> Option<&'static str> {
+    match w {
+        "start" => Some("is being started"),
+        "stop" => Some("is being stopped"),
+        _ => None,
+    }
+}
+
+/// `orbit-app --stop`: Vade's own stop, on the head. It is marked there the way the app marks
+/// its own (`stop.pid`), so that nothing restarts or powers off a device while it runs.
 pub fn stop_cmd() -> i32 {
     let Some(rack) = rack::load() else {
         eprintln!("Orbit is not set up yet.");
@@ -350,7 +381,7 @@ pub fn stop_cmd() -> i32 {
         eprintln!("No device runs the rack.");
         return 1;
     };
-    match output(&mut on_head(head, "rm -f ~/.orbit-app/wanted; vade down 2>&1"), None) {
+    match output(&mut on_head(head, "rm -f ~/.orbit-app/wanted; mkdir -p ~/.orbit-app && echo $$ > ~/.orbit-app/stop.pid; vade down 2>&1"), None) {
         Ok(said) => {
             println!("{said}");
             0
@@ -400,12 +431,28 @@ pub fn listen() -> Option<Arc<Mutex<Vec<String>>>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn power_is_not_offered_while_a_model_starts_or_stops() {
+        assert_eq!(super::status_and_job("{\"phase\":\"running\"}\n\n"), ("{\"phase\":\"running\"}", ""));
+        assert_eq!(super::status_and_job("\nstop\n"), ("", "stop"));
+        assert_eq!(super::status_and_job("{\"phase\":\"loading\"}\nstart\n"), ("{\"phase\":\"loading\"}", "start"));
+        assert_eq!(super::moving_word("stop"), Some("is being stopped"));
+        assert_eq!(super::moving_word(""), None);
+        let spark = super::Spark { name: "a".into(), address: "10.0.0.2".into(), power: true, state: "", reading: None };
+        let mut f = super::Facts { known: true, sparks: vec![spark], others: vec![("nas".into(), "storage".into(), "10.0.0.9".into(), true, "here")], ..super::Facts::default() };
+        let can = |f: &super::Facts| { let v = super::status(f); (v["sparks"][0]["can_power"].as_bool(), v["others"][0]["can_power"].as_bool()) };
+        assert_eq!(can(&f), (Some(true), Some(true)));
+        f.moving = true;
+        assert_eq!(can(&f), (Some(false), Some(false)));
+    }
+
     use super::*;
     use crate::live::Reading;
 
     fn rack(model: &str, phase: &str, ready: bool) -> Facts {
         let spark = |name: &str, state| Spark { name: name.into(), address: String::new(), power: false, state, reading: Some(Reading { used: 30.0, total: 120.0, load: 50.0, heat: 40.0, watts: 20.0 }) };
-        Facts { locked: None, away: None, model: model.into(), phase: phase.into(), ready, trouble: false, known: true, sparks: vec![spark("a", "serving"), spark("b", "serving")], others: vec![("box".into(), "storage".into(), "10.0.0.3".into(), false, "here")], writing: 0.0, answering: 0 }
+        Facts { locked: None, away: None, model: model.into(), phase: phase.into(), ready, trouble: false, known: true, sparks: vec![spark("a", "serving"), spark("b", "serving")], others: vec![("box".into(), "storage".into(), "10.0.0.3".into(), false, "here")], writing: 0.0, answering: 0, moving: false }
     }
 
     #[test]
