@@ -2102,6 +2102,23 @@ impl Stage {
             || setup.iter().any(|n| n == address || n.rsplit_once('@').is_some_and(|(_, at)| at == address))
     }
 
+    /// A model starts or stops on the rack (Orbit's own start or stop, from here, the bar or an
+    /// earlier session): what it has ended as, for "… waits until the model has stopped".
+    /// No device is restarted or powered off meanwhile: a Spark turned off while Vade stops on it
+    /// keeps Vade's record of the run, and Vade cannot stop it any more after that.
+    fn moving(&self) -> Option<&'static str> {
+        let kinds = self.ran.running_jobs().map(|j| j.kind.as_str()).chain(self.ran.head_jobs.iter().map(|h| h.kind.as_str()));
+        let mut word = None;
+        for k in kinds {
+            match k {
+                "stop" => return Some("stopped"),
+                "start" => word = Some("started"),
+                _ => {}
+            }
+        }
+        word
+    }
+
     /// The devices whose waiting system updates the app can install (a Spark with its helper).
     /// A device's actions as icons for its page's header: cool mode and the screen's memory
     /// (switches, lit when on) and restart and power off (two clicks, lit when waiting).
@@ -2129,13 +2146,31 @@ impl Stage {
                 let small = mib <= 1024;
                 icons = icons.push(icon(hover::GlyphKind::Screen, small, if small { format!("Less memory kept for a screen ({mib} MiB): click for the default (at the next restart)") } else { format!("{mib} MiB kept for a screen: click to keep less (at the next restart)") }, free.then_some(Msg::Care(if small { "screen memory default" } else { "screen memory small" }))));
             }
-            icons = icons.push(icon(hover::GlyphKind::Restart, armed("restart"), "Restart (two clicks)".into(), free.then_some(Msg::Care("restart"))));
-            icons = icons.push(icon(hover::GlyphKind::Power, armed("power off"), "Power off (two clicks)".into(), free.then_some(Msg::Care("power off"))));
+            let still = self.moving().is_none();
+            icons = icons.push(icon(hover::GlyphKind::Restart, armed("restart"), self.power_tip("Restart"), (free && still).then_some(Msg::Care("restart"))));
+            icons = icons.push(icon(hover::GlyphKind::Power, armed("power off"), self.power_tip("Power off"), (free && still).then_some(Msg::Care("power off"))));
         } else if d.kind != "spark" && self.powered.contains(&d.address) {
-            icons = icons.push(icon(hover::GlyphKind::Restart, armed("power restart"), "Restart (two clicks)".into(), Some(Msg::DevicePower("restart"))));
-            icons = icons.push(icon(hover::GlyphKind::Power, armed("power off"), "Power off (two clicks)".into(), Some(Msg::DevicePower("off"))));
+            let still = self.moving().is_none();
+            icons = icons.push(icon(hover::GlyphKind::Restart, armed("power restart"), self.power_tip("Restart"), still.then_some(Msg::DevicePower("restart"))));
+            icons = icons.push(icon(hover::GlyphKind::Power, armed("power off"), self.power_tip("Power off"), still.then_some(Msg::DevicePower("off"))));
         }
         icons.into()
+    }
+
+    /// The tip of a restart or power off icon: two clicks, or why it waits.
+    fn power_tip(&self, what: &str) -> String {
+        match self.moving() {
+            Some(w) => format!("{what} waits until the model has {w}"),
+            None => format!("{what} (two clicks)"),
+        }
+    }
+
+    /// Restart or power off asked for while a model starts or stops: it waits, and says so.
+    fn power_waits(&mut self) -> bool {
+        let Some(w) = self.moving() else { return false };
+        self.armed = None;
+        self.passing(Some(format!("Restart and power off wait until the model has {w}: a device turned off before that leaves Vade unable to stop the model.")));
+        true
     }
 
     /// What the second click on one of a device's icons does.
@@ -2638,6 +2673,9 @@ impl Stage {
 
     /// Restarts Sparks that need it (second click), each through its helper, all at once.
     fn restart_sparks(&mut self, ip: String) {
+        if self.power_waits() {
+            return;
+        }
         let key = format!("restart {ip}");
         if self.armed.as_deref() != Some(key.as_str()) {
             self.armed = Some(key);
@@ -3871,6 +3909,9 @@ impl Stage {
             }
             Msg::Remote(what) => self.remote_do(what),
             Msg::DevicePower(what) => {
+                if what != "allow" && self.power_waits() {
+                    return Task::none();
+                }
                 let key = format!("power {what}");
                 let Some(d) = self.rack.as_ref().and_then(|r| r.device.iter().find(|d| d.address == self.device).cloned()) else { return Task::none() };
                 if what != "allow" && self.armed.as_deref() != Some(key.as_str()) {
@@ -4298,6 +4339,9 @@ impl Stage {
             }
             // Every care action runs on the second click.
             Msg::Care(what) => {
+                if matches!(what, "restart" | "power off") && self.power_waits() {
+                    return Task::none();
+                }
                 let switch = matches!(what, "cool on" | "cool off" | "screen memory small" | "screen memory default");
                 if !switch && self.armed.as_deref() != Some(what) {
                     self.armed = Some(what.into());
@@ -5850,7 +5894,7 @@ impl Stage {
         let status = self.ran.status.clone();
         let on = status.as_ref().is_some_and(|s| !s.model.is_empty() && s.phase != "stopped");
         let named = |d: &rack::Device| if d.name.is_empty() { d.address.clone() } else { d.name.clone() };
-        let mut f = bar::Facts { locked: self.locked_door.as_ref().and_then(|_| self.head()).map(|h| if h.name.is_empty() { h.address } else { h.name }), away: self.head().filter(|h| self.not_answering(h)).map(|h| if h.name.is_empty() { h.address } else { h.name }), known: status.is_some(), writing: if self.talked.busy { self.talked.per_second } else { 0.0 }, answering: status.as_ref().map_or(0, |s| s.active), ..bar::Facts::default() };
+        let mut f = bar::Facts { locked: self.locked_door.as_ref().and_then(|_| self.head()).map(|h| if h.name.is_empty() { h.address } else { h.name }), away: self.head().filter(|h| self.not_answering(h)).map(|h| if h.name.is_empty() { h.address } else { h.name }), known: status.is_some(), writing: if self.talked.busy { self.talked.per_second } else { 0.0 }, answering: status.as_ref().map_or(0, |s| s.active), moving: self.moving().is_some(), ..bar::Facts::default() };
         if let Some(s) = status {
             (f.model, f.ready, f.phase, f.trouble) = (s.model, s.ready, s.phase, !s.trouble.is_empty());
             // The app's own stop, before Vade says so itself.

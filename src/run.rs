@@ -459,6 +459,13 @@ fn refresh(shared: &Shared, c: &Ctx) {
     (v.status, v.setup, v.held, v.unasked, v.bytes, v.sources, v.checking) = (status, setup, held, unasked, bytes, sources, false);
 }
 
+/// Orbit's own start or stop that runs on the head (`start`, `stop`, or nothing), in `$W`.
+macro_rules! which_job {
+    () => {
+        r#"W=; L=; for f in ~/.orbit-app/start.pid ~/.orbit-app/stop.pid; do p=$(cat "$f" 2>/dev/null) && kill -0 "$p" 2>/dev/null && { W=$(basename "$f" .pid); L=${f%.pid}.log; }; done"#
+    };
+}
+
 /// Vade's status into `$S` on the head. With copies, `vade status` reaches each Spark under that
 /// Spark's lock; when another of Vade's operations holds one at that moment (another status
 /// question, say), Vade answers not ready with "Retry shortly", and it is asked once more after
@@ -468,10 +475,14 @@ fn refresh(shared: &Shared, c: &Ctx) {
 /// takes each Spark's lock, and a start that finds a Spark locked stops (Vade runs its operations
 /// one after the other). During a start the model is the one its launch plan names, loading;
 /// during a stop nothing is said (what was known stays).
-pub const ASK_STATUS: &str = r#"W=; L=; for f in ~/.orbit-app/start.pid ~/.orbit-app/stop.pid; do p=$(cat "$f" 2>/dev/null) && kill -0 "$p" 2>/dev/null && { W=$(basename "$f" .pid); L=${f%.pid}.log; }; done
-if [ "$W" = start ]; then M=$(sed -n 's/^Launch plan: \([A-Za-z0-9._-]*\).*/\1/p' "$L" 2>/dev/null | tail -1); S=; [ -n "$M" ] && S="{\"phase\":\"loading\",\"model\":\"$M\",\"ready\":false,\"endpoint\":\"\"}"
+pub const ASK_STATUS: &str = concat!(which_job!(), "\n", r#"if [ "$W" = start ]; then M=$(sed -n 's/^Launch plan: \([A-Za-z0-9._-]*\).*/\1/p' "$L" 2>/dev/null | tail -1); S=; [ -n "$M" ] && S="{\"phase\":\"loading\",\"model\":\"$M\",\"ready\":false,\"endpoint\":\"\"}"
 elif [ "$W" = stop ]; then S=
-else S=$(timeout 8 vade status --json 2>/dev/null); case "$S" in *"Retry shortly"*) sleep 2; S=$(timeout 8 vade status --json 2>/dev/null);; esac; fi"#;
+else S=$(timeout 8 vade status --json 2>/dev/null); case "$S" in *"Retry shortly"*) sleep 2; S=$(timeout 8 vade status --json 2>/dev/null);; esac; fi"#);
+
+/// Says on the head whether a start or a stop runs there: `start`, `stop`, or an empty line.
+/// A device is not restarted or powered off meanwhile: a Spark turned off while Vade stops or
+/// starts on it keeps Vade's record of the run, and Vade then cannot stop that run any more.
+pub const MOVING: &str = concat!(which_job!(), "\nprintf '%s\\n' \"$W\"");
 
 /// Vade's status, printed on the head (see `ASK_STATUS`).
 pub fn status_cmd() -> String {
@@ -1393,6 +1404,25 @@ fn store_copy_script(k: &Known, from: &Source, to: &Reach) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_start_or_stop_on_the_head_is_told_by_its_running_job() {
+        let home = std::env::temp_dir().join(format!("orbit-moving-{}", std::process::id()));
+        let jobs = home.join(".orbit-app");
+        std::fs::create_dir_all(&jobs).unwrap();
+        let ask = || String::from_utf8(std::process::Command::new("bash").arg("-c").arg(super::MOVING).env("HOME", &home).output().unwrap().stdout).unwrap();
+        assert_eq!(ask(), "\n");
+        // One that ended long ago (no such process) does not count.
+        std::fs::write(jobs.join("stop.pid"), "999999999").unwrap();
+        assert_eq!(ask(), "\n");
+        let mut alive = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        std::fs::write(jobs.join("stop.pid"), alive.id().to_string()).unwrap();
+        assert_eq!(ask(), "stop\n");
+        alive.kill().unwrap();
+        let _ = alive.wait();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     use super::*;
 
     #[test]
