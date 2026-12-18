@@ -407,6 +407,19 @@ pub(crate) fn switch_ask(d: &Device, what: &str) -> Result<String, String> {
     ask().or_else(|_| ask())
 }
 
+/// A switch's own web page (RouterOS WebFig), when it is turned on there: `web=PORT`, as the look
+/// of a device with a shell says it (see `web`). Nothing when it is off or the switch does not answer.
+const SWITCH_WEB: &str = r#"/ip service print terse where name="www" and disabled=no"#;
+
+fn switch_web_facts(text: &str) -> Vec<(String, String)> {
+    let port = text.split_whitespace().find_map(|w| w.strip_prefix("port=")).and_then(|p| p.trim().parse::<u16>().ok());
+    port.map(|p| vec![("web".to_string(), p.to_string())]).unwrap_or_default()
+}
+
+pub(crate) fn switch_web(d: &Device) -> Vec<(String, String)> {
+    switch_ask(d, SWITCH_WEB).map(|t| switch_web_facts(&t)).unwrap_or_default()
+}
+
 pub(crate) fn look(ip: &str, user: &str) -> Result<Vec<(String, String)>, String> {
     let said = output(ssh(ip, user).arg(LOOK), None)?;
     Ok(said.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.trim().to_string())).collect())
@@ -719,6 +732,14 @@ pub fn login(shared: &Shared, user: String, password: String, only: Option<&str>
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_switch_has_a_web_page_while_webfig_is_on() {
+        let on = "0 name=www port=80 proto=tcp available-from=10.0.0.2/32 vrf=main max-sessions=20\r\n\r\n";
+        assert_eq!(super::switch_web_facts(on), vec![("web".to_string(), "80".to_string())]);
+        assert_eq!(super::switch_web_facts("\r\n"), vec![]);
+    }
+
     use super::*;
 
     #[test]

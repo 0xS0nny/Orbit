@@ -2149,7 +2149,11 @@ impl Stage {
         // Its own web page, where its look found one (a Spark's DGX Dashboard, a storage box's page).
         if let Some(Ok(seen)) = &*self.looked.lock().unwrap() {
             if let Some(p) = web::page(seen) {
-                let tip = if d.kind == "spark" && p.port == 11000 { "Open its DGX Dashboard in the browser".to_string() } else { format!("Open its page in the browser (port {})", p.port) };
+                let tip = match (d.kind.as_str(), p.port) {
+                    ("spark", 11000) => "Open its DGX Dashboard in the browser".to_string(),
+                    ("switch", _) => "Open its WebFig in the browser".to_string(),
+                    _ => format!("Open its page in the browser (port {})", p.port),
+                };
                 icons = icons.push(icon(hover::GlyphKind::Web, false, tip, Some(Msg::OpenWeb)));
             }
         }
@@ -3091,6 +3095,10 @@ impl Stage {
         if !d.this && d.kind != "switch" && !d.user.is_empty() {
             let out = self.looked.clone();
             std::thread::spawn(move || *out.lock().unwrap() = Some(prep::look(&d.address, &d.user)));
+        } else if d.kind == "switch" && (!d.own.is_empty() || !d.user.is_empty()) {
+            // A switch is asked only whether its own web page is on (its facts are shown otherwise).
+            let out = self.looked.clone();
+            std::thread::spawn(move || *out.lock().unwrap() = Some(Ok(prep::switch_web(&d))));
         }
         self.zones();
         self.stir();
