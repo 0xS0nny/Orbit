@@ -334,6 +334,7 @@ pub enum GlyphKind {
     Screen,
     Restart,
     Power,
+    Web,
 }
 
 pub struct Glyph {
@@ -390,6 +391,18 @@ impl<M> canvas::Program<M> for Glyph {
                         }
                     }
                 }
+            }
+            GlyphKind::Web => {
+                // A globe: its rim, one meridian and the equator.
+                f.stroke(&arc(0.0, 360.0, 7.0), stroke);
+                f.stroke(&Path::new(|b| {
+                    for i in 0..=24 {
+                        let a = (i as f32 * 15.0).to_radians();
+                        let p = Point::new(c.x + 3.2 * a.cos(), c.y + 7.0 * a.sin());
+                        if i == 0 { b.move_to(p) } else { b.line_to(p) }
+                    }
+                }), stroke);
+                f.stroke(&Path::line(Point::new(c.x - 7.0, c.y), Point::new(c.x + 7.0, c.y)), stroke);
             }
             GlyphKind::Screen => {
                 // A screen on its stand.

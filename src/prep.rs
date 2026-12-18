@@ -336,7 +336,20 @@ pub(crate) fn close_all() {
 }
 
 /// What is read from a device once the key works. It changes nothing there.
-pub(crate) const LOOK: &str = r#"
+/// Which known web page listens on the device (see `web`): the first of NVIDIA's DGX Dashboard
+/// (a Spark), UGREEN's UGOS (its port 80 forwards to it), Synology's DSM, and a plain one on port
+/// 80. `web=PORT` when the network reaches it, `web=local:PORT` when only the device itself does.
+macro_rules! web_look {
+    () => {
+        r#"w=$(ss -Hltn 2>/dev/null | awk '{print $4}'); for p in 11000 9999 5000 80; do a=$(printf '%s\n' "$w" | grep -E ":$p\$"); [ -n "$a" ] || continue; if printf '%s\n' "$a" | grep -qvE '^(127\.|\[::1\])'; then echo "web=$p"; else echo "web=local:$p"; fi; break; done
+"#
+    };
+}
+
+#[cfg(test)]
+pub(crate) const WEB_LOOK: &str = web_look!();
+
+pub(crate) const LOOK: &str = concat!(r#"
 echo "host=$(hostname)"; echo "machine=$(uname -m)"
 t=$(tailscale ip -4 2>/dev/null | head -1); [ -n "$t" ] && echo "tailscale=$t"
 echo "system=$(. /etc/os-release 2>/dev/null; echo "$PRETTY_NAME")"
@@ -346,12 +359,12 @@ echo "chassis=$(cat /sys/class/dmi/id/chassis_type 2>/dev/null)"; ls /sys/class/
 command -v nvidia-smi >/dev/null 2>&1 && echo "gpu=$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -1)"
 command -v nvidia-smi >/dev/null 2>&1 && echo "busy=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | grep -c .)"
 echo "disk=$(df -BG --output=avail "$HOME" 2>/dev/null | tail -1 | tr -dc 0-9)"
-# Vade's prompt cache (0.4.2 on: Vade's own count, and the limit it keeps it to), else its folder's size.
+"#, web_look!(), r#"# Vade's prompt cache (0.4.2 on: Vade's own count, and the limit it keeps it to), else its folder's size.
 # The last line: a device without saved prompts still ends the look well (its exit is the look's).
 c=""; for b in "$HOME/.local/bin/vade" "$HOME/.vade/bin/vade"; do [ -x "$b" ] && { c=$("$b" cache status --json 2>/dev/null | tr -d '\n'); break; }; done
 t=$(printf '%s' "$c" | grep -o '"total_bytes": *[0-9]*' | head -1 | tr -dc 0-9); l=$(printf '%s' "$c" | grep -o '"budget_bytes": *[0-9]*' | head -1 | tr -dc 0-9)
 p="$HOME/.vade/cache/prefix"; if [ -n "$t" ]; then echo "prompts=$((t / 1073741824))"; [ -n "$l" ] && echo "prompts_limit=$((l / 1073741824))"; true; elif [ -d "$p" ]; then echo "prompts=$(du -s -BG "$p" 2>/dev/null | cut -f1 | tr -dc 0-9)"; fi
-"#;
+"#);
 
 /// What a switch is asked (MikroTik RouterOS), and what its answer says.
 const SWITCH_LOOK: &str = "/system resource print";
