@@ -77,6 +77,17 @@ tool can use the model; it keeps running while the app is closed or this compute
 This is set on the head, for every tool. How this computer itself reaches the rack is its own choice, in
 Setup › Network.
 
+### The rack at this computer's own address
+
+On a computer that is not the head, Orbit keeps the rack's model at `http://127.0.0.1:18080/v1`, the
+address Vade itself uses on the head. A user service (`~/.config/systemd/user/orbit-app-rack.service`,
+no root) holds an SSH tunnel with the app's own key to the door on the head, to its side for the head's
+own programs, which asks no key. The app puts it up while it runs and takes it away where this computer
+is the head; the way to the head is chosen anew at each connection, so it follows the computer from home
+to away. A tool set up for a model server of its own finds the rack there with no key and no model name:
+in Hermes, a custom endpoint `http://127.0.0.1:18080/v1` with the model left blank asks at each new
+session which model runs, and finds none while none does.
+
 ## Network
 
 **Setup › Network** shows how this computer reaches the rack right now, what it sees of **Local** (its own
@@ -138,7 +149,7 @@ Everything that changes a device runs only when you ask, most of it on a second 
 
 | Where | What |
 |---|---|
-| This computer | `~/.config/orbit-app/`: the rack file `rack.toml`, the app's own SSH key, its list of trusted devices |
+| This computer | `~/.config/orbit-app/`: the rack file `rack.toml`, the app's own SSH key, its list of trusted devices. Where it is not the head: the service `~/.config/systemd/user/orbit-app-rack.service` (the rack's model at 127.0.0.1:18080, see Remote access) |
 | Each prepared device | One line in `~/.ssh/authorized_keys` (the app's key) |
 | The head | Its own SSH key if it has none, known-hosts lines for the Sparks, and `~/.orbit-app/` (scripts and logs of long commands, benchmark tables). On a head that is not a Spark: Vade's build in `~/.vade`. If you install the keeper: `~/.orbit-app/keeper.sh`, its history, and the service `~/.config/systemd/user/orbit-app-keeper.service` |
 | Each Spark | The head's key in `~/.ssh/authorized_keys`; what Vade's installer and Vade itself write; weights under `~/models`. For copies over the cables (Vade's `vade stage`, run on the Spark that has the model): on that Spark a key of its own if it had none (`~/.ssh/id_ed25519`), the others' host keys in `~/.ssh/known_hosts` and Vade's setup for the copy in `~/.orbit-app/stage.conf`; on the others its key in `~/.ssh/authorized_keys` (lines marked `orbit-app-spark-trust`, taken away by the uninstall). If you install the helper (your sudo password, once): `/usr/local/sbin/orbit-app-helper`, `/etc/sudoers.d/orbit-app`, `/etc/systemd/system/orbit-app-gpu-clock.service` |
@@ -170,7 +181,7 @@ leaves nothing of its own behind. It says first what goes where and what stays, 
    Omarchy's icon styles, `~/.config/omarchy/icons/<style>/orbit-app.svg.tpl`), the bar widget and its
    place on the bar, the Agents panel's record and Orbit's mark there, `~/.config/orbit-app` (the rack file,
    the app's key, its trusted devices), what it keeps in `$XDG_RUNTIME_DIR` and its open SSH connections,
-   and the `orbit-app` package where sudo needs no password (else the command is said). The window closes;
+   the service that keeps the rack's model at 127.0.0.1:18080 here, and the `orbit-app` package where sudo needs no password (else the command is said). The window closes;
    a script started apart from it waits for it, removes all of that and itself, and says so on the desktop.
 
 **Stays:** Vade (`~/.vade`, `~/.config/vade`) and what it runs — a model that runs keeps running, Orbit
