@@ -36,6 +36,7 @@ mod term;
 mod uninstall;
 mod unlock;
 mod here;
+mod localhost;
 mod updates;
 mod web;
 mod switch_update;
@@ -3248,6 +3249,8 @@ impl Stage {
                 // The head's door is kept this app's own (one from an older Orbit is put up anew).
                 if self.rack.is_some() && self.door_checked.elapsed() > Duration::from_secs(60) {
                     self.door_checked = Instant::now();
+                    // The rack's model at this computer's own address (a computer that is not the head).
+                    localhost::keep_up(self.rack.as_ref());
                     if let Some(head) = self.head() {
                         remote::keep_current(&head);
                     }
@@ -8239,6 +8242,8 @@ fn main() -> iced::Result {
         Some("unlock" | "--unlock") => std::process::exit(unlock::unlock_cmd()),
         // Orbit taken out again: the rack's devices first, then this computer (Setup → Devices → Remove Orbit in the app).
         Some("uninstall" | "--uninstall") => std::process::exit(uninstall::cli(&args[1..])),
+        // The service that keeps the rack's model at 127.0.0.1:18080 here (see `localhost`).
+        Some("--rack-here") => std::process::exit(localhost::run()),
         Some("--power") => std::process::exit(bar::power_cmd(args.get(1).map_or("", String::as_str), args.get(2).map_or("", String::as_str))),
         Some("--shell") => std::process::exit(bar::shell_cmd(args.get(1).map_or("", String::as_str))),
         None if bar::forward("open") => return Ok(()),

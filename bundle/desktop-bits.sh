@@ -137,6 +137,13 @@ orbit_app_remove_here() {
   [ -d "$PLUGINS/orbit-app.bar" ] && echo "removed $PLUGINS/orbit-app.bar (the bar widget)"
   desktop_bits_remove
   old_name_remove
+  # The rack's model at 127.0.0.1:18080 here (a computer that is not the head): its service goes before its tunnel ends.
+  OU="$OC/systemd/user/orbit-app-rack.service"
+  if [ -f "$OU" ]; then
+    systemctl --user disable --now orbit-app-rack.service >/dev/null 2>&1
+    rm -f -- "$OU" && echo "removed $OU (the rack's model at 127.0.0.1:18080 here)"
+    systemctl --user daemon-reload >/dev/null 2>&1
+  fi
   # Programs still holding the app's key (a chat's tunnel, a shared connection that waits) end now.
   if [ -f "$OC/orbit-app/id_ed25519" ]; then
     for p in $(pgrep -u "$(id -u)" -f -- "$OC/orbit-app/id_ed25519" 2>/dev/null); do kill "$p" 2>/dev/null; done

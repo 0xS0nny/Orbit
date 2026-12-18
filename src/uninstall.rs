@@ -228,12 +228,13 @@ pub const STAYS: [&str; 5] = [
 ];
 
 /// What goes from this computer.
-pub const HERE_GOES: [&str; 6] = [
+pub const HERE_GOES: [&str; 7] = [
     "the program and the `orbit` link (~/.local/bin), its launcher entry and icon",
     "the bar widget (~/.config/omarchy/plugins/orbit-app.bar) and its place on the bar",
     "the Agents panel's record, and Orbit's mark there",
     "~/.config/orbit-app: the rack file, the app's own SSH key, the devices it trusts",
     "what it keeps while it runs (in $XDG_RUNTIME_DIR) and its open SSH connections",
+    "the service that keeps the rack's model at 127.0.0.1:18080 here (orbit-app-rack.service)",
     "the orbit-app package, if one is installed (only where sudo asks no password; otherwise the command is shown)",
 ];
 
