@@ -292,7 +292,10 @@ pub fn this_can_run() -> bool {
 /// Whether this computer already drives Sparks with Vade (it has a controller setup of Vade's).
 /// Asked while the window waits: a login shell or a `vade` that hangs counts as no after five seconds.
 pub fn vade_runs_from_here() -> bool {
+    #[cfg(target_os = "linux")]
     let out = std::process::Command::new("timeout").args(["5", "bash", "-lc", "vade config --json 2>/dev/null"]).output();
+    #[cfg(not(target_os = "linux"))]
+    let out = std::process::Command::new("bash").args(["-lc", "vade config --json 2>/dev/null"]).output();
     out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("\"setup\":\"controller\""))
 }
 

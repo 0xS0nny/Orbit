@@ -69,8 +69,57 @@ fn run(cmd: &str, args: &[&str]) -> Option<(bool, String)> {
     Some((out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned()))
 }
 
+/// The prefix length of a netmask, as hex (`0xffffff00`) or dotted (`255.255.255.0`).
+#[cfg(target_os = "macos")]
+fn netmask_bits(mask: &str) -> u8 {
+    if let Some(hex) = mask.strip_prefix("0x") {
+        u32::from_str_radix(hex, 16).map(|m| m.count_ones() as u8).unwrap_or(24)
+    } else {
+        mask.split('.').filter_map(|o| o.parse::<u8>().ok()).map(|o| o.count_ones() as u8).sum()
+    }
+}
+
+/// This computer's local networks as (`a.b.c`, own address), from `ifconfig`, and every
+/// address it has there (cable and Wi-Fi in the same network are one computer).
+#[cfg(target_os = "macos")]
+fn networks() -> (Vec<(String, String)>, BTreeSet<String>) {
+    let mut all = BTreeSet::new();
+    let Some((_, text)) = run("ifconfig", &[]) else { return (vec![], all) };
+    let mut out: Vec<(String, String)> = vec![];
+    let mut card = String::new();
+    for line in text.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            card = line.split(':').next().unwrap_or("").to_string();
+            continue;
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let Some(i) = words.iter().position(|w| *w == "inet") else { continue };
+        // Tunnels and container bridges are not the rack's network.
+        if ["tailscale", "docker", "br-", "veth", "virbr", "wg", "tun", "zt", "utun", "bridge", "awdl", "llw", "lo", "gif", "stf"].iter().any(|p| card.starts_with(p)) {
+            continue;
+        }
+        let Some(ip) = words.get(i + 1) else { continue };
+        let bits = words.iter().position(|w| *w == "netmask").and_then(|j| words.get(j + 1)).map(|m| netmask_bits(m)).unwrap_or(24);
+        if bits < 16 {
+            continue;
+        }
+        let parts: Vec<&str> = ip.split('.').collect();
+        if parts.len() != 4 {
+            continue;
+        }
+        // A larger network is looked through only around this computer's own address.
+        let prefix = parts[..3].join(".");
+        all.insert(ip.to_string());
+        if !out.iter().any(|(p, _)| *p == prefix) {
+            out.push((prefix, ip.to_string()));
+        }
+    }
+    (out, all)
+}
+
 /// This computer's local networks as (`a.b.c`, own address), from `ip -4 -o addr`, and every
 /// address it has there (cable and Wi-Fi in the same network are one computer).
+#[cfg(not(target_os = "macos"))]
 fn networks() -> (Vec<(String, String)>, BTreeSet<String>) {
     let mut all = BTreeSet::new();
     let Some((_, text)) = run("ip", &["-4", "-o", "addr", "show", "scope", "global"]) else { return (vec![], all) };
@@ -97,6 +146,24 @@ fn networks() -> (Vec<(String, String)>, BTreeSet<String>) {
     (out, all)
 }
 
+#[cfg(target_os = "macos")]
+fn own_mac(ip: &str) -> String {
+    let text = run("ifconfig", &[]).map(|r| r.1).unwrap_or_default();
+    let mut card = String::new();
+    for line in text.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            card = line.split(':').next().unwrap_or("").to_string();
+            continue;
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.first() == Some(&"inet") && words.get(1) == Some(&ip) {
+            return run("ifconfig", &[&card]).map(|r| r.1).and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("ether ").map(|m| m.trim().to_lowercase()))).unwrap_or_default();
+        }
+    }
+    String::new()
+}
+
+#[cfg(not(target_os = "macos"))]
 fn own_mac(ip: &str) -> String {
     let text = run("ip", &["-4", "-o", "addr", "show"]).map(|r| r.1).unwrap_or_default();
     let card = text.lines().find(|l| l.split_whitespace().any(|w| w.split('/').next() == Some(ip))).and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
@@ -105,6 +172,15 @@ fn own_mac(ip: &str) -> String {
 
 /// The network card the neighbour table has for an address, and whether that entry is fresh:
 /// an old entry (STALE) can outlive a device that left or changed its address.
+#[cfg(target_os = "macos")]
+fn mac_of(ip: &str) -> (String, bool) {
+    let text = run("arp", &["-n", ip]).map(|r| r.1).unwrap_or_default();
+    // `? (192.168.178.47) at 4c:bb:47:… on en0 ifscope [ethernet]`, or `(incomplete)`.
+    let mac = text.split(" at ").nth(1).and_then(|r| r.split_whitespace().next()).filter(|m| *m != "(incomplete)").unwrap_or("").to_lowercase();
+    (mac.clone(), !mac.is_empty())
+}
+
+#[cfg(not(target_os = "macos"))]
 fn mac_of(ip: &str) -> (String, bool) {
     let text = run("ip", &["-4", "neigh", "show", ip]).map(|r| r.1).unwrap_or_default();
     let line = text.lines().find(|l| l.contains("lladdr") && !l.contains("FAILED") && !l.contains("INCOMPLETE")).unwrap_or("");
@@ -166,6 +242,16 @@ fn run_for(cmd: &str, args: &[&str], ms: u64) -> String {
     text
 }
 
+#[cfg(target_os = "macos")]
+fn name_of(ip: &str) -> String {
+    // `dscacheutil -q host -a ip_address 192.168.178.47` → `name: magen.fritz.box`
+    let text = run_for("dscacheutil", &["-q", "host", "-a", "ip_address", ip], 1500);
+    let name = text.lines().find_map(|l| l.trim().strip_prefix("name:")).map(|n| n.trim()).unwrap_or("");
+    // Home routers add their own ending; the short name is what people know.
+    name.split('.').next().unwrap_or("").to_string()
+}
+
+#[cfg(not(target_os = "macos"))]
 fn name_of(ip: &str) -> String {
     let text = run_for("getent", &["hosts", ip], 1500);
     let name = text.split_whitespace().nth(1).unwrap_or("");
@@ -235,7 +321,11 @@ pub fn start() -> Arc<Mutex<Scan>> {
                         out.lock().unwrap().done += 1;
                         continue;
                     }
-                    let answered = own.contains(ip) || run("ping", &["-c", "1", "-W", "1", ip]).is_some_and(|r| r.0);
+                    #[cfg(target_os = "macos")]
+                    let ping_args = ["-c", "1", "-W", "1000", ip.as_str()];
+                    #[cfg(not(target_os = "macos"))]
+                    let ping_args = ["-c", "1", "-W", "1", ip.as_str()];
+                    let answered = own.contains(ip) || run("ping", &ping_args).is_some_and(|r| r.0);
                     // Some devices never answer a ping but do show their network card.
                     let (mac, fresh) = if own.contains(ip) { (String::new(), false) } else { mac_of(ip) };
                     if answered || (fresh && !mac.is_empty()) {

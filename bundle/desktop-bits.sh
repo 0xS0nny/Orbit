@@ -118,6 +118,22 @@ orbit_app_remove_here() {
     fi
     return 0
   fi
+  if [ "$(uname)" = Darwin ]; then
+    # macOS: the app bundle, the command links, the settings and key, the runtime files.
+    OB="$HOME/.local/bin"; OC="${XDG_CONFIG_HOME:-$HOME/.config}"; ostay=0
+    APP="$HOME/Applications/Orbit.app"
+    # An open window closes first (it would write its files again).
+    for b in "$APP/Contents/MacOS/orbit-app" "$OB/orbit-app"; do
+      [ -x "$b" ] && "$b" --quit >/dev/null 2>&1 && { i=0; while [ -S "${TMPDIR:-/tmp}/orbit-app.sock" ] && [ $i -lt 40 ]; do sleep 0.25; i=$((i + 1)); done; break; }
+    done
+    [ -d "$HOME/Applications/Orbit.app" ] && rm -rf -- "$HOME/Applications/Orbit.app" && echo "removed $HOME/Applications/Orbit.app"
+    for f in "$OB/orbit-app" "$OB/orbit-app.new"; do [ -e "$f" ] && rm -f "$f" && echo "removed $f"; done
+    [ -L "$OB/orbit" ] && [ "$(readlink "$OB/orbit")" = orbit-app ] && rm -f "$OB/orbit" && echo "removed $OB/orbit (the short name)"
+    [ -d "$OC/orbit-app" ] && rm -rf -- "$OC/orbit-app" && echo "removed $OC/orbit-app (the rack file and the app's key)"
+    rm -f "${TMPDIR:-/tmp}/orbit-app.sock" "${TMPDIR:-/tmp}/orbit-app/status.json" 2>/dev/null
+    rmdir "${TMPDIR:-/tmp}/orbit-app" 2>/dev/null
+    return 0
+  fi
   # An open window closes first (it would write its files again).
   if [ -n "$OR" ] && [ -S "$OR/orbit-app.sock" ]; then
     for b in "$OB/orbit-app" /usr/bin/orbit-app; do

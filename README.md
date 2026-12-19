@@ -41,17 +41,24 @@ its parts out again. See [the guide](docs/guide.md) for what it does, what it ch
 Three steps, no sudo:
 
 1. **Download** the package for your computer from the [latest release](https://github.com/0xS0nny/orbit/releases/latest):
-   `orbit-app-x86_64.tar.gz` for most PCs and laptops, `orbit-app-aarch64.tar.gz` for ARM (a Spark, a Mac with Linux).
+   `orbit-app-x86_64.tar.gz` for most PCs and laptops, `orbit-app-aarch64.tar.gz` for ARM (a Spark, a Mac with Linux),
+   `orbit-app-arm64.tar.gz` for a Mac (Apple Silicon).
 2. **Install** it:
    ```sh
    tar -xzf orbit-app-x86_64.tar.gz
    ./orbit-app-x86_64/install.sh
    ```
-3. **Start** it with `orbit` (or from your app launcher). On the first start it searches your network and walks
-   you through the setup with buttons.
+   On a Mac:
+   ```sh
+   tar -xzf orbit-app-arm64.tar.gz
+   ./orbit-app-arm64/install.sh
+   ```
+3. **Start** it with `orbit` (or from your app launcher; on a Mac, from `~/Applications/Orbit.app`). On the first
+   start it searches your network and walks you through the setup with buttons.
 
-It installs into your home (`~/.local/bin`), needs no sudo, and updates itself from the releases here.
-Needs Linux with Wayland or X11 and `ssh`, `ping`, `ip` and `curl`.
+It installs into your home (`~/.local/bin`, on a Mac `~/Applications/Orbit.app` and `~/.local/bin`), needs no sudo,
+and updates itself from the releases here.
+Needs Linux with Wayland or X11 and `ssh`, `ping`, `ip` and `curl` — or macOS 12+ on Apple Silicon.
 
 ## Build
 

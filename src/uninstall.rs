@@ -349,7 +349,7 @@ pub fn rack(rack: &Rack, password: String) -> Shared {
 /// everything of Orbit's here, says so on the desktop, and removes itself.
 pub fn here_script(pid: Option<u32>) -> String {
     // A window that has ended but was not yet collected by whoever started it counts as closed (state Z).
-    let wait = pid.map(|p| format!("i=0; while kill -0 {p} 2>/dev/null && [ \"$(sed 's/.*) //' /proc/{p}/stat 2>/dev/null | cut -c1)\" != Z ] && [ $i -lt 300 ]; do sleep 0.2; i=$((i + 1)); done\n")).unwrap_or_default();
+    let wait = pid.map(|p| format!("i=0; while kill -0 {p} 2>/dev/null && [ \"$(ps -p {p} -o stat= 2>/dev/null | cut -c1)\" != Z ] && [ $i -lt 300 ]; do sleep 0.2; i=$((i + 1)); done\n")).unwrap_or_default();
     format!(
         r#"{HERE}
 {wait}said=$(orbit_app_remove_here 2>&1); rc=$?
@@ -489,7 +489,7 @@ mod tests {
         // Every rm -rf names a fixed place, never a bare variable.
         for s in [USER, HERE] {
             for l in s.lines().filter(|l| l.contains("rm -rf")) {
-                assert!(l.contains("rm -rf -- \"$d\"") || l.contains("rm -rf -- \"$OC/") || l.contains("rm -rf -- \"$s\"") || l.contains("rm -rf \"$PLUGINS/"), "{l}");
+                assert!(l.contains("rm -rf -- \"$d\"") || l.contains("rm -rf -- \"$OC/") || l.contains("rm -rf -- \"$s\"") || l.contains("rm -rf \"$PLUGINS/") || l.contains("rm -rf -- \"$HOME/Applications/Orbit.app\""), "{l}");
             }
         }
         // The hand commands quote the scripts so that they survive a terminal.
@@ -524,6 +524,8 @@ mod tests {
     /// The app's last step, run against a made-up home (every place it touches is under a temporary
     /// folder; sudo, pacman, omarchy and ssh are stand-ins): it waits for the window, removes Orbit's
     /// files and leaves the owner's, and removes itself.
+    // The scripts under test run on Linux (the head, the Sparks) and use GNU tools.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_last_step_waits_for_the_window_then_cleans_up_and_goes() {
         let t = std::env::temp_dir().join(format!("orbit-app-uninstall-test-{}", std::process::id()));
