@@ -133,10 +133,27 @@ fn rate(mbps: f32) -> String {
     }
 }
 
+/// The tailscale command on this computer: on PATH, or where the macOS app keeps it
+/// (a GUI app gets a minimal PATH without /usr/local/bin).
+pub(crate) fn tailscale_bin() -> Option<String> {
+    if run("sh", &["-c", "command -v tailscale"]).is_some() {
+        return Some("tailscale".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    for p in ["/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"] {
+        if std::path::Path::new(p).is_file() {
+            return Some(p.to_string());
+        }
+    }
+    None
+}
+
 /// Tailscale's own view, from `tailscale status --json`.
 fn tail(head_tailscale: &str) -> Tail {
-    let mut t = Tail { installed: run("sh", &["-c", "command -v tailscale"]).is_some(), ..Tail::default() };
-    let Some(v) = run("tailscale", &["status", "--json"]).and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) else { return t };
+    let bin = tailscale_bin();
+    let mut t = Tail { installed: bin.is_some(), ..Tail::default() };
+    let Some(bin) = bin else { return t };
+    let Some(v) = run(&bin, &["status", "--json"]).and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) else { return t };
     t.running = v["BackendState"].as_str() == Some("Running");
     let first_ip = |p: &serde_json::Value| p["TailscaleIPs"].as_array().and_then(|a| a.iter().filter_map(|x| x.as_str()).find(|x| x.contains('.'))).unwrap_or("").to_string();
     let dns = |p: &serde_json::Value| p["DNSName"].as_str().unwrap_or("").trim_end_matches('.').to_string();

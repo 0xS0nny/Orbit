@@ -301,7 +301,8 @@ pub fn vade_runs_from_here() -> bool {
 
 /// This computer's Tailscale address, when Tailscale is up here.
 pub fn tailscale_here() -> Option<String> {
-    let out = std::process::Command::new("tailscale").args(["ip", "-4"]).output().ok()?;
+    let bin = crate::net::tailscale_bin()?;
+    let out = std::process::Command::new(&bin).args(["ip", "-4"]).output().ok()?;
     let ip = String::from_utf8_lossy(&out.stdout).lines().next()?.trim().to_string();
     (out.status.success() && !ip.is_empty()).then_some(ip)
 }
