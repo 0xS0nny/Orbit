@@ -14,12 +14,14 @@ NAME=orbit-app-arm64
 APP="$D/$NAME/Orbit.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 install -m 755 target/release/orbit-app "$APP/Contents/MacOS/orbit-app"
-# The icon: the SVG rasterized at 1024 where Quick Look can, else the 256 px PNG upscaled.
+# The icon: the SVG rasterized at 1024 with resvg (keeps the transparency; Quick Look would
+# put it on a white canvas), else the 256 px PNG upscaled.
 ICONSET="$D/Orbit.iconset"; mkdir -p "$ICONSET"
-if qlmanage -t -s 1024 -o "$D" bundle/orbit-app.svg >/dev/null 2>&1 && [ -f "$D/orbit-app.svg.png" ]; then
-  SRC="$D/orbit-app.svg.png"
+SRC="$D/orbit-app-1024.png"
+if command -v resvg >/dev/null 2>&1; then
+  resvg -w 1024 bundle/orbit-app.svg "$SRC"
 else
-  SRC="$D/orbit-app-1024.png"; sips -z 1024 1024 bundle/orbit-app.png --out "$SRC" >/dev/null
+  sips -z 1024 1024 bundle/orbit-app.png --out "$SRC" >/dev/null
 fi
 for size in 16 32 64 128 256 512; do
   sips -z $size $size "$SRC" --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
