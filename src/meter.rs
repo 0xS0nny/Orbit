@@ -257,6 +257,8 @@ mod tests {
         assert!(unit.contains("Description=Orbit app: the rack's power at the wall") && unit.contains("ExecStart=/usr/bin/node %h/.orbit-app/meter/meter.mjs run"), "{unit}");
     }
 
+    // The scripts under test run on Linux (the head, the Sparks) and use GNU tools.
+    #[cfg(target_os = "linux")]
     #[test]
     fn node_is_installed_only_where_it_is_missing() {
         // A fake download place (file://) with one fake build and its checksum: no network.

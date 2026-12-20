@@ -8,6 +8,7 @@
 
 use crate::rack::{self, Device, Way};
 use std::net::{TcpListener, TcpStream};
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -97,6 +98,7 @@ pub fn open(tunnels: &mut Tunnels, d: &Device, head: Option<&Device>, p: &Page, 
     };
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     // SAFETY: prctl only sets a flag of the new process, between fork and exec.
+    #[cfg(target_os = "linux")]
     unsafe {
         cmd.pre_exec(|| {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
@@ -127,7 +129,11 @@ pub fn open(tunnels: &mut Tunnels, d: &Device, head: Option<&Device>, p: &Page, 
 
 /// The desktop's browser, at this address.
 fn browse(url: &str, said: &Said) {
-    if Command::new("xdg-open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_err() {
+    #[cfg(target_os = "macos")]
+    let opener = "open";
+    #[cfg(not(target_os = "macos"))]
+    let opener = "xdg-open";
+    if Command::new(opener).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_err() {
         *said.lock().unwrap() = Some(format!("No browser could be opened: {url}"));
     }
 }

@@ -63,14 +63,75 @@ pub struct Scan {
 pub(crate) const SPARK_MAC: &str = "4c:bb:47";
 /// Makers of storage boxes, by the start of their network cards' addresses.
 const STORAGE_MACS: [(&str, &str); 6] = [("6c:1f:f7", "UGREEN"), ("00:11:32", "Synology"), ("90:09:d0", "Synology"), ("24:5e:be", "QNAP"), ("00:08:9b", "QNAP"), ("00:50:43", "QNAP")];
+/// MikroTik's network cards (Routerboard.com, IEEE registry): a switch or router of theirs,
+/// even where its SSH is not reachable from here (it answers a ping, and its card says who made it).
+const MIKROTIK_MACS: [&str; 23] = ["00:0c:42", "04:f4:1c", "08:55:31", "18:fd:74", "24:d9:76", "2c:c8:1b", "38:32:7a", "48:8f:5a", "48:a9:8a", "4c:5e:0c", "64:d1:54", "6c:3b:6b", "74:4d:28", "78:9a:18", "b8:69:f4", "c4:ad:34", "cc:2d:e0", "d0:ea:11", "d4:01:c3", "d4:ca:6d", "dc:2c:6e", "e4:8d:8c", "f4:1e:57"];
+
+/// A MAC as `aa:bb:cc:dd:ee:ff`, lower case, each part two digits (`arp` on macOS does not pad).
+fn norm_mac(mac: &str) -> String {
+    mac.split(':').map(|o| format!("{:0>2}", o.trim().to_lowercase())).collect::<Vec<_>>().join(":")
+}
+
+fn mikrotik(mac: &str) -> bool {
+    MIKROTIK_MACS.iter().any(|p| mac.starts_with(p))
+}
 
 fn run(cmd: &str, args: &[&str]) -> Option<(bool, String)> {
     let out = Command::new(cmd).args(args).output().ok()?;
     Some((out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned()))
 }
 
+/// The prefix length of a netmask, as hex (`0xffffff00`) or dotted (`255.255.255.0`).
+#[cfg(target_os = "macos")]
+fn netmask_bits(mask: &str) -> u8 {
+    if let Some(hex) = mask.strip_prefix("0x") {
+        u32::from_str_radix(hex, 16).map(|m| m.count_ones() as u8).unwrap_or(24)
+    } else {
+        mask.split('.').filter_map(|o| o.parse::<u8>().ok()).map(|o| o.count_ones() as u8).sum()
+    }
+}
+
+/// This computer's local networks as (`a.b.c`, own address), from `ifconfig`, and every
+/// address it has there (cable and Wi-Fi in the same network are one computer).
+#[cfg(target_os = "macos")]
+fn networks() -> (Vec<(String, String)>, BTreeSet<String>) {
+    let mut all = BTreeSet::new();
+    let Some((_, text)) = run("ifconfig", &[]) else { return (vec![], all) };
+    let mut out: Vec<(String, String)> = vec![];
+    let mut card = String::new();
+    for line in text.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            card = line.split(':').next().unwrap_or("").to_string();
+            continue;
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let Some(i) = words.iter().position(|w| *w == "inet") else { continue };
+        // Tunnels and container bridges are not the rack's network.
+        if ["tailscale", "docker", "br-", "veth", "virbr", "wg", "tun", "zt", "utun", "bridge", "awdl", "llw", "lo", "gif", "stf"].iter().any(|p| card.starts_with(p)) {
+            continue;
+        }
+        let Some(ip) = words.get(i + 1) else { continue };
+        let bits = words.iter().position(|w| *w == "netmask").and_then(|j| words.get(j + 1)).map(|m| netmask_bits(m)).unwrap_or(24);
+        if bits < 16 {
+            continue;
+        }
+        let parts: Vec<&str> = ip.split('.').collect();
+        if parts.len() != 4 {
+            continue;
+        }
+        // A larger network is looked through only around this computer's own address.
+        let prefix = parts[..3].join(".");
+        all.insert(ip.to_string());
+        if !out.iter().any(|(p, _)| *p == prefix) {
+            out.push((prefix, ip.to_string()));
+        }
+    }
+    (out, all)
+}
+
 /// This computer's local networks as (`a.b.c`, own address), from `ip -4 -o addr`, and every
 /// address it has there (cable and Wi-Fi in the same network are one computer).
+#[cfg(not(target_os = "macos"))]
 fn networks() -> (Vec<(String, String)>, BTreeSet<String>) {
     let mut all = BTreeSet::new();
     let Some((_, text)) = run("ip", &["-4", "-o", "addr", "show", "scope", "global"]) else { return (vec![], all) };
@@ -97,19 +158,46 @@ fn networks() -> (Vec<(String, String)>, BTreeSet<String>) {
     (out, all)
 }
 
+#[cfg(target_os = "macos")]
+fn own_mac(ip: &str) -> String {
+    let text = run("ifconfig", &[]).map(|r| r.1).unwrap_or_default();
+    let mut card = String::new();
+    for line in text.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            card = line.split(':').next().unwrap_or("").to_string();
+            continue;
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.first() == Some(&"inet") && words.get(1) == Some(&ip) {
+            return run("ifconfig", &[&card]).map(|r| r.1).and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("ether ").map(|m| norm_mac(m.trim())))).unwrap_or_default();
+        }
+    }
+    String::new()
+}
+
+#[cfg(not(target_os = "macos"))]
 fn own_mac(ip: &str) -> String {
     let text = run("ip", &["-4", "-o", "addr", "show"]).map(|r| r.1).unwrap_or_default();
     let card = text.lines().find(|l| l.split_whitespace().any(|w| w.split('/').next() == Some(ip))).and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
-    std::fs::read_to_string(format!("/sys/class/net/{card}/address")).map(|m| m.trim().to_lowercase()).unwrap_or_default()
+    std::fs::read_to_string(format!("/sys/class/net/{card}/address")).map(|m| norm_mac(m.trim())).unwrap_or_default()
 }
 
 /// The network card the neighbour table has for an address, and whether that entry is fresh:
 /// an old entry (STALE) can outlive a device that left or changed its address.
+#[cfg(target_os = "macos")]
+fn mac_of(ip: &str) -> (String, bool) {
+    let text = run("arp", &["-n", ip]).map(|r| r.1).unwrap_or_default();
+    // `? (192.168.1.47) at aa:bb:cc:… on en0 ifscope [ethernet]`, or `(incomplete)`.
+    let mac = text.split(" at ").nth(1).and_then(|r| r.split_whitespace().next()).filter(|m| *m != "(incomplete)").map(norm_mac).unwrap_or_default();
+    (mac.clone(), !mac.is_empty())
+}
+
+#[cfg(not(target_os = "macos"))]
 fn mac_of(ip: &str) -> (String, bool) {
     let text = run("ip", &["-4", "neigh", "show", ip]).map(|r| r.1).unwrap_or_default();
     let line = text.lines().find(|l| l.contains("lladdr") && !l.contains("FAILED") && !l.contains("INCOMPLETE")).unwrap_or("");
     let fresh = ["REACHABLE", "DELAY", "PROBE", "PERMANENT"].iter().any(|s| text.lines().any(|l| l.contains("lladdr") && l.contains(s)));
-    (line.split_whitespace().skip_while(|w| *w != "lladdr").nth(1).unwrap_or("").to_lowercase(), fresh)
+    (line.split_whitespace().skip_while(|w| *w != "lladdr").nth(1).map(norm_mac).unwrap_or_default(), fresh)
 }
 
 /// One device can have several addresses here (cable and Wi-Fi, an old lease beside a new one):
@@ -166,6 +254,16 @@ fn run_for(cmd: &str, args: &[&str], ms: u64) -> String {
     text
 }
 
+#[cfg(target_os = "macos")]
+fn name_of(ip: &str) -> String {
+    // `dscacheutil -q host -a ip_address 192.168.1.47` → `name: studio.home`
+    let text = run_for("dscacheutil", &["-q", "host", "-a", "ip_address", ip], 1500);
+    let name = text.lines().find_map(|l| l.trim().strip_prefix("name:")).map(|n| n.trim()).unwrap_or("");
+    // Home routers add their own ending; the short name is what people know.
+    name.split('.').next().unwrap_or("").to_string()
+}
+
+#[cfg(not(target_os = "macos"))]
 fn name_of(ip: &str) -> String {
     let text = run_for("getent", &["hosts", ip], 1500);
     let name = text.split_whitespace().nth(1).unwrap_or("");
@@ -189,6 +287,11 @@ fn look(ip: &str, mac: String, own: &BTreeSet<String>, began: Instant) -> Found 
             name = "MikroTik".to_string();
         }
         (Kind::Switch, "MikroTik RouterOS answers on SSH.".to_string())
+    } else if mikrotik(&mac) {
+        if name.is_empty() {
+            name = "MikroTik".to_string();
+        }
+        (Kind::Switch, if hello.is_empty() { "A network card made by MikroTik; SSH does not answer from here.".to_string() } else { "A network card made by MikroTik, and SSH answers.".to_string() })
     } else if let Some((_, maker)) = STORAGE_MACS.iter().find(|(m, _)| mac.starts_with(m)) {
         (Kind::Storage, format!("A network card made by {maker}{}.", if hello.is_empty() { "; SSH does not answer" } else { ", and SSH answers" }))
     } else if this {
@@ -235,7 +338,11 @@ pub fn start() -> Arc<Mutex<Scan>> {
                         out.lock().unwrap().done += 1;
                         continue;
                     }
-                    let answered = own.contains(ip) || run("ping", &["-c", "1", "-W", "1", ip]).is_some_and(|r| r.0);
+                    #[cfg(target_os = "macos")]
+                    let ping_args = ["-c", "1", "-W", "1000", ip.as_str()];
+                    #[cfg(not(target_os = "macos"))]
+                    let ping_args = ["-c", "1", "-W", "1", ip.as_str()];
+                    let answered = own.contains(ip) || run("ping", &ping_args).is_some_and(|r| r.0);
                     // Some devices never answer a ping but do show their network card.
                     let (mac, fresh) = if own.contains(ip) { (String::new(), false) } else { mac_of(ip) };
                     if answered || (fresh && !mac.is_empty()) {
@@ -263,6 +370,45 @@ mod tests {
 
     fn found(ip: &str, mac: &str, name: &str, kind: Kind) -> Found {
         Found { ip: ip.into(), mac: mac.into(), name: name.into(), kind, why: String::new(), this: false, at: 0.0, also: vec![] }
+    }
+
+    #[test]
+    fn mikrotik_cards_are_switches() {
+        for oui in MIKROTIK_MACS {
+            assert!(mikrotik(&format!("{oui}:12:34:56")), "{oui}");
+        }
+        assert!(!mikrotik("aa:bb:cc:dd:ee:ff"));
+        assert!(!mikrotik("02:00:00:12:34:56"));
+        assert!(!mikrotik(""));
+    }
+
+    #[test]
+    fn macs_are_normalized() {
+        assert_eq!(norm_mac("4:f4:1c:a:0:b"), "04:f4:1c:0a:00:0b");
+        assert_eq!(norm_mac("AA:BB:CC:DD:EE:FF"), "aa:bb:cc:dd:ee:ff");
+        assert_eq!(norm_mac("04:f4:1c:0a:00:0b"), "04:f4:1c:0a:00:0b");
+    }
+
+    // End-to-end on the rack's own network: the switch answers a ping but not SSH from here.
+    // Run with: ORBIT_TEST_SWITCH=192.168.1.10 cargo test -- --ignored scan_finds
+    #[test]
+    #[ignore]
+    fn scan_finds_the_switch() {
+        let Ok(want) = std::env::var("ORBIT_TEST_SWITCH") else { return };
+        let scan = start();
+        let until = Instant::now() + Duration::from_secs(120);
+        loop {
+            {
+                let s = scan.lock().unwrap();
+                if s.finished {
+                    let f = s.found.iter().find(|f| f.ip == want).unwrap_or_else(|| panic!("{want} not found in {:?}", s.found.iter().map(|f| (&f.ip, &f.kind)).collect::<Vec<_>>()));
+                    assert_eq!(f.kind, Kind::Switch, "{want} found as {:?} ({})", f.kind, f.why);
+                    return;
+                }
+            }
+            assert!(Instant::now() < until, "the search did not finish in time");
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
 
     #[test]

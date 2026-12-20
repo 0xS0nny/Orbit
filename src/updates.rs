@@ -168,7 +168,7 @@ const SUMS: &str = "SHA256SUMS";
 /// The package `$f` must match the checksum its release lists for it, else nothing is installed.
 const VERIFY: &str = r#"want=$(awk -v f="$f" '$2 == f || $2 == "*" f { print $1 }' SHA256SUMS 2>/dev/null)
 [ -n "$want" ] || { echo "The release lists no checksum for $f: nothing is installed."; exit 1; }
-[ "$(sha256sum "$f" | cut -d' ' -f1)" = "$want" ] || { echo "$f does not match the checksum its release lists: nothing is installed."; exit 1; }
+[ "$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1)" = "$want" ] || [ "$(shasum -a 256 "$f" 2>/dev/null | cut -d' ' -f1)" = "$want" ] || { echo "$f does not match the checksum its release lists: nothing is installed."; exit 1; }
 echo "Its checksum matches the release's.""#;
 
 /// The checksum a release's list gives for one file.
@@ -182,7 +182,11 @@ fn listed(sums: &str, name: &str) -> Option<String> {
 /// Fetches this computer's package of a release through the head, into a file here; returns it,
 /// once it matches the checksum the release lists for it.
 pub fn fetch_via(head: &Device, version: &str) -> Result<std::path::PathBuf, String> {
-    let name = format!("orbit-app-{}.tar.gz", std::env::consts::ARCH);
+    #[cfg(target_os = "macos")]
+    let arch = "arm64";
+    #[cfg(not(target_os = "macos"))]
+    let arch = std::env::consts::ARCH;
+    let name = format!("orbit-app-{arch}.tar.gz");
     let who = if head.name.is_empty() { &head.address } else { &head.name };
     let get = |file: &str| -> Result<Vec<u8>, String> {
         let ask = format!("gh release download v{version} --repo {REPO} --pattern {file} --output - 2>/dev/null");
@@ -197,7 +201,8 @@ pub fn fetch_via(head: &Device, version: &str) -> Result<std::path::PathBuf, Str
     let dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
     let file = dir.join(&name);
     std::fs::write(&file, &package).map_err(|e| e.to_string())?;
-    let have = Command::new("sha256sum").arg(&file).output().ok().and_then(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().next().map(str::to_string)).unwrap_or_default();
+    let (sum_cmd, sum_args): (&str, &[&str]) = if cfg!(target_os = "macos") { ("shasum", &["-a", "256"]) } else { ("sha256sum", &[]) };
+    let have = Command::new(sum_cmd).args(sum_args).arg(&file).output().ok().and_then(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().next().map(str::to_string)).unwrap_or_default();
     if have != want {
         let _ = std::fs::remove_file(&file);
         return Err(format!("{name} of Orbit {version} does not match the checksum its release lists: nothing is installed."));
@@ -259,16 +264,30 @@ pub(crate) fn exe() -> String {
 /// one is in place it is opened again, when it was open before.
 fn around(body: &str, version: &str) -> String {
     let me = exe().replace('\'', "");
+    #[cfg(target_os = "macos")]
+    let sock = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(std::env::temp_dir).join("orbit-app.sock");
+    #[cfg(not(target_os = "macos"))]
+    let sock = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(|| std::path::PathBuf::from("/tmp")).join("orbit-app.sock");
+    let sock = sock.display();
+    #[cfg(target_os = "macos")]
+    let find_pid = r#"lsof -t -- "$sock" 2>/dev/null | head -1"#;
+    #[cfg(not(target_os = "macos"))]
+    let find_pid = r#"ss -xlpn 2>/dev/null | grep -F " $sock " | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1"#;
+    #[cfg(target_os = "macos")]
+    let reopen = r#"(nohup "$1" >/dev/null 2>&1 < /dev/null &)"#;
+    #[cfg(not(target_os = "macos"))]
+    let reopen = r#"if command -v systemd-run >/dev/null 2>&1; then systemd-run --user --scope --quiet --collect --unit="orbit-app-$(date +%s)-$t" -- setsid -f "$1" >/dev/null 2>&1 < /dev/null || (setsid "$1" >/dev/null 2>&1 < /dev/null &)
+    else (setsid "$1" >/dev/null 2>&1 < /dev/null &); fi"#;
     format!(
         r#"# Everything it says is kept too, so that an update that went wrong can be read afterwards.
 logd="${{XDG_STATE_HOME:-$HOME/.local/state}}/orbit-app"; mkdir -p "$logd"; [ "$(wc -c < "$logd/update.log" 2>/dev/null || echo 0)" -gt 200000 ] && mv -f "$logd/update.log" "$logd/update.log.old"
 exec > >(tee -a "$logd/update.log") 2>&1
 echo "== $(date '+%F %T') · Orbit {version} · from {me}"
-was=0; sock="${{XDG_RUNTIME_DIR:-/tmp}}/orbit-app.sock"
+was=0; sock="{sock}"
 if '{me}' --quit 2>/dev/null; then was=1; echo "Closing Orbit…"; for i in $(seq 40); do [ -S "$sock" ] || break; sleep 0.25; done
 # An Orbit that did not close by itself (0.1.5 and older ignored the wish with a rack loaded):
 # the one process that holds its socket is told to end. Orbit's other commands are not touched.
-if [ -S "$sock" ]; then p=$(ss -xlpn 2>/dev/null | grep -F " $sock " | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1)
+if [ -S "$sock" ]; then p=$({find_pid})
   echo "It did not close within 10 s; ending it (process ${{p:-unknown}})."
   if [ -n "$p" ]; then kill "$p" 2>/dev/null; for i in $(seq 20); do kill -0 "$p" 2>/dev/null || break; sleep 0.25; done; kill -0 "$p" 2>/dev/null && kill -9 "$p" 2>/dev/null; fi; rm -f "$sock"
 else echo "It closed."; fi
@@ -277,8 +296,7 @@ else echo "No open Orbit window was found to close (it is not opened again after
 # Opens Orbit again, in a unit of its own: not a part of this terminal (closing the terminal
 # would take it along) nor of the old Orbit's. Then waits until it answers; once more if not.
 reopen() {{ for t in 1 2; do
-    if command -v systemd-run >/dev/null 2>&1; then systemd-run --user --scope --quiet --collect --unit="orbit-app-$(date +%s)-$t" -- setsid -f "$1" >/dev/null 2>&1 < /dev/null || (setsid "$1" >/dev/null 2>&1 < /dev/null &)
-    else (setsid "$1" >/dev/null 2>&1 < /dev/null &); fi
+    {reopen}
     for i in $(seq 40); do [ -S "$sock" ] && {{ echo "Orbit is open again."; return 0; }}; sleep 0.25; done
     echo "Orbit did not answer within 10 s$([ $t = 1 ] && echo '; trying once more')."
   done; echo "Open Orbit from the launcher."; }}
@@ -506,6 +524,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // The scripts under test run on Linux (the head, the Sparks) and use GNU tools.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_package_that_does_not_match_its_checksum_is_not_installed() {
         // A release whose package came down, but whose list gives another checksum.

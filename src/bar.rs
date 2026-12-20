@@ -82,6 +82,13 @@ pub fn private() -> bool {
     std::env::var_os("ORBIT_APP_HOME").is_some()
 }
 
+#[cfg(target_os = "macos")]
+fn runtime() -> Option<PathBuf> {
+    // macOS has no XDG_RUNTIME_DIR; the per-user temp folder is private to this user.
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_dir()).or_else(|| Some(std::env::temp_dir()))
+}
+
+#[cfg(not(target_os = "macos"))]
 fn runtime() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_dir())
 }

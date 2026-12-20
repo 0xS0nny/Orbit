@@ -81,7 +81,7 @@ Setup › Network.
 
 On a computer that is not the head, Orbit keeps the rack's model at `http://127.0.0.1:18080/v1`, the
 address Vade itself uses on the head. A user service (`~/.config/systemd/user/orbit-app-rack.service`,
-no root) holds an SSH tunnel with the app's own key to the door on the head, to its side for the head's
+no root; on a Mac the launch agent `~/Library/LaunchAgents/com.github.0xS0nny.orbit.rack.plist`) holds an SSH tunnel with the app's own key to the door on the head, to its side for the head's
 own programs, which asks no key. The app puts it up while it runs and takes it away where this computer
 is the head; the way to the head is chosen anew at each connection, so it follows the computer from home
 to away. A tool set up for a model server of its own finds the rack there with no key and no model name:

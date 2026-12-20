@@ -5,7 +5,9 @@
 
 use crate::prep;
 use crate::rack::Device;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(not(target_os = "macos"))]
+use std::process::Stdio;
 
 /// What opens in a terminal: Vade's chat on the head, then the coding agents `orbit code` starts here.
 pub const PROGRAMS: [(&str, &str); 6] = [("Vade chat", "chat"), ("Codex", "connect codex"), ("Claude Code", "connect claude"), ("OpenCode", "connect opencode"), ("Hermes", "connect hermes"), ("Pi", "connect pi")];
@@ -73,6 +75,19 @@ pub fn open(head: &Device, words: &str) -> Result<(), String> {
     spawn(&argv(head, words))
 }
 
+#[cfg(target_os = "macos")]
+fn spawn(run: &[String]) -> Result<(), String> {
+    // macOS: a temporary .command file that Terminal opens and runs (the Linux terminals do not exist here).
+    use std::os::unix::fs::PermissionsExt;
+    let line = run.iter().map(|a| quoted(a)).collect::<Vec<_>>().join(" ");
+    let file = std::env::temp_dir().join(format!("orbit-{}.command", std::process::id()));
+    std::fs::write(&file, format!("#!/bin/bash\n{line}\n")).map_err(|e| e.to_string())?;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    let status = Command::new("open").args(["-a", "Terminal"]).arg(&file).status().map_err(|e| e.to_string())?;
+    if status.success() { Ok(()) } else { Err("Terminal did not open.".into()) }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn spawn(run: &[String]) -> Result<(), String> {
     // The desktop's chosen terminal first, then the common ones by name.
     for (term, flag) in [("xdg-terminal-exec", None), ("foot", None), ("alacritty", Some("-e")), ("kitty", None), ("ghostty", Some("-e")), ("gnome-terminal", Some("--")), ("konsole", Some("-e")), ("xterm", Some("-e"))] {

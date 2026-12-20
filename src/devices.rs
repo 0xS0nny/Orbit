@@ -57,10 +57,19 @@ pub enum Shape {
 fn here() -> &'static str {
     static HERE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     HERE.get_or_init(|| {
+        // A Mac says neither in /proc nor in /sys what it is: one with a battery is a laptop.
+        #[cfg(target_os = "macos")]
+        {
+            let battery = std::process::Command::new("pmset").args(["-g", "batt"]).output().map(|o| String::from_utf8_lossy(&o.stdout).contains("InternalBattery")).unwrap_or(false);
+            return if battery { "laptop" } else { "mac" }.to_string();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
         let model = std::fs::read_to_string("/proc/device-tree/model").or_else(|_| std::fs::read_to_string("/sys/class/dmi/id/product_name")).unwrap_or_default().replace('\0', "");
         let chassis = std::fs::read_to_string("/sys/class/dmi/id/chassis_type").unwrap_or_default();
         let battery = std::fs::read_dir("/sys/class/power_supply").map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("BAT"))).unwrap_or(false);
         drawing_of(&model, chassis.trim(), battery).to_string()
+        }
     })
 }
 
