@@ -773,6 +773,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    // The scripts under test run on Linux (the head, the Sparks) and use GNU tools.
+    #[cfg(target_os = "linux")]
     #[test]
     fn saved_prompts_are_read_from_vades_own_count_with_its_limit() {
         let home = std::env::temp_dir().join(format!("orbit-look-cache-{}", std::process::id()));

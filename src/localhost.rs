@@ -14,14 +14,33 @@ use crate::rack::{self, Rack};
 use std::path::PathBuf;
 
 pub const PORT: u16 = 18080;
+#[cfg(not(target_os = "macos"))]
 const UNIT_NAME: &str = "orbit-app-rack.service";
+/// On a Mac a launch agent of the owner's does what the systemd user service does on Linux.
+#[cfg(target_os = "macos")]
+const UNIT_NAME: &str = "com.github.0xS0nny.orbit.rack";
 
+#[cfg(target_os = "macos")]
+fn unit(program: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>{UNIT_NAME}</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{program}</string>\n\t\t<string>--rack-here</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<true/>\n\t<key>ThrottleInterval</key>\n\t<integer>10</integer>\n</dict>\n</plist>\n"
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
 fn unit(program: &str) -> String {
     format!(
         "[Unit]\nDescription=Orbit app: the rack's model at 127.0.0.1:{PORT} on this computer\nAfter=network-online.target tailscaled.service\n\n[Service]\nExecStart={program} --rack-here\nRestart=always\nRestartSec=10\n\n[Install]\nWantedBy=default.target\n"
     )
 }
 
+#[cfg(target_os = "macos")]
+fn unit_file() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute())?;
+    Some(home.join("Library/LaunchAgents").join(format!("{UNIT_NAME}.plist")))
+}
+
+#[cfg(not(target_os = "macos"))]
 fn unit_file() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute())?;
     let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".config"));
@@ -35,7 +54,7 @@ fn program() -> Option<String> {
     let me = std::env::current_exe().ok()?.canonicalize().ok()?;
     let installed = [home.join(".local/bin/orbit-app"), PathBuf::from("/usr/bin/orbit-app")].into_iter().filter_map(|p| p.canonicalize().ok()).any(|p| p == me);
     let p = me.display().to_string();
-    (installed && !p.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\' || c == '%')).then_some(p)
+    (installed && !p.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\' || c == '%' || c == '<' || c == '>' || c == '&')).then_some(p)
 }
 
 /// The head to keep the tunnel to (its address and login), or none: this computer is the head,
@@ -49,7 +68,7 @@ fn wanted(rack: &Rack) -> Option<(String, String)> {
 }
 
 /// Puts the service up, or takes it away, as the rack says. Cheap when nothing changes (one small
-/// file is compared); systemd is asked only when something does, in a thread of its own.
+/// file is compared); systemd (on a Mac, launchd) is asked only when something does, in a thread of its own.
 pub fn keep_up(rack: Option<&Rack>) {
     if std::env::var_os("ORBIT_APP_HOME").is_some() {
         return;
@@ -66,26 +85,67 @@ pub fn keep_up(rack: Option<&Rack>) {
     if have == want {
         return;
     }
-    std::thread::spawn(move || {
-        let systemctl = |args: &[&str]| std::process::Command::new("systemctl").arg("--user").args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
-        match want {
-            Some(text) => {
-                let put = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&file, text));
-                if put.is_ok() && systemctl(&["daemon-reload"]) && systemctl(&["enable", UNIT_NAME]) && systemctl(&["restart", UNIT_NAME]) {
-                    crate::note::note(&format!("the rack's model is at 127.0.0.1:{PORT} on this computer now ({UNIT_NAME})"));
-                }
+    std::thread::spawn(move || match want {
+        Some(text) => {
+            let put = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&file, text));
+            if put.is_ok() && start(&file) {
+                crate::note::note(&format!("the rack's model is at 127.0.0.1:{PORT} on this computer now ({UNIT_NAME})"));
             }
-            None => {
-                systemctl(&["disable", "--now", UNIT_NAME]);
-                let _ = std::fs::remove_file(&file);
-                systemctl(&["daemon-reload"]);
-                crate::note::note(&format!("{UNIT_NAME} taken away: this computer has no head to reach"));
-            }
+        }
+        None => {
+            stop(&file);
+            crate::note::note(&format!("{UNIT_NAME} taken away: this computer has no head to reach"));
         }
     });
 }
 
-/// `orbit-app --rack-here`, the service's own program: the tunnel, until it ends. systemd starts
+fn quiet(program: &str, args: &[&str]) -> bool {
+    std::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn start(_file: &std::path::Path) -> bool {
+    quiet("systemctl", &["--user", "daemon-reload"]) && quiet("systemctl", &["--user", "enable", UNIT_NAME]) && quiet("systemctl", &["--user", "restart", UNIT_NAME])
+}
+
+#[cfg(not(target_os = "macos"))]
+fn stop(file: &std::path::Path) {
+    quiet("systemctl", &["--user", "disable", "--now", UNIT_NAME]);
+    let _ = std::fs::remove_file(file);
+    quiet("systemctl", &["--user", "daemon-reload"]);
+}
+
+/// The owner's own launchd domain (`gui/<uid>`), where a launch agent lives.
+#[cfg(target_os = "macos")]
+fn domain() -> Option<String> {
+    let out = std::process::Command::new("id").arg("-u").output().ok()?;
+    let uid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!uid.is_empty() && uid.chars().all(|c| c.is_ascii_digit())).then(|| format!("gui/{uid}"))
+}
+
+#[cfg(target_os = "macos")]
+fn start(file: &std::path::Path) -> bool {
+    let (Some(domain), Some(file)) = (domain(), file.to_str()) else { return false };
+    // The one that runs goes first (it holds the port); launchd needs a moment to let it go.
+    quiet("launchctl", &["bootout", &format!("{domain}/{UNIT_NAME}")]);
+    for _ in 0..8 {
+        if quiet("launchctl", &["bootstrap", &domain, file]) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn stop(file: &std::path::Path) {
+    if let Some(domain) = domain() {
+        quiet("launchctl", &["bootout", &format!("{domain}/{UNIT_NAME}")]);
+    }
+    let _ = std::fs::remove_file(file);
+}
+
+/// `orbit-app --rack-here`, the service's own program: the tunnel, until it ends. systemd (launchd) starts
 /// it again ten seconds later, by the way that fits then.
 pub fn run() -> i32 {
     let Some((head, user)) = rack::load().as_ref().and_then(wanted) else {
@@ -137,6 +197,16 @@ mod tests {
         assert_eq!(wanted(&self::rack("", vec![])), None, "no head at all");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_launch_agent_runs_the_installed_program_and_starts_again() {
+        let u = unit("/Users/o/Applications/Orbit.app/Contents/MacOS/orbit-app");
+        assert!(u.contains("<string>/Users/o/Applications/Orbit.app/Contents/MacOS/orbit-app</string>\n\t\t<string>--rack-here</string>"));
+        assert!(u.contains("<key>KeepAlive</key>\n\t<true/>") && u.contains(&format!("<string>{UNIT_NAME}</string>")));
+        assert!(unit_file().unwrap().ends_with(format!("Library/LaunchAgents/{UNIT_NAME}.plist")));
+    }
+
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn the_service_runs_the_installed_program_and_starts_again() {
         let u = unit("/home/o/.local/bin/orbit-app");

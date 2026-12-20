@@ -66,12 +66,37 @@ fn run(cmd: &str, args: &[&str]) -> Option<String> {
 
 /// One ping, its round trip in milliseconds.
 fn ping(at: &str) -> Option<f32> {
+    #[cfg(target_os = "macos")]
+    let said = run("ping", &["-c", "1", "-W", "1000", "-n", at])?;
+    #[cfg(not(target_os = "macos"))]
     let said = run("ping", &["-c", "1", "-W", "1", "-n", at])?;
     said.split("time=").nth(1)?.split_whitespace().next()?.parse().ok()
 }
 
+/// The card this computer would use for an address, from `route -n get`. None when the address
+/// is not in a network this computer is in itself (the way goes through a router: a gateway).
+#[cfg(target_os = "macos")]
+fn card_for(address: &str) -> Option<Card> {
+    let said = run("route", &["-n", "get", address])?;
+    // A way through a router (not a directly attached network): not this computer's card.
+    if said.lines().any(|l| l.trim_start().starts_with("gateway:") && !l.contains("link#")) {
+        return None;
+    }
+    let name = said.lines().find_map(|l| l.trim().strip_prefix("interface:")).map(|s| s.trim().to_string())?;
+    if name.is_empty() {
+        return None;
+    }
+    let own = run("ipconfig", &["getifaddr", &name]).map(|s| s.trim().to_string()).unwrap_or_default();
+    // Wi-Fi: the airport network this card is on, when it is one.
+    let airport = run("networksetup", &["-getairportnetwork", &name]).unwrap_or_default();
+    let wifi = airport.contains("Current Wi-Fi Network");
+    let ssid = if wifi { airport.split(':').nth(1).map(|s| s.trim().to_string()).unwrap_or_default() } else { String::new() };
+    Some(Card { name, wifi, address: own, speed: String::new(), ssid })
+}
+
 /// The card this computer would use for an address, from `ip route get`. None when the address
 /// is not in a network this computer is in itself (the way goes through a router: `via`).
+#[cfg(not(target_os = "macos"))]
 fn card_for(address: &str) -> Option<Card> {
     let said = run("ip", &["-o", "route", "get", address])?;
     let words: Vec<&str> = said.split_whitespace().collect();
@@ -98,6 +123,7 @@ fn card_for(address: &str) -> Option<Card> {
 }
 
 /// A speed in Mbit/s as people read it: `680 Mbit/s`, `1.9 Gbit/s`, `10 Gbit/s`.
+#[cfg(any(not(target_os = "macos"), test))]
 fn rate(mbps: f32) -> String {
     if mbps >= 1000.0 {
         let g = mbps / 1000.0;
@@ -107,10 +133,27 @@ fn rate(mbps: f32) -> String {
     }
 }
 
+/// The tailscale command on this computer: on PATH, or where the macOS app keeps it
+/// (a GUI app gets a minimal PATH without /usr/local/bin).
+pub(crate) fn tailscale_bin() -> Option<String> {
+    if run("sh", &["-c", "command -v tailscale"]).is_some() {
+        return Some("tailscale".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    for p in ["/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"] {
+        if std::path::Path::new(p).is_file() {
+            return Some(p.to_string());
+        }
+    }
+    None
+}
+
 /// Tailscale's own view, from `tailscale status --json`.
 fn tail(head_tailscale: &str) -> Tail {
-    let mut t = Tail { installed: run("sh", &["-c", "command -v tailscale"]).is_some(), ..Tail::default() };
-    let Some(v) = run("tailscale", &["status", "--json"]).and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) else { return t };
+    let bin = tailscale_bin();
+    let mut t = Tail { installed: bin.is_some(), ..Tail::default() };
+    let Some(bin) = bin else { return t };
+    let Some(v) = run(&bin, &["status", "--json"]).and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) else { return t };
     t.running = v["BackendState"].as_str() == Some("Running");
     let first_ip = |p: &serde_json::Value| p["TailscaleIPs"].as_array().and_then(|a| a.iter().filter_map(|x| x.as_str()).find(|x| x.contains('.'))).unwrap_or("").to_string();
     let dns = |p: &serde_json::Value| p["DNSName"].as_str().unwrap_or("").trim_end_matches('.').to_string();
@@ -159,9 +202,13 @@ mod tests {
 
     #[test]
     fn this_computers_own_card_is_found() {
-        // The loopback address is always there, on `lo`, without a router between.
+        // The loopback address is always there, without a router between.
+        #[cfg(target_os = "macos")]
+        let want = "lo0";
+        #[cfg(not(target_os = "macos"))]
+        let want = "lo";
         let c = card_for("127.0.0.1").expect("a card");
-        assert_eq!((c.name.as_str(), c.wifi), ("lo", false));
+        assert_eq!((c.name.as_str(), c.wifi), (want, false));
         assert!(ping("127.0.0.1").is_some_and(|ms| ms >= 0.0));
         assert_eq!((rate(680.5), rate(1922.0), rate(10000.0), rate(2500.0)), ("680 Mbit/s".to_string(), "1.9 Gbit/s".to_string(), "10 Gbit/s".to_string(), "2.5 Gbit/s".to_string()));
     }

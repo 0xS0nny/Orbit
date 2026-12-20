@@ -8263,6 +8263,10 @@ fn main() -> iced::Result {
     let show = args.iter().position(|a| a == "--show").and_then(|i| args.get(i + 1)).and_then(|w| WORDS.into_iter().find(|x| x.name().eq_ignore_ascii_case(w)));
     let scene = if show.is_some() || args.iter().any(|a| a == "--words") { Scene::Words } else { Scene::Welcome };
     let find = args.iter().any(|a| a == "--find");
+    #[cfg(target_os = "linux")]
+    let platform = window::settings::PlatformSpecific { application_id: rack::APP.to_string(), ..Default::default() };
+    #[cfg(not(target_os = "linux"))]
+    let platform = window::settings::PlatformSpecific::default();
     pick_renderer();
     bar::watch_signals();
     let ran = iced::application("Orbit", Stage::update, Stage::view)
@@ -8273,7 +8277,7 @@ fn main() -> iced::Result {
         .font(include_bytes!("../fonts/Inter-Regular.ttf").as_slice())
         .font(include_bytes!("../fonts/JetBrainsMono-Medium.ttf").as_slice())
         // The name the desktop knows the window by: its launcher entry and icon go by it.
-        .window(window::Settings { size: Size::new(1280.0, 800.0), platform_specific: window::settings::PlatformSpecific { application_id: rack::APP.to_string(), ..Default::default() }, ..Default::default() })
+        .window(window::Settings { size: Size::new(1280.0, 800.0), platform_specific: platform, ..Default::default() })
         .run_with(move || (Stage::new(scene, show, find), Task::none()));
     bar::clear();
     ran

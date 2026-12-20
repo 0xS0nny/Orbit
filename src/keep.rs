@@ -347,6 +347,8 @@ mod tests {
         assert_eq!(parse_days("20789 1 2 0.5 3 4\n")[0].wall, 0.0);
     }
 
+    // The scripts under test run on Linux (the head, the Sparks) and use GNU tools.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_keeper_takes_the_wall_from_a_fresh_reading_else_the_meter_command() {
         let dir = std::env::temp_dir().join(format!("orbit-app-keeper-wall-{}", std::process::id()));
